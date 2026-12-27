@@ -10,6 +10,9 @@ struct Span {
     unescaped: bool,
 }
 
+/// More than this is given back after a line that needed it.
+const KEPT_SCRATCH: usize = 64 << 10;
+
 /// The fields of one line; reused from line to line.
 #[derive(Default)]
 pub(crate) struct Fields {
@@ -30,19 +33,25 @@ impl Fields {
         (&from[span.start..span.end], span.quoted)
     }
 
-    /// `line` has no line ending. On refusal also says which field is wrong.
+    /// `line` has no line ending; no more than `limit` fields are taken. On refusal also says which field is wrong.
     pub(crate) fn split(
         &mut self,
         line: &str,
         delimiter: u8,
         quote: u8,
+        limit: usize,
     ) -> Result<(), (usize, Reason)> {
         self.spans.clear();
+        self.spans.shrink_to(limit);
         self.scratch.clear();
+        self.scratch.shrink_to(KEPT_SCRATCH);
         let bytes = line.as_bytes();
         let has_return = bytes.contains(&b'\r');
         let mut at = 0;
         loop {
+            if self.spans.len() == limit {
+                return Err((limit, Reason::TooManyFields { expected: limit }));
+            }
             let span = if bytes.get(at) == Some(&quote) {
                 self.quoted(line, at + 1, quote)
                     .map_err(|reason| (self.spans.len(), reason))?
@@ -106,5 +115,23 @@ impl Fields {
             };
             return Ok((span, end + 1));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wide_or_long_line_leaves_little_behind() {
+        let mut fields = Fields::default();
+        let commas = ",".repeat(1 << 20);
+        let refused = fields.split(&commas, b',', b'"', 2);
+        assert!(matches!(refused, Err((_, Reason::TooManyFields { .. }))));
+        assert!(fields.spans.capacity() <= 8);
+        let doubled = format!("\"{}\"", "\"\"".repeat(1 << 20));
+        fields.split(&doubled, b',', b'"', 2).unwrap();
+        fields.split("a", b',', b'"', 2).unwrap();
+        assert!(fields.scratch.capacity() <= KEPT_SCRATCH);
     }
 }

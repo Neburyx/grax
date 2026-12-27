@@ -1,11 +1,11 @@
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 
 use grax_core::Value;
 use grax_import::{
-    Error, GroupKind, Options, Parser, Piece, Reason, Row, Source, Spaces, MAX_ID_BYTES,
-    MAX_LINE_BYTES,
+    Error, GroupKind, Options, Parser, Piece, Reason, Row, Source, Spaces, MAX_HEADER_BYTES,
+    MAX_ID_BYTES, MAX_LINE_BYTES,
 };
 
 fn nodes(labels: &[&str]) -> GroupKind {
@@ -66,7 +66,7 @@ fn read_all<R: Read>(
             }
         }
         let mut found = parser.rows(&header, source.options(), &piece);
-        let mut count = 0;
+        let (mut count, before) = (0, errors.len());
         while let Some(row) = found.next() {
             let (mut text, properties) = match row {
                 Ok(Row::Node(node)) => {
@@ -93,7 +93,7 @@ fn read_all<R: Read>(
             rows.push(text);
             count += 1;
         }
-        assert!(count == piece.rows() || !errors.is_empty());
+        assert!(count == piece.rows() || errors.len() > before);
     }
     errors.sort_by_key(Error::position);
     (rows, errors)
@@ -198,7 +198,7 @@ fn rows_refused() {
     let header = "k:ID,i:int,b:byte,l:long,d:double,f:boolean,c:char,a:long[],:LABEL\n";
     let cases: &[(&str, &str)] = &[
         ("1,,,,,,,", "has 8 fields, the header has 9"),
-        ("1,,,,,,,,,", "has 10 fields"),
+        ("1,,,,,,,,,", "more than 9 fields"),
         ("", "blank line"),
         (",,,,,,,,", "empty id"),
         ("\"\",,,,,,,,", "empty id"),
@@ -272,36 +272,30 @@ fn no_cut_changes_the_result() {
     // BOMs, CRLF, a header in its own file, an empty file and a last line with no ending.
     let files: [&[u8]; 4] = [
         b"\xef\xbb\xbfk:ID,v\r\n",
-        b"\xef\xbb\xbf1,\"a\"\"b\"\r\n2,\r\n3,\xc3\xa9\r\n",
+        "\u{feff}1,\"\u{e9}\"\"\u{6f22}\"\r\n2,\r\n\u{5b57},\u{1f600}\u{e9}\r\n".as_bytes(),
         b"",
-        b"4,d\n5,e",
+        "4,\u{6f22}\u{5b57}\n\u{e9},\"\"".as_bytes(),
     ];
-    let joined = |piece_bytes, split| {
-        let options = Options {
-            piece_bytes,
-            ..Options::default()
-        };
-        let readers = files
-            .iter()
-            .enumerate()
-            .map(|(i, &bytes)| (Path::new(&i.to_string()).into(), Split { bytes, split }));
-        let (rows, errors) = read_all(readers.collect(), nodes(&[]), options);
-        assert!(errors.is_empty(), "{}", errors[0]);
-        rows
-    };
-    let whole = joined(1 << 20, 0);
-    assert_eq!(whole.len(), 5);
-    assert_eq!(
-        whole[0],
-        "1 Some((None, \"1\")) [] k=Str(\"1\") v=Str(\"a\\\"b\")"
-    );
-    assert_eq!(
-        whole[3],
-        "1 Some((None, \"4\")) [] k=Str(\"4\") v=Str(\"d\")"
-    );
-    for piece_bytes in 1..40 {
-        for split in 0..30 {
-            assert_eq!(joined(piece_bytes, split), whole, "{piece_bytes} {split}");
+    let expected = [
+        "1 Some((None, \"1\")) [] k=Str(\"1\") v=Str(\"\u{e9}\\\"\u{6f22}\")",
+        "2 Some((None, \"2\")) [] k=Str(\"2\")",
+        "3 Some((None, \"\u{5b57}\")) [] k=Str(\"\u{5b57}\") v=Str(\"\u{1f600}\u{e9}\")",
+        "1 Some((None, \"4\")) [] k=Str(\"4\") v=Str(\"\u{6f22}\u{5b57}\")",
+        "2 Some((None, \"\u{e9}\")) [] k=Str(\"\u{e9}\") v=Str(\"\")",
+    ];
+    for piece_bytes in (1..48).chain([1 << 20]) {
+        for split in 0..48 {
+            let options = Options {
+                piece_bytes,
+                ..Options::default()
+            };
+            let readers = files
+                .iter()
+                .enumerate()
+                .map(|(i, &bytes)| (Path::new(&i.to_string()).into(), Split { bytes, split }));
+            let (rows, errors) = read_all(readers.collect(), nodes(&[]), options);
+            assert!(errors.is_empty(), "{}", errors[0]);
+            assert_eq!(rows, expected, "{piece_bytes} {split}");
         }
     }
 }
@@ -353,4 +347,125 @@ fn other_marks_and_files_on_disk() {
         .unwrap();
     assert!(matches!(error.reason, Reason::Io(_)));
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn a_carriage_return_without_a_line_feed_is_refused() {
+    for text in [&b":ID\nabc\r"[..], b":ID\n\r", b":ID\r"] {
+        let error = refusal(text, nodes(&[]));
+        assert!(matches!(error.reason, Reason::LineBreak), "{error}");
+    }
+}
+
+#[test]
+fn limits_of_the_header_the_row_and_the_piece() {
+    let error = refusal(b"a,b\n1,2,3\n", nodes(&[]));
+    assert!(matches!(
+        error.reason,
+        Reason::TooManyFields { expected: 2 }
+    ));
+    for (extra, ok) in [(0, true), (1, false)] {
+        let header = "a".repeat(MAX_HEADER_BYTES + extra);
+        for piece_bytes in [1 << 12, 4 << 20] {
+            let options = Options {
+                piece_bytes,
+                ..Options::default()
+            };
+            let text = format!("{header}\r\n");
+            let files = vec![(Path::new("f").into(), text.as_bytes())];
+            let (_, errors) = read_all(files, nodes(&[]), options);
+            assert_eq!(errors.is_empty(), ok);
+            assert!(ok || matches!(errors[0].reason, Reason::HeaderTooLong));
+        }
+    }
+    let options = Options {
+        piece_bytes: 0,
+        ..Options::default()
+    };
+    let (_, errors) = read_all(vec![file("f", b"name\nx\n")], nodes(&[]), options);
+    assert!(matches!(errors[0].reason, Reason::PieceSize));
+}
+
+/// Fails once its bytes are used up.
+struct Broken<'a>(&'a [u8]);
+
+impl Read for Broken<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.0.read(buf)? {
+            0 => Err(io::Error::other("gone")),
+            n => Ok(n),
+        }
+    }
+}
+
+#[test]
+fn an_earlier_bad_row_wins_over_a_read_error() {
+    let options = Options {
+        piece_bytes: 4,
+        ..Options::default()
+    };
+    let files = vec![(Path::new("f").into(), Broken(b"a:int\nbad\n2\n3\n4\n"))];
+    let (_, errors) = read_all(files, nodes(&[]), options);
+    assert_eq!(errors.len(), 2);
+    assert_eq!(errors[0].line, 2);
+    assert!(matches!(errors[0].reason, Reason::Value { .. }));
+    assert!(matches!(errors[1].reason, Reason::Io(_)) && errors[1].line > 2);
+}
+
+#[test]
+fn threads_that_end_in_reverse_order_report_the_first_bad_row() {
+    let files = [
+        file("h", b"a:int\n"),
+        file("one", b"1\n2\nx\n4\n"),
+        file("two", b"y\n6\n"),
+    ];
+    let options = Options {
+        piece_bytes: 2,
+        ..Options::default()
+    };
+    let mut source =
+        Source::new(files.to_vec(), nodes(&[]), options, &mut Spaces::default()).unwrap();
+    let header = Arc::clone(source.header());
+    let mut pieces = Vec::new();
+    let mut piece = Piece::default();
+    while source.next_piece(&mut piece).unwrap() {
+        assert_eq!(&**piece.path().unwrap(), &*files[piece.file_index()].0,);
+        pieces.push(std::mem::take(&mut piece));
+    }
+    assert!(pieces.len() > 3);
+
+    let (results, arrived) = mpsc::channel();
+    std::thread::scope(|scope| {
+        // Each worker waits for the one after it before it answers.
+        let mut after: Option<mpsc::Receiver<()>> = None;
+        for (number, piece) in pieces.iter().enumerate().rev() {
+            let (done, next) = mpsc::channel();
+            let wait = after.replace(next);
+            let (results, header) = (results.clone(), &header);
+            scope.spawn(move || {
+                let mut parser = Parser::default();
+                let mut rows = parser.rows(header, options, piece);
+                let mut error = None;
+                while let Some(row) = rows.next() {
+                    if let Err(found) = row {
+                        error = Some(found);
+                        break;
+                    }
+                }
+                if let Some(wait) = wait {
+                    wait.recv().unwrap();
+                }
+                results.send((number, error)).unwrap();
+                // The first worker has nobody waiting for it.
+                let _ = done.send(());
+            });
+        }
+    });
+    drop(results);
+    let arrived: Vec<_> = arrived.iter().collect();
+    assert!(arrived.windows(2).all(|pair| pair[0].0 > pair[1].0));
+    let errors: Vec<Error> = arrived.into_iter().filter_map(|(_, error)| error).collect();
+    assert_eq!(errors.len(), 2);
+    let first = errors.iter().min_by_key(|error| error.position()).unwrap();
+    assert_eq!(first.position(), (1, 3));
 }

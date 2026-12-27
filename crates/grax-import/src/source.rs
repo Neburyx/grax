@@ -5,7 +5,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::{Error, GroupKind, Header, Options, Reason, Spaces, MAX_LINE_BYTES};
+use crate::{Error, GroupKind, Header, Options, Reason, Spaces, MAX_HEADER_BYTES, MAX_LINE_BYTES};
 
 const BOM: &[u8] = b"\xef\xbb\xbf";
 
@@ -39,6 +39,16 @@ impl Piece {
     /// The number of rows, unless one of them is refused.
     pub fn rows(&self) -> u64 {
         self.rows
+    }
+
+    /// The index in its group of the file the lines are from.
+    pub fn file_index(&self) -> usize {
+        self.file_index
+    }
+
+    /// `None` until the piece has been filled.
+    pub fn path(&self) -> Option<&Arc<Path>> {
+        self.file.as_ref()
     }
 }
 
@@ -107,18 +117,23 @@ impl<R: Read> Source<R> {
         if buf.starts_with(BOM) {
             buf.drain(..BOM.len());
         }
+        let mut searched = 0;
         let newline = loop {
-            let newline = buf.iter().position(|&b| b == b'\n');
-            if newline.is_some() || at_end || buf.len() > MAX_LINE_BYTES + 1 {
-                break newline;
+            let newline = buf[searched..].iter().position(|&b| b == b'\n');
+            if newline.is_some() || at_end || buf.len() > MAX_HEADER_BYTES + 1 {
+                break newline.map(|n| searched + n);
             }
+            searched = buf.len();
             at_end = read_more(&mut reader, &mut buf, options.piece_bytes)
                 .map_err(|e| fail(None, e.into()))?;
         };
         let end = newline.unwrap_or(buf.len());
-        let line = buf[..end].strip_suffix(b"\r").unwrap_or(&buf[..end]);
-        if line.len() > MAX_LINE_BYTES {
-            return Err(fail(None, Reason::LineTooLong));
+        let line = match newline {
+            Some(_) => buf[..end].strip_suffix(b"\r").unwrap_or(&buf[..end]),
+            None => &buf[..end],
+        };
+        if line.len() > MAX_HEADER_BYTES {
+            return Err(fail(None, Reason::HeaderTooLong));
         }
         let line = std::str::from_utf8(line).map_err(|_| fail(None, Reason::Utf8))?;
         let header = Header::parse(line, kind, &options, spaces)
@@ -147,7 +162,7 @@ impl<R: Read> Source<R> {
 
     /// Fills `piece` with the next lines; `false` when the files are used up.
     pub fn next_piece(&mut self, piece: &mut Piece) -> Result<bool, Error> {
-        let size = self.options.piece_bytes.max(1);
+        let size = self.options.piece_bytes;
         loop {
             piece.buf.clear();
             // A long line may have grown the buffer.
@@ -166,7 +181,10 @@ impl<R: Read> Source<R> {
                 if want > 0 {
                     match read_more(reader, &mut piece.buf, want) {
                         Ok(at_end) => self.at_end = at_end,
-                        Err(error) => return Err(self.fail(0, error.into())),
+                        Err(error) => {
+                            let line = self.line;
+                            return Err(self.fail(line, error.into()));
+                        }
                     }
                     if std::mem::take(&mut file_start) && piece.buf.starts_with(BOM) {
                         piece.buf.drain(..BOM.len());

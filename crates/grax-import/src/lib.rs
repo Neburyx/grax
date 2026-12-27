@@ -4,7 +4,8 @@
 //! A [`Source`] is one group of files under one header. One thread calls [`Source::next_piece`];
 //! each [`Piece`] holds whole lines and can be parsed on any thread with its own [`Parser`].
 //! A parser stops at the first bad row of its piece. With several threads the error to report
-//! is the one with the lowest [`Error::position`].
+//! is the one with the lowest [`Error::position`]; which of several groups comes first is the
+//! caller's to know.
 //!
 //! What Grax does where the Neo4j manual says otherwise or does not say:
 //!
@@ -23,8 +24,9 @@
 //! - Surrounding spaces are never trimmed.
 //! - A `:TYPE` cell wins over the type given for the file group, which fills empty cells.
 //! - Labels given for the file group are added to those of `:LABEL`.
-//! - Property names, labels and types must be names a query can write.
-//! - A line is at most 8 MiB and an id at most 4 KiB.
+//! - Property names, labels and types must be names a query can write. Queries have no way to
+//!   quote a name, so data under a reserved word such as `order` could not be asked for.
+//! - A line is at most 8 MiB, the header line 1 MiB and an id 4 KiB.
 #![forbid(unsafe_code)]
 
 mod error;
@@ -40,6 +42,7 @@ pub use row::{NodeRow, Parser, RelationshipRow, Row, Rows};
 pub use source::{FileReader, Piece, Source};
 
 pub const MAX_LINE_BYTES: usize = 8 << 20;
+pub const MAX_HEADER_BYTES: usize = 1 << 20;
 pub const MAX_ID_BYTES: usize = 4 << 10;
 
 /// The three marks are distinct ASCII characters other than CR and LF.
@@ -48,7 +51,7 @@ pub struct Options {
     pub delimiter: u8,
     pub array_delimiter: u8,
     pub quote: u8,
-    /// How much text a piece holds before it is cut at a line end.
+    /// How much text a piece holds before it is cut at a line end; not zero.
     pub piece_bytes: usize,
 }
 
@@ -70,10 +73,12 @@ impl Options {
             .iter()
             .all(|&m| m.is_ascii() && m != b'\r' && m != b'\n');
         let distinct = marks[0] != marks[1] && marks[0] != marks[2] && marks[1] != marks[2];
-        if usable && distinct {
-            Ok(())
-        } else {
+        if !usable || !distinct {
             Err(Reason::Marks)
+        } else if self.piece_bytes == 0 {
+            Err(Reason::PieceSize)
+        } else {
+            Ok(())
         }
     }
 }

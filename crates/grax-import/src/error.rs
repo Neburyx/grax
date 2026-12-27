@@ -8,7 +8,7 @@ pub struct Error {
     pub file: Arc<Path>,
     /// Index of the file in its group.
     pub file_index: usize,
-    /// Counted from 1; 0 when no line is concerned.
+    /// Counted from 1. For a read error, the first line that was not handed out.
     pub line: u64,
     /// The header cell of the column, shortened.
     pub column: Option<String>,
@@ -24,10 +24,7 @@ impl Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.file.display())?;
-        if self.line > 0 {
-            write!(f, ":{}", self.line)?;
-        }
+        write!(f, "{}:{}", self.file.display(), self.line)?;
         if let Some(column) = &self.column {
             write!(f, ": column `{column}`")?;
         }
@@ -48,6 +45,10 @@ pub enum Reason {
     NoHeader,
     #[error("the line is longer than 8 MiB")]
     LineTooLong,
+    #[error("the header line is longer than 1 MiB")]
+    HeaderTooLong,
+    #[error("the piece size is zero")]
+    PieceSize,
     #[error("the line is not valid UTF-8")]
     Utf8,
     #[error("blank line")]
@@ -62,6 +63,8 @@ pub enum Reason {
     TextAfterQuote,
     #[error("the row has {found} fields, the header has {expected}")]
     FieldCount { found: usize, expected: usize },
+    #[error("the row has more than {expected} fields")]
+    TooManyFields { expected: usize },
     #[error("options in braces are not supported: `{0}`")]
     HeaderOptions(String),
     #[error("Grax has no `{0}` type; write `string` to keep the text")]

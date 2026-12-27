@@ -1,5 +1,7 @@
 //! The header line: what each column is.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::error::clip;
 use crate::fields::Fields;
 use crate::value::Scalar;
@@ -17,21 +19,24 @@ pub struct SpaceId(pub u32);
 
 /// The ID spaces of an import, shared by all its file groups.
 #[derive(Debug, Default)]
-pub struct Spaces(Vec<Option<String>>);
+pub struct Spaces {
+    names: Vec<Option<String>>,
+    ids: HashMap<Option<String>, SpaceId>,
+}
 
 impl Spaces {
     /// `None` is the space of columns that name none.
     pub fn name(&self, id: SpaceId) -> Option<&str> {
-        self.0[id.0 as usize].as_deref()
+        self.names[id.0 as usize].as_deref()
     }
 
     fn id(&mut self, name: Option<&str>) -> SpaceId {
-        let found = self.0.iter().position(|known| known.as_deref() == name);
-        let index = found.unwrap_or_else(|| {
-            self.0.push(name.map(str::to_owned));
-            self.0.len() - 1
-        });
-        SpaceId(index as u32)
+        let next = SpaceId(self.names.len() as u32);
+        let name = name.map(str::to_owned);
+        *self.ids.entry(name).or_insert_with_key(|name| {
+            self.names.push(name.clone());
+            next
+        })
     }
 }
 
@@ -90,7 +95,7 @@ impl Header {
         }
         let mut fields = Fields::default();
         fields
-            .split(line, options.delimiter, options.quote)
+            .split(line, options.delimiter, options.quote, usize::MAX)
             .map_err(|(_, reason)| (None, reason))?;
 
         let mut header = Header {
@@ -98,10 +103,11 @@ impl Header {
             group,
             properties: Vec::new(),
         };
+        let mut seen = HashSet::new();
         for index in 0..fields.len() {
             let cell = fields.get(line, index).0;
             let title = clip(cell);
-            match header.column(cell, spaces) {
+            match header.column(cell, spaces, &mut seen) {
                 Ok(kind) => header.columns.push(Column { title, kind }),
                 Err(reason) => return Err((Some(title), reason)),
             }
@@ -110,7 +116,12 @@ impl Header {
         Ok(header)
     }
 
-    fn column(&mut self, cell: &str, spaces: &mut Spaces) -> Result<Kind, Reason> {
+    fn column(
+        &mut self,
+        cell: &str,
+        spaces: &mut Spaces,
+        seen: &mut HashSet<String>,
+    ) -> Result<Kind, Reason> {
         let (name, declared) = cell.split_once(':').unwrap_or((cell, "string"));
         if declared.contains('{') {
             return Err(Reason::HeaderOptions(clip(declared)));
@@ -135,7 +146,7 @@ impl Header {
             "ID" => {
                 allowed(nodes)?;
                 let property = (!name.is_empty())
-                    .then(|| self.property(name))
+                    .then(|| self.property(name, seen))
                     .transpose()?;
                 let space = spaces.id(space);
                 return Ok(Kind::Id { space, property });
@@ -167,7 +178,7 @@ impl Header {
                     return Err(Reason::NoName);
                 }
                 Ok(Kind::Property {
-                    property: self.property(name)?,
+                    property: self.property(name, seen)?,
                     scalar,
                     array,
                 })
@@ -175,9 +186,9 @@ impl Header {
         }
     }
 
-    fn property(&mut self, name: &str) -> Result<usize, Reason> {
+    fn property(&mut self, name: &str, seen: &mut HashSet<String>) -> Result<usize, Reason> {
         check_name(name)?;
-        if self.properties.iter().any(|known| known == name) {
+        if !seen.insert(name.to_owned()) {
             return Err(Reason::Duplicate(clip(name)));
         }
         self.properties.push(name.to_owned());

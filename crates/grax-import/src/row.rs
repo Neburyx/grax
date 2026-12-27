@@ -70,11 +70,12 @@ struct CheckedNames(Vec<String>);
 impl CheckedNames {
     fn check(&mut self, name: &str) -> Result<(), Reason> {
         const KEPT: usize = 32;
+        const KEPT_BYTES: usize = 128;
         if self.0.iter().any(|known| known == name) {
             return Ok(());
         }
         check_name(name)?;
-        if self.0.len() < KEPT {
+        if self.0.len() < KEPT && name.len() <= KEPT_BYTES {
             self.0.push(name.to_owned());
         }
         Ok(())
@@ -118,7 +119,11 @@ impl Rows<'_> {
         }
         let newline = rest.iter().position(|&b| b == b'\n');
         let line = &rest[..newline.unwrap_or(rest.len())];
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        // A CR is part of the line ending only before an LF.
+        let line = match newline {
+            Some(_) => line.strip_suffix(b"\r").unwrap_or(line),
+            None => line,
+        };
         self.at += newline.map_or(rest.len(), |n| n + 1);
         let number = self.line;
         self.line += 1;
@@ -149,11 +154,12 @@ fn read<'a>(
     if text.is_empty() {
         return Err((None, Reason::BlankLine));
     }
+    let expected = header.columns.len();
     parser
         .fields
-        .split(text, options.delimiter, options.quote)
+        .split(text, options.delimiter, options.quote, expected)
         .map_err(|(field, reason)| (Some(field), reason))?;
-    let (found, expected) = (parser.fields.len(), header.columns.len());
+    let found = parser.fields.len();
     if found != expected {
         return Err((None, Reason::FieldCount { found, expected }));
     }

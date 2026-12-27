@@ -7,6 +7,7 @@ use std::sync::{Mutex, PoisonError};
 use grax_core::CancellationToken;
 
 use super::disk::{RunBuilder, RunReader};
+use super::index::Index;
 use super::run::Shared;
 use super::{Lent, Run, SortError, Threads};
 
@@ -133,6 +134,8 @@ pub(super) fn reduce(
     threads: &Threads<'_>,
 ) -> Result<Vec<Run>, SortError> {
     let fan_in = shared.plan.fan_in();
+    let records = |runs: &[Run]| runs.iter().map(Run::records).sum::<u64>();
+    let before = records(&runs);
     while runs.len() > fan_in {
         // The smallest first, and no more of them than it takes.
         runs.sort_by_key(|run| Reverse(run.records()));
@@ -143,40 +146,64 @@ pub(super) fn reduce(
             groups.push(runs.split_off(runs.len() - size));
             excess -= size - 1;
         }
-        let workers = shared.plan.writers.min(groups.len());
-        let groups = Mutex::new(groups);
-        let merged = Mutex::new(Ok(Vec::new()));
+        let count = groups.len();
+        let workers = shared.plan.writers.min(count);
+        let pass = Mutex::new(Pass {
+            groups,
+            merged: Vec::new(),
+            error: None,
+        });
+        let lock = || pass.lock().unwrap_or_else(PoisonError::into_inner);
         let next = || {
-            let mut groups = groups.lock().unwrap_or_else(PoisonError::into_inner);
-            groups.pop()
+            let mut pass = lock();
+            match pass.error {
+                None => pass.groups.pop(),
+                Some(_) => None,
+            }
         };
         let work = || {
             while let Some(group) = next() {
-                let run = merge_runs(shared, group);
-                let mut merged = merged.lock().unwrap_or_else(PoisonError::into_inner);
-                match (&mut *merged, run) {
-                    (Ok(runs), Ok(run)) => runs.push(run),
-                    (Ok(_), Err(error)) => *merged = Err(error),
-                    (Err(_), _) => return,
+                match merge_runs(shared, group) {
+                    Ok(run) => lock().merged.push(run),
+                    Err(error) => {
+                        lock().error.get_or_insert(error);
+                    }
                 }
             }
         };
         threads(workers, &work);
-        // Whatever the threads left, so that no run can be lost.
+        // Whatever the threads left.
         work();
-        runs.extend(
-            merged
-                .into_inner()
-                .unwrap_or_else(PoisonError::into_inner)?,
-        );
+        let pass = pass.into_inner().unwrap_or_else(PoisonError::into_inner);
+        if let Some(error) = pass.error {
+            return Err(error);
+        }
+        // A thread that panicked, and whose panic was swallowed, took its group along.
+        if pass.merged.len() != count {
+            return Err(SortError::Unfinished);
+        }
+        runs.extend(pass.merged);
+    }
+    if records(&runs) != before {
+        return Err(SortError::Unfinished);
     }
     Ok(runs)
 }
 
+struct Pass {
+    groups: Vec<Vec<Run>>,
+    merged: Vec<Run>,
+    error: Option<SortError>,
+}
+
 /// One run of several, which are removed once it is whole.
-fn merge_runs(shared: &Shared, runs: Vec<Run>) -> Result<Run, SortError> {
+fn merge_runs(shared: &Shared, mut runs: Vec<Run>) -> Result<Run, SortError> {
     let plan = shared.plan;
-    let index_bytes = runs.iter().map(|run| run.index.bytes()).sum();
+    // The merge reads its inputs from the start, so their indexes make room for the output's.
+    let index_bytes = runs
+        .iter_mut()
+        .map(|run| std::mem::replace(&mut run.index, Index::new()).bytes())
+        .sum();
     let mut block = Vec::with_capacity(plan.block_limit());
     let mut output = RunBuilder::new(
         &shared.folder,

@@ -433,10 +433,10 @@ fn a_reader_stays_failed_after_an_error() {
         fs::write(run.path(), bytes).unwrap();
         let mut reader = run.reader();
         while reader.next().is_ok_and(|record| record.is_some()) {}
+        assert_eq!(reader.current(), (&[][..], &[][..]));
         fs::write(run.path(), &whole).unwrap();
         for _ in 0..2 {
             assert!(matches!(reader.next(), Err(SortError::Damaged { .. })));
-            assert_eq!(reader.current(), (&[][..], &[][..]));
         }
     }
     drop(run);
@@ -492,9 +492,23 @@ fn scoped(count: usize, work: &(dyn Fn() + Sync)) {
     });
 }
 
-/// Sorts `records` with `writers` threads.
-fn sorted(folder: &Arc<SortFolder>, writers: usize, records: &[Record]) -> Sorted {
-    let sorter = sorter(folder, writers, &CancellationToken::new());
+/// Sorts `records` with `writers` threads, which have room for an index that tells something.
+fn sorted(
+    folder: &Arc<SortFolder>,
+    writers: usize,
+    block_bytes: usize,
+    records: &[Record],
+) -> Sorted {
+    let cancel = CancellationToken::new();
+    let plan = SortPlan {
+        writer_bytes: 16 << 10,
+        block_bytes,
+        ..plan(writers)
+    };
+    let grant = Budget::new(plan.bytes())
+        .reserve(plan.bytes(), &cancel)
+        .unwrap();
+    let sorter = Sorter::new(folder, plan, grant, cancel).unwrap();
     fill(&sorter, writers, records);
     sorter.finish_on(&scoped).unwrap()
 }
@@ -544,8 +558,8 @@ fn ranges_hold_every_record_once_and_in_order() {
     let mut expected = records.clone();
     expected.sort();
     // Far more runs than one merge reads, so passes come first.
-    let sorted = sorted(&folder, 4, &records);
-    assert!(files(folder.path()) <= plan(4).fan_in());
+    let sorted = sorted(&folder, 4, 4096, &records);
+    assert!(files(folder.path()) <= 2);
     assert_eq!(sorted.records(), 3000);
     assert_eq!(drain(sorted.range(None, None).unwrap()).unwrap(), expected);
     let cuts = sorted.boundaries(4);
@@ -578,15 +592,22 @@ fn ranges_are_of_like_size_and_cut_another_sort_alike() {
     let records: Vec<Record> = (0u32..2000)
         .map(|i| (i.wrapping_mul(2_654_435_761).to_be_bytes().to_vec(), vec![]))
         .collect();
-    let one = sorted(&folder, 4, &records);
+    let one = sorted(&folder, 4, 512, &records);
     let cuts = one.boundaries(4);
     assert_eq!(cuts.len(), 3);
     for part in ranges(&one, &cuts) {
         assert!((250..1000).contains(&part.len()), "{}", part.len());
     }
-    let other = sorted(&folder, 4, &records[..500]);
-    assert_eq!(ranges(&other, &cuts).concat().len(), 500);
-    let empty = sorted(&folder, 1, &[]);
+    let other = sorted(&folder, 4, 512, &records[..500]);
+    let mut expected = records[..500].to_vec();
+    expected.sort();
+    for (i, part) in ranges(&other, &cuts).into_iter().enumerate() {
+        let within = |(key, _): &&Record| {
+            (i == 0 || *key >= cuts[i - 1]) && cuts.get(i).is_none_or(|cut| key < cut)
+        };
+        assert!(part.iter().eq(expected.iter().filter(within)), "range {i}");
+    }
+    let empty = sorted(&folder, 1, 512, &[]);
     assert!(empty.boundaries(4).is_empty());
     assert!(drain(empty.range(None, None).unwrap()).unwrap().is_empty());
 
@@ -651,5 +672,144 @@ fn a_merge_that_fails_or_is_cancelled_leaves_nothing() {
         }
     };
     assert!(matches!(error, SortError::Cancelled));
+    fs::remove_dir_all(place).unwrap();
+}
+
+/// Records of one length, so that `plan(1)` puts 31 in a run.
+fn numbered(count: u32) -> Vec<Record> {
+    (0..count)
+        .map(|i| (i.to_be_bytes().to_vec(), vec![1; 4]))
+        .collect()
+}
+
+#[test]
+fn a_lent_thread_that_panics_cannot_lose_records() {
+    let place = place("lent");
+    let armed = Arc::new(AtomicBool::new(false));
+    let panics = Arc::clone(&armed);
+    let folder = SortFolder::with_output(
+        &place.join("s"),
+        Box::new(move |path| {
+            assert!(!panics.swap(false, Ordering::Relaxed), "a merge fails");
+            Ok(Box::new(fs::File::create_new(path)?) as _)
+        }),
+    )
+    .unwrap();
+    let sorter = sorter(&folder, 1, &CancellationToken::new());
+    fill(&sorter, 1, &numbered(400));
+    armed.store(true, Ordering::Relaxed);
+    let swallowing = |_, work: &(dyn Fn() + Sync)| {
+        std::thread::scope(|scope| assert!(scope.spawn(work).join().is_err()));
+    };
+    let refused = sorter.finish_on(&swallowing);
+    assert!(matches!(refused, Err(SortError::Unfinished)));
+    assert_eq!(files(folder.path()), 0);
+    fs::remove_dir_all(place).unwrap();
+}
+
+/// A run file that cancels, once armed, when it is flushed.
+struct CancelAtFlush(fs::File, Arc<AtomicBool>, CancellationToken);
+
+impl Write for CancelAtFlush {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.1.load(Ordering::Relaxed) {
+            self.2.cancel();
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_cancel_during_the_last_merge_flush_is_seen() {
+    let place = place("last-flush");
+    let armed = Arc::new(AtomicBool::new(false));
+    let cancel = CancellationToken::new();
+    let (on, stop) = (Arc::clone(&armed), cancel.clone());
+    let folder = SortFolder::with_output(
+        &place.join("s"),
+        Box::new(move |path| {
+            let file = fs::File::create_new(path)?;
+            Ok(Box::new(CancelAtFlush(file, Arc::clone(&on), stop.clone())) as _)
+        }),
+    )
+    .unwrap();
+    let sorter = sorter(&folder, 1, &cancel);
+    // Four runs, one more than a merge reads: one group, and so one flush.
+    fill(&sorter, 1, &numbered(100));
+    assert_eq!(files(folder.path()), 4);
+    armed.store(true, Ordering::Relaxed);
+    assert!(matches!(sorter.finish(), Err(SortError::Cancelled)));
+    assert_eq!(files(folder.path()), 0);
+    fs::remove_dir_all(place).unwrap();
+}
+
+#[test]
+fn indexes_of_long_keys_stay_within_their_share() {
+    let place = place("long-keys");
+    let folder = SortFolder::create(&place.join("s")).unwrap();
+    let cancel = CancellationToken::new();
+    let plan = SortPlan {
+        writer_bytes: 4096,
+        max_record: 300,
+        block_bytes: 320,
+        ..plan(1)
+    };
+    // A share of 256 bytes, which one key of 300 is more than.
+    for length in [60, 300] {
+        for count in [100u32, 2000] {
+            let grant = Budget::new(4096).reserve(4096, &cancel).unwrap();
+            let sorter = Sorter::new(&folder, plan, grant, cancel.clone()).unwrap();
+            let records: Vec<Record> = (0..count)
+                .map(|i| {
+                    let mut key = i.to_be_bytes().to_vec();
+                    key.resize(length, 0);
+                    (key, Vec::new())
+                })
+                .collect();
+            fill(&sorter, 1, &records);
+            let sorted = sorter.finish().unwrap();
+            assert_eq!(drain(sorted.range(None, None).unwrap()).unwrap(), records);
+            let from = &records[records.len() / 2].0;
+            let half = drain(sorted.range(Some(from), None).unwrap()).unwrap();
+            assert_eq!(half, records[records.len() / 2..]);
+            let held: usize = sorted.into_runs().iter().map(|run| run.index.bytes()).sum();
+            assert!(
+                held <= 256,
+                "{held} bytes of index for {count} keys of {length}"
+            );
+        }
+    }
+    fs::remove_dir_all(place).unwrap();
+}
+
+#[test]
+fn no_range_is_empty_where_a_cut_exists() {
+    let place = place("cuts");
+    let folder = SortFolder::create(&place.join("s")).unwrap();
+    let plan = SortPlan {
+        writer_bytes: 8192,
+        block_bytes: 120,
+        ..plan(1)
+    };
+    // One record a block.
+    for (first, second) in [(6, 4), (4, 6), (9, 1), (1, 9)] {
+        let cancel = CancellationToken::new();
+        let grant = Budget::new(8192).reserve(8192, &cancel).unwrap();
+        let sorter = Sorter::new(&folder, plan, grant, cancel).unwrap();
+        let records: Vec<Record> = [
+            vec![(b"a".to_vec(), vec![0; 90]); first],
+            vec![(b"b".to_vec(), vec![0; 90]); second],
+        ]
+        .concat();
+        fill(&sorter, 1, &records);
+        let sorted = sorter.finish().unwrap();
+        for ranges in [2, 4] {
+            assert_eq!(sorted.boundaries(ranges), [b"b"], "{first} and {second}");
+        }
+    }
     fs::remove_dir_all(place).unwrap();
 }

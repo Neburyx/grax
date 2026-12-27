@@ -166,6 +166,9 @@ impl Sorter {
         let runs = std::mem::take(&mut done.runs);
         drop(done);
         let runs = merge::reduce(&self.0, runs, threads)?;
+        if self.0.cancel.is_cancelled() {
+            return Err(SortError::Cancelled);
+        }
         Ok(Sorted::new(runs, self.0))
     }
 }
@@ -227,12 +230,13 @@ impl RunWriter {
                 .then_with(|| record(data, a).cmp(&record(data, b)))
         });
         let plan = self.shared.plan;
+        let index_bytes = make_room(&mut self.runs, plan.index_bytes());
         let mut run = RunBuilder::new(
             &self.shared.folder,
             plan.name,
             &mut self.block,
             plan.block_limit(),
-            plan.index_bytes(),
+            index_bytes,
         )?;
         for entry in index.iter() {
             let (key, payload) = record(data, entry);
@@ -241,16 +245,6 @@ impl RunWriter {
             }
         }
         self.runs.push(run.finish()?);
-        let index_bytes = |runs: &[Run]| runs.iter().map(|run| run.index.bytes()).sum::<usize>();
-        while index_bytes(&self.runs) > plan.index_bytes() {
-            let thinned = self
-                .runs
-                .iter_mut()
-                .filter_map(|run| run.index.thin().then_some(()));
-            if thinned.count() == 0 {
-                break;
-            }
-        }
         self.data = 0;
         self.entries = self.arena.len();
         Ok(())
@@ -275,6 +269,24 @@ impl RunWriter {
         done.finished += 1;
         Ok(())
     }
+}
+
+/// Thins the indexes of `runs`, the largest first, until one more has its part of `share`, and
+/// says how large that part is.
+fn make_room(runs: &mut [Run], share: usize) -> usize {
+    let room = share / (runs.len() + 1);
+    let mut held: usize = runs.iter().map(|run| run.index.bytes()).sum();
+    while held > share - room {
+        let Some(run) = runs.iter_mut().max_by_key(|run| run.index.bytes()) else {
+            break;
+        };
+        let before = run.index.bytes();
+        if !run.index.thin() {
+            break;
+        }
+        held = held - before + run.index.bytes();
+    }
+    share.saturating_sub(held)
 }
 
 /// The key and payload an entry points at.

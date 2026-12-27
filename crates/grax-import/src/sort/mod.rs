@@ -39,6 +39,6 @@ pub enum SortError {
     TooLong { length: usize, max: usize },
     #[error("{0}")]
     Plan(&'static str),
-    #[error("a writer of the sort did not finish")]
+    #[error("a part of the sort did not finish")]
     Unfinished,
 }

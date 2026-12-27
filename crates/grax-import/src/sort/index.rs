@@ -1,5 +1,5 @@
 //! Where in a run a key is: the first keys of some of its blocks, every block at first and
-//! fewer when memory asks for it.
+//! fewer when memory asks for it, down to none: a run without entries is read from its start.
 
 struct Entry {
     offset: u64,
@@ -28,6 +28,13 @@ impl Index {
         if !block.is_multiple_of(self.step) {
             return;
         }
+        // Grown by a quarter, not doubled: the share is counted in what is allocated.
+        if self.entries.len() == self.entries.capacity() {
+            self.entries.reserve_exact(self.entries.len() / 4 + 1);
+        }
+        if self.keys.capacity() - self.keys.len() < key.len() {
+            self.keys.reserve_exact(key.len().max(self.keys.len() / 4));
+        }
         self.keys.extend_from_slice(key);
         self.entries.push(Entry {
             offset,
@@ -37,12 +44,12 @@ impl Index {
     }
 
     pub(crate) fn bytes(&self) -> usize {
-        self.keys.len() + self.entries.len() * size_of::<Entry>()
+        self.keys.capacity() + self.entries.capacity() * size_of::<Entry>()
     }
 
-    /// Drops every second entry; false when only one is left.
+    /// Drops every second entry, or the only one, and gives the memory back; false when empty.
     pub(crate) fn thin(&mut self) -> bool {
-        if self.entries.len() < 2 {
+        if self.entries.is_empty() {
             return false;
         }
         let (mut from, mut to) = (0, 0);
@@ -56,8 +63,17 @@ impl Index {
             }
             from = end;
         }
-        self.entries.truncate(self.entries.len().div_ceil(2));
+        // The only entry goes too: a long key can be more than the whole share.
+        let kept = if self.entries.len() == 1 {
+            to = 0;
+            0
+        } else {
+            self.entries.len().div_ceil(2)
+        };
+        self.entries.truncate(kept);
         self.keys.truncate(to);
+        self.entries.shrink_to_fit();
+        self.keys.shrink_to_fit();
         self.step *= 2;
         true
     }

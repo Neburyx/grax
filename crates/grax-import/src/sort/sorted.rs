@@ -33,27 +33,40 @@ impl Sorted {
         self.runs.iter().map(Run::records).sum()
     }
 
-    /// At most `ranges - 1` rising keys that cut the records into ranges of like size. The
-    /// ranges between them, and before the first and after the last, hold every record once,
-    /// and all records of one key are in one of them. The same keys can cut another sort. Where
-    /// what belongs together is a prefix of the keys, of one length, cut at the cuts' prefixes.
+    /// At most `ranges - 1` rising keys that cut the records into ranges of like size, as
+    /// far as the sizes can be told: they are estimates by block. The ranges between the cuts,
+    /// and before the first and after the last, hold every record once, and all records of
+    /// one key are in one of them. The same keys can cut another sort. Where what belongs
+    /// together is a prefix of the keys, of one length, cut at the cuts' prefixes.
     pub fn boundaries(&self, ranges: usize) -> Vec<Vec<u8>> {
         let mut keys: Vec<_> = self.runs.iter().flat_map(|run| run.index.keys()).collect();
         keys.sort_unstable();
-        let total: u64 = keys.iter().map(|&(_, blocks)| blocks).sum();
-        let mut cuts: Vec<Vec<u8>> = Vec::new();
-        let (mut passed, mut cut) = (0, 1);
-        for (key, blocks) in keys {
-            // In 128 bits, as the product can leave 64.
-            while cut < ranges
-                && u128::from(passed) * ranges as u128 >= u128::from(total) * cut as u128
-            {
-                if passed > 0 && cuts.last().is_none_or(|last| last.as_slice() < key) {
-                    cuts.push(key.to_vec());
-                }
-                cut += 1;
+        keys.dedup_by(|next, kept| {
+            let same = next.0 == kept.0;
+            if same {
+                kept.1 += next.1;
             }
-            passed += blocks;
+            same
+        });
+        let total: u64 = keys.iter().map(|&(_, blocks)| blocks).sum();
+        // In 128 bits, as the products can leave 64.
+        let off = |passed: u64, cut: usize| {
+            (u128::from(passed) * ranges as u128).abs_diff(u128::from(total) * cut as u128)
+        };
+        let mut cuts = Vec::new();
+        // A cut at `keys[at]` leaves `passed` blocks before it.
+        let (mut at, mut passed) = (1, keys.first().map_or(0, |key| key.1));
+        for cut in 1..ranges {
+            if at >= keys.len() {
+                break;
+            }
+            while at + 1 < keys.len() && off(passed + keys[at].1, cut) <= off(passed, cut) {
+                passed += keys[at].1;
+                at += 1;
+            }
+            cuts.push(keys[at].0.to_vec());
+            passed += keys[at].1;
+            at += 1;
         }
         cuts
     }

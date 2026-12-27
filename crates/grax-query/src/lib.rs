@@ -17,6 +17,7 @@ mod dispatch;
 mod eval;
 mod execute;
 mod explain;
+mod label_bitmap;
 mod lexer;
 mod logical;
 mod optimize;

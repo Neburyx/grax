@@ -71,6 +71,20 @@ pub struct ExecCtx<'a, P> {
     pub(crate) deleted: RefCell<Deleted>,
 }
 
+/// [`ExecCtx::check_control`] for work that holds the token and the deadline but no context.
+pub fn check_control(
+    cancel: Option<&CancellationToken>,
+    deadline: Option<Deadline>,
+) -> Result<(), TraverseError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(TraverseError::Cancelled);
+    }
+    if deadline.is_some_and(|d| d.is_expired() || deadline_forced()) {
+        return Err(TraverseError::DeadlineExceeded);
+    }
+    Ok(())
+}
+
 impl<'a, P> ExecCtx<'a, P> {
     /// A context with no cancellation token and no deadline.
     pub fn new(profile: &'a P, governor: &'a MemoryGovernor, caps: Caps) -> Self {
@@ -102,20 +116,7 @@ impl<'a, P> ExecCtx<'a, P> {
     /// `control-test` feature, `control_test::set_deadline_forced(true)` makes an attached deadline
     /// read as passed.
     pub fn check_control(&self) -> Result<(), TraverseError> {
-        if self
-            .cancel
-            .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
-        {
-            return Err(TraverseError::Cancelled);
-        }
-        if self
-            .deadline
-            .is_some_and(|d| d.is_expired() || deadline_forced())
-        {
-            return Err(TraverseError::DeadlineExceeded);
-        }
-        Ok(())
+        check_control(self.cancel.as_ref(), self.deadline)
     }
 
     /// The checkpoint an operator passes before each row it generates or mutation it stages: under

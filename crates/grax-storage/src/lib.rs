@@ -706,6 +706,10 @@ pub trait QueryReadProduct:
     fn forget_records(&self);
     /// A node scan has no more nodes: whatever was held open to follow it is let go.
     fn scan_ended(&self);
+    /// Whether every read sees one committed snapshot, with no writes of its own.
+    fn reads_one_snapshot(&self) -> bool {
+        false
+    }
     /// Whether a node has `label`: `None` when the node is absent. A snapshot keeps the record
     /// for the property reads that follow.
     fn node_has_label(&self, id: NodeId, label: LabelId) -> Result<Option<bool>, StorageError>;
@@ -1227,6 +1231,10 @@ impl LocalTraversalReadProduct for LocalRead<'_> {
 }
 
 impl QueryReadProduct for SnapshotRead {
+    fn reads_one_snapshot(&self) -> bool {
+        true
+    }
+
     fn node(&self, id: NodeId, db: DatabaseId) -> Result<Option<NodeSnapshot>, StorageError> {
         SnapshotRead::node(self, id, db)
     }

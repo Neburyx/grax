@@ -23,9 +23,9 @@ use grax_core::{
 use grax_storage::StorageError;
 use grax_topology::TopologyError;
 use grax_traverse::{
-    map_write_error, Caps, CollectProfile, EvalCell, ExecCtx, Frame, NoProfile, OpId, Operator,
-    Predicate, Predicate as KeepFn, ProfileSink, ProjectFn, ResultRow, ScopeMark, SingleRow, Timed,
-    TraverseError,
+    check_control, map_write_error, Caps, CollectProfile, EvalCell, ExecCtx, Frame, NoProfile,
+    OpId, Operator, Predicate, Predicate as KeepFn, ProfileSink, ProjectFn, ResultRow, ScopeMark,
+    SingleRow, Timed, TraverseError,
 };
 
 /// The 17 V1 root names: the crate root's public surface before the V2 additions.
@@ -111,6 +111,8 @@ const V8_ITEMS: [&str; 2] = ["AfterWrites", "WriteClause"];
 const V9_ITEMS: [&str; 3] = ["IndexSeek", "SeekCandidates", "SeekOpenFn"];
 
 const STORED_COUNT_ITEMS: [&str; 2] = ["StoredCount", "TotalFn"];
+
+const CONTROL_ITEMS: [&str; 1] = ["check_control"];
 
 /// The root's test-only names, each under `CONTROL_GATE`.
 const GATED_ITEMS: [&str; 2] = ["control_test", "cursor_liveness"];
@@ -335,6 +337,20 @@ fn map_write_error_is_a_fn_path_and_index_arms_map() {
     assert!(matches!(
         index_error_to_traverse(IndexStandIn::Encoding),
         TraverseError::Dangling("index")
+    ));
+}
+
+// ---- control ------------------------------------------------------------------------------
+
+/// `label_bitmap.rs`: the token and the deadline checked without a context.
+#[test]
+fn check_control_takes_the_signals_alone() {
+    let cancel = CancellationToken::new();
+    assert!(check_control(Some(&cancel), None).is_ok());
+    cancel.cancel();
+    assert!(matches!(
+        check_control(Some(&cancel), None),
+        Err(TraverseError::Cancelled)
     ));
 }
 
@@ -1029,16 +1045,17 @@ fn every_root_export_is_mirrored() {
         .chain(V8_ITEMS.iter())
         .chain(V9_ITEMS.iter())
         .chain(STORED_COUNT_ITEMS.iter())
+        .chain(CONTROL_ITEMS.iter())
         .map(|s| s.to_string())
         .collect();
     assert_eq!(
         exports, expected,
-        "the crate root is exactly the §1a surface plus the V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7, V8, V9 and stored-count names"
+        "the crate root is exactly the §1a surface plus the V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7, V8, V9, stored-count and control names"
     );
     assert_eq!(
         exports.len(),
-        66,
-        "V1, V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7, V8, V9 and stored-count names do not overlap"
+        67,
+        "V1, V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7, V8, V9, stored-count and control names do not overlap"
     );
 }
 

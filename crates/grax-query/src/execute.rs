@@ -17,6 +17,7 @@
 //! support the P2 `VarLengthExpand` does not expose). `PROFILE`'s execute-and-annotate path (slice
 //! 17) is [`crate::execute_profile`], below.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::ops::Bound;
@@ -59,6 +60,7 @@ use crate::eval::{
     eval, eval_predicate, pred_eq_cell, property_of, read_edge_prop, read_node_prop, EvalCtx,
 };
 use crate::explain::render_plan_with_caps;
+use crate::label_bitmap::LabelBitmaps;
 use crate::logical::AggregateItem;
 use crate::optimize::{
     match_pushed_equality, match_pushed_prefix, match_pushed_range, value_source_candidate,
@@ -4033,6 +4035,13 @@ where
         let scope = self.cur_scope;
         let db = self.db;
         let strict_properties = self.writing;
+        let bitmaps = RefCell::new(LabelBitmaps::new(
+            view,
+            self.governor,
+            self.cancel.clone(),
+            self.deadline,
+            !self.writing && view.reads_one_snapshot(),
+        ));
         Box::new(move |frame: &Frame| -> Result<bool, TraverseError> {
             let ectx = EvalCtx {
                 view,
@@ -4048,8 +4057,10 @@ where
                     Check::Never => false,
                     Check::Label { slot, label } => {
                         let id = frame.node_at(*slot)?;
-                        view.node_has_label(id, *label)?
-                            .ok_or(TraverseError::DanglingNode(id))?
+                        bitmaps.borrow_mut().lists(*label, id)?
+                            || view
+                                .node_has_label(id, *label)?
+                                .ok_or(TraverseError::DanglingNode(id))?
                     }
                     Check::WhereLabel { slot, label, expr } => match frame.get(*slot) {
                         grax_traverse::EvalCell::NodeRef(id) => {

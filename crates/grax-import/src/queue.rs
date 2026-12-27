@@ -103,7 +103,6 @@ mod tests {
     use std::cell::RefCell;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::Sender;
-    use std::sync::Barrier;
     use std::time::Duration;
 
     use super::*;
@@ -175,14 +174,13 @@ mod tests {
         let cancel = CancellationToken::new();
         let (ended, wait) = std::sync::mpsc::channel();
         let wait = Mutex::new(wait);
-        let both = Barrier::new(2);
         let done = each_job(vec![(); 2], 2, &cancel, move |(), job| {
-            both.wait();
             if job == 1 {
                 ENDED.set(Some(Ended(ended.clone())));
             } else {
                 // Until the thread of job 1 is gone, so that its failure is in.
-                wait.lock().unwrap().recv().unwrap();
+                let ended = wait.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                ended.unwrap();
             }
             Err::<(), _>(LoadError::Sink(format!("job {job}").into()))
         });

@@ -6,19 +6,29 @@ mod tests;
 
 use std::sync::Arc;
 
-use grax_core::{CancellationToken, EdgeId, LabelId, NodeId};
+use grax_core::{CancellationToken, EdgeId, LabelId, NodeId, Value};
 use grax_storage::{BulkLoad, BulkRows, RowsHandle, Stretch};
+use grax_wire::MAX_VALUE_BYTES;
 
 use crate::join::{resolved, Cut, Side};
 use crate::load::LoadError;
 use crate::queue::{each_job, range_of, RANGES};
+use crate::row::MAX_ELEMENTS;
 use crate::runs::{AdjacencyRuns, AdjacencySorts, Making, Segments, SortedEnds, Writers};
 use crate::sort::{Budget, Grant, Merge, SortError, SortFolder, Sorted};
+
+/// What a thread holds to write one table.
+const TABLE_THREAD_BYTES: usize = 16 << 20;
+
+/// The most one edge's row takes while it is written: the elements of its lists as values, each
+/// with a text's smallest allocation; its segments put together; and its encoded record, in a
+/// buffer that doubles as it grows.
+const EDGE_ROW_BYTES: usize = MAX_ELEMENTS * (size_of::<Value>() + 16) + 3 * MAX_VALUE_BYTES;
 
 /// What one thread of the edge step holds with ranges of `range` edge ids: the two ends of each
 /// edge of its range, and its table and a row.
 pub(crate) const fn edge_thread_bytes(range: u64) -> usize {
-    (16 << 20) + 16 * range as usize
+    TABLE_THREAD_BYTES + EDGE_ROW_BYTES + 16 * range as usize
 }
 
 fn sort_error(error: SortError) -> LoadError {

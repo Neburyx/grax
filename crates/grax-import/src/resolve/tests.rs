@@ -128,7 +128,7 @@ fn ends_resolve_from_the_files_whatever_the_threads_and_memory() {
     for (name, threads, memory) in [
         ("one", 1, MEMORY),
         ("five", 5, MEMORY),
-        ("small", 8, 96 << 20),
+        ("small", 8, 128 << 20),
     ] {
         let found = run(&scratch, &files, name, threads, memory).unwrap();
         assert_eq!(found.nodes.places.count(), NODES, "{name}");

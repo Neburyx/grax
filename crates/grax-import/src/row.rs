@@ -12,7 +12,7 @@ use crate::{
 
 /// No node or relationship holds more list elements than this: each takes two bytes at least,
 /// stored or in an answer.
-const MAX_ELEMENTS: usize = grax_wire::MAX_VALUE_BYTES / 2;
+pub(crate) const MAX_ELEMENTS: usize = grax_wire::MAX_VALUE_BYTES / 2;
 
 pub enum Row<'a> {
     Node(NodeRow<'a>),

@@ -1,6 +1,6 @@
 //! Node records for a statement that asks for them in ascending id order, as a scan does: one
-//! iterator stepping forward costs less than a point read for each. Whatever it cannot serve is
-//! left to the point read, which also meets whatever error there is to meet.
+//! iterator stepping forward costs less than a point read for each. An engine error it meets is
+//! the read's result; a record past its last is left to the point read.
 
 use std::{cell::RefCell, sync::Arc};
 
@@ -9,13 +9,16 @@ use crate::{
     StorageError,
 };
 
-use super::{codec_error, lease::LeasedIter, traversal::Scan, RocksSnapshot};
+use super::{codec_error, lease::LeasedIter, status::Site, traversal::Scan, RocksSnapshot};
 
 /// Ascending reads in a row before an iterator is worth opening.
 const OPEN_AFTER: u32 = 3;
 /// Entries stepped over towards a key before seeking to it.
 const STEPS: u32 = 4;
-/// Seeks in a row after which point reads are the cheaper way.
+/// Ids further apart than this are sought at once: a step also passes over every removed record
+/// on its way, so the distance bounds what stepping can cost.
+const NEAR: u64 = 64;
+/// Seeks, less the cheap moves between them, after which point reads are the cheaper way.
 const SEEKS: u32 = 8;
 /// Reads an iterator must have served to have paid for itself.
 const WORTH: u32 = 64;
@@ -88,6 +91,7 @@ impl Ascending {
         let mut state = self.0.borrow_mut();
         let descending = id < state.last;
         let next = id > state.last;
+        let distance = id.saturating_sub(state.last);
         state.last = id;
         if state.pause > 0 {
             state.pause -= 1;
@@ -99,28 +103,38 @@ impl Ascending {
                 () => state.ascending,
             };
             if state.ascending >= OPEN_AFTER {
-                state.open(snapshot, encoded.as_bytes());
+                state.open(snapshot, encoded.as_bytes())?;
             }
         } else if descending {
             state.close();
         } else {
-            state.approach(encoded.as_bytes());
+            state.approach(encoded.as_bytes(), distance);
         }
         if let Some(iter) = state.iter.as_mut() {
             let mut inspect = Some(inspect);
-            let done = iter.with_iter(|iter| {
-                let at = iter.key()?;
-                let found = (at == encoded.as_bytes()).then(|| iter.value()).flatten();
-                Some(inspect.take().expect("inspects once")(found))
-            });
-            if let Some(done) = done {
-                if state.seeks >= SEEKS {
-                    state.close();
+            let done = iter.with_iter(|iter| match iter.key() {
+                Some(at) => {
+                    let found = (at == encoded.as_bytes()).then(|| iter.value()).flatten();
+                    Ok(Some(inspect.take().expect("inspects once")(found)))
                 }
-                return done;
+                // No record left, or a failed move, which only the status tells apart.
+                None => iter.status().map(|()| None),
+            });
+            match done {
+                Ok(Some(done)) => {
+                    if state.seeks >= SEEKS {
+                        state.close();
+                    }
+                    return done;
+                }
+                Ok(None) => state.close(),
+                Err(error) => {
+                    state.close();
+                    let latch = snapshot.handle().latch();
+                    return Err(latch.engine_status(&error, Site::Read));
+                }
             }
-            // Past the last record, or an engine error: the point read says which.
-            state.close();
+            drop(state);
             let inspect = inspect.expect("the iterator served nothing");
             return snapshot
                 .handle()
@@ -134,24 +148,25 @@ impl Ascending {
 }
 
 impl State {
-    fn open<R>(&mut self, snapshot: &RocksSnapshot<R>, key: &[u8]) {
+    fn open<R>(&mut self, snapshot: &RocksSnapshot<R>, key: &[u8]) -> Result<(), StorageError> {
         let handle = snapshot.handle();
         let latch = Arc::clone(handle.latch());
-        let opened = Scan::new(CfId::Nodes, TraversalBounds::UNBOUNDED, latch)
-            .and_then(|mut scan| LeasedIter::open(handle, CfId::Nodes, &mut scan));
-        if let Ok(mut iter) = opened {
-            iter.with_iter(|iter| iter.seek(key));
-            self.iter = Some(iter);
-        }
+        let mut scan = Scan::new(CfId::Nodes, TraversalBounds::UNBOUNDED, latch)?;
+        let mut iter = LeasedIter::open(handle, CfId::Nodes, &mut scan)?;
+        iter.with_iter(|iter| iter.seek(key));
+        self.iter = Some(iter);
+        Ok(())
     }
 
-    /// Moves to the first record at or after `key`, which is not before the last one asked for.
-    fn approach(&mut self, key: &[u8]) {
+    /// Moves to the first record at or after `key`, which is `distance` ids past the last one
+    /// asked for.
+    fn approach(&mut self, key: &[u8], distance: u64) {
         let Some(iter) = self.iter.as_mut() else {
             return;
         };
         let sought = iter.with_iter(|iter| {
-            for _ in 0..STEPS {
+            let steps = if distance > NEAR { 0 } else { STEPS };
+            for _ in 0..steps {
                 if iter.key().is_none_or(|at| at >= key) {
                     return false;
                 }
@@ -166,7 +181,7 @@ impl State {
         if sought {
             self.seeks += 1;
         } else {
-            self.seeks = 0;
+            self.seeks = self.seeks.saturating_sub(1);
             self.served += 1;
         }
     }

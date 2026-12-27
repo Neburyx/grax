@@ -213,6 +213,12 @@ fn plant_row_for_test(
 /// later read of a damaged block is a real engine failure. The store must not be open elsewhere.
 #[cfg(test)]
 pub(crate) fn damage_nodes_tables_for_test(store: &Path) {
+    damage_nodes_tables_at_for_test(store, 50);
+}
+
+/// The same, with the byte at `offset` of each file, so that only the block holding it is damaged.
+#[cfg(test)]
+pub(crate) fn damage_nodes_tables_at_for_test(store: &Path, offset: usize) {
     let native = definitions::open_native(
         store,
         definitions::DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
@@ -233,7 +239,7 @@ pub(crate) fn damage_nodes_tables_for_test(store: &Path) {
     assert!(!files.is_empty(), "the flush wrote no table file");
     for path in files {
         let mut contents = std::fs::read(&path).unwrap();
-        contents[50] ^= 0xFF;
+        contents[offset] ^= 0xFF;
         std::fs::write(&path, contents).unwrap();
     }
 }

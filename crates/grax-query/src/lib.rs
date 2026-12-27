@@ -69,7 +69,7 @@ pub use execute::{
     execute_write_and_commit_logged_with, execute_write_and_commit_logged_with_entry,
     execute_write_and_commit_logged_with_fallible_entry, execute_write_and_commit_with,
     execute_write_logged, execute_write_logged_controlled, execute_write_logged_controlled_product,
-    execute_write_product, ChunkSink, ExecError, ExecSink, ResultSet,
+    execute_write_product, ChunkSink, ExecError, ExecSink, ResultSet, StatementRecords,
 };
 pub use explain::{render_plan, render_plan_logged, PlanArg, PlanDocument, PlanNode};
 // Re-export the traversal `Caps` construction so a downstream crate that only depends on `grax-query`

@@ -4758,8 +4758,10 @@ fn keys_sorting_by_an_item(input: &PhysicalPlan, keys: &[OrderItem]) -> Vec<Expr
         .collect()
 }
 
-/// Empties the read's record slots when the statement that filled them ends.
-struct StatementRecords<'a, R: QueryReadProduct>(&'a R);
+/// Empties the read's record slots, and lets go of what it holds open, when the statement that
+/// filled them ends: on success, on error and on unwinding. [`execute`] and its kin hold one; a
+/// caller of [`drive_plan_into_sink`] whose plan reads through a snapshot holds its own.
+pub struct StatementRecords<'a, R: QueryReadProduct>(pub &'a R);
 
 impl<R: QueryReadProduct> Drop for StatementRecords<'_, R> {
     fn drop(&mut self) {

@@ -3053,6 +3053,15 @@ fn ascending_node_reads_go_through_one_iterator_which_is_let_go() {
         db.delete_node(ids[i]).unwrap();
     }
     let view = db.snapshot_read().unwrap();
+    // Committed after the view was taken: its iterator must see none of it.
+    let writing = db.begin_write().unwrap();
+    for i in (0..400).filter(|i| !deleted(*i) && i % 5 == 0) {
+        writing.set_node_prop(ids[i], key, Value::Int(-1)).unwrap();
+    }
+    for i in (0..400).filter(|i| !deleted(*i) && i % 5 == 1) {
+        writing.delete_node(ids[i]).unwrap();
+    }
+    writing.commit().unwrap();
     let read = |i: usize| {
         let found = QueryReadProduct::node_property(&view, ids[i], key).unwrap();
         let expected = (!deleted(i)).then_some(Some(i as i64));
@@ -3097,18 +3106,105 @@ fn ascending_node_reads_go_through_one_iterator_which_is_let_go() {
     assert!(!open());
 
     // A record too long to keep, asked for twice before the scan moves on.
-    let long = PropMap::from([(key, Value::Str("x".repeat(3000)))]);
+    let text = Value::Str("x".repeat(3000));
+    let long = PropMap::from([(key, text.clone())]);
     let long: Vec<NodeId> = (0..10)
         .map(|_| db.create_node(vec![], long.clone()).unwrap())
         .collect();
     let view = db.snapshot_read().unwrap();
     context.reset();
     for id in long.iter().flat_map(|id| [*id; 2]) {
-        assert!(QueryReadProduct::node_property(&view, id, key)
-            .unwrap()
-            .is_some());
+        let found = QueryReadProduct::node_property(&view, id, key).unwrap();
+        assert!(
+            matches!(&found, Some(Some(Value::Str(s))) if s.len() == 3000),
+            "{found:?}"
+        );
     }
     assert!(view.record_iterator_open_for_test());
     let gets = context.metric(PerfMetric::GetFromMemtableCount);
     assert!(gets <= 6, "gets: {gets}");
+}
+
+/// Records 1 to 300 in one table file, their contents too mixed to shrink, with one byte of its
+/// middle damaged. With `overwritten` every record is written again afterwards: a point read is
+/// then answered by the newer copy, and only an iterator, which merges both, meets the damage.
+fn damaged_middle(path: &std::path::Path, overwritten: bool) {
+    drop(Database::create_with_limits(path, WriteLimits::default()).unwrap());
+    let mut state = 1u64;
+    let mut letter = move || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        char::from(b'!' + (state >> 57) as u8 % 90)
+    };
+    let rows: Vec<Row> = (1..=300u64)
+        .map(|id| {
+            let text = Value::Str((0..1000).map(|_| letter()).collect());
+            let record = crate::record::NodeRecord {
+                labels: vec![],
+                props: PropMap::from([(PropKeyId(1), text)]),
+            };
+            let value = crate::record::encode(&record).unwrap();
+            (CfId::Nodes, id.to_be_bytes().to_vec(), value)
+        })
+        .collect();
+    crate::kv::plant_rows_for_test(path, &rows);
+    crate::kv::damage_nodes_tables_at_for_test(path, 150_000);
+    if overwritten {
+        crate::kv::plant_rows_for_test(path, &rows);
+    }
+}
+
+#[test]
+fn an_engine_error_under_the_iterator_is_the_reads_result_and_is_latched() {
+    let open = |overwritten| {
+        let target = TemporaryDatabaseTarget::reserve("iterator-error").unwrap();
+        OwnedTemporaryDatabase::create(&TemporaryCleanupAuthority::new(target), |path| {
+            damaged_middle(path, overwritten);
+            Database::open_with_limits(path, WriteLimits::default())
+        })
+        .unwrap()
+    };
+    let read = |view: &SnapshotRead, id: u64| {
+        QueryReadProduct::node_property(view, NodeId(id), PropKeyId(1)).map(drop)
+    };
+    // The last record before the damaged block.
+    let owned = open(false);
+    let view = owned.handle().snapshot_read().unwrap();
+    let damaged = (1..=300).find(|id| read(&view, *id).is_err()).unwrap();
+    let last_good = damaged - 1;
+    drop(view);
+    owned.close().unwrap();
+
+    let approaches: [(&str, Vec<u64>, u64); 3] = [
+        ("opening", vec![last_good - 1, last_good], last_good + 3),
+        ("step", (last_good - 3..=last_good).collect(), last_good + 1),
+        (
+            "seek",
+            (last_good - 103..=last_good - 100).collect(),
+            last_good + 3,
+        ),
+    ];
+    for (name, before, beyond) in approaches {
+        let owned = open(true);
+        let db = owned.handle();
+        let view = db.snapshot_read().unwrap();
+        for id in before {
+            read(&view, id).expect(name);
+        }
+        db.create_node(vec![], PropMap::new()).expect(name);
+        let failed = read(&view, beyond);
+        assert!(
+            matches!(failed, Err(StorageError::Corrupt(_))),
+            "{name}: {failed:?}"
+        );
+        assert!(!view.record_iterator_open_for_test(), "{name}");
+        let refused = db.create_node(vec![], PropMap::new());
+        assert!(
+            matches!(refused, Err(StorageError::WriteRefused { .. })),
+            "{name}: {refused:?}"
+        );
+        drop(view);
+        owned.close().unwrap();
+    }
 }

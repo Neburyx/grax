@@ -29,7 +29,8 @@ pub(crate) trait PointRead {
     ///
     /// Backends whose ordinary guard cannot outlive a locally opened typed table may override this
     /// method and invoke `inspect` while that table and guard are still alive. The generic default
-    /// retains the existing owned-guard path.
+    /// retains the existing owned-guard path. `inspect` must not read a node record itself: a
+    /// producer may hold a borrow of its own while it runs.
     fn inspect_point<T>(
         &self,
         family: CfId,

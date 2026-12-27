@@ -97,7 +97,9 @@ store cache (fixed)  +  read-executor query reservations  +  output channels
   the read.
 - **The iterator behind a scan's property reads is not charged.** A statement that reads node records
   in ascending order may hold one engine iterator, which pins blocks and files; it is dropped when
-  the node scan ends, when the reads stop ascending, and at the end of the statement.
+  the node scan is seen to end (a `LIMIT` that stops pulling does not), when a read goes to the
+  engine for an earlier node (one served from a kept record does not), and at the end of the
+  statement. While a statement waits for its client, it stays.
 - **Open adjacency cursors are not charged.** An open adjacency cursor's memory (4,096 nominal bytes
   per cursor) is not charged; it follows the number of open cursors, not the amount of data. A known
   limit: the governor is not connected to the topology.

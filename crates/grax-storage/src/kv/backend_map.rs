@@ -166,12 +166,11 @@ fn bulk_load(
     store.owner()?;
     store.writer(CfId::Nodes, 0, work)?.finish()?;
     store.made_files();
-    SelectedBulkStore::check_parts(0, parts)?;
+    store.check_parts(0, parts)?;
     store.ingest(CfId::Nodes, parts, work)?;
-    let meta = store.family_digest(CfId::Meta)?;
     store.close()?;
     store.reopen()?;
-    store.verify(parts, meta)?;
+    store.verify(parts, |_, _: &mut (), _, _| {})?;
     store.drop_marker()?;
     store.release();
     Ok(())
@@ -203,7 +202,6 @@ fn inherent_rows(aliases: &[Binding]) -> Vec<Binding> {
         ("SelectedBulkStore", "check_parts"),
         ("SelectedBulkStore", "made_files"),
         ("SelectedBulkStore", "ingest"),
-        ("SelectedBulkStore", "family_digest"),
         ("SelectedBulkStore", "verify"),
         ("SelectedBulkStore", "drop_marker"),
         ("SelectedBulkStore", "close"),
@@ -301,7 +299,7 @@ fn backend_addition_map_matches_the_compiled_witnesses_for_the_active_selection(
 }
 
 #[test]
-fn backend_addition_map_is_closed_over_12_traits_10_aliases_and_19_inherent_rows() {
+fn backend_addition_map_is_closed_over_12_traits_10_aliases_and_18_inherent_rows() {
     let kinds: Vec<&str> = DOCUMENT
         .lines()
         .skip_while(|line| *line != "## Obligation map")
@@ -317,9 +315,9 @@ fn backend_addition_map_is_closed_over_12_traits_10_aliases_and_19_inherent_rows
             count("inherent"),
             kinds.len()
         ),
-        (12, 10, 19, 41)
+        (12, 10, 18, 40)
     );
-    assert_eq!(witnessed().len(), 41);
+    assert_eq!(witnessed().len(), 40);
 }
 
 #[test]

@@ -160,7 +160,6 @@ Type names are as written in the source; a generic argument list is ignored when
 | `SelectedBulkStore::check_parts` | inherent | `RocksBulkStore` |
 | `SelectedBulkStore::made_files` | inherent | `RocksBulkStore` |
 | `SelectedBulkStore::ingest` | inherent | `RocksBulkStore` |
-| `SelectedBulkStore::family_digest` | inherent | `RocksBulkStore` |
 | `SelectedBulkStore::verify` | inherent | `RocksBulkStore` |
 | `SelectedBulkStore::drop_marker` | inherent | `RocksBulkStore` |
 | `SelectedBulkStore::close` | inherent | `RocksBulkStore` |

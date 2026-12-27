@@ -1,11 +1,24 @@
 //! A bulk load into a new database. Rows go into sorted table files which the engine takes over
 //! whole; until the last step the store carries a marker that keeps every open from accepting it.
 
-use std::path::{Path, PathBuf};
+mod check;
+mod rows;
 
-use grax_core::DatabaseId;
+#[cfg(any(test, feature = "fault-injection"))]
+pub use rows::{
+    AdjacencyWriter, BulkIndex, BulkRows, EdgeWriter, IndexWriter, LabelIndexWriter, NodeWriter,
+    PairWriter, Stretch,
+};
+
+use check::{Check, Tally};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use grax_core::{DatabaseId, LabelId, PropKeyId};
 
 use crate::db::{random_u128, resolve_for_create, store_options, write_fresh_meta};
+#[cfg(any(test, feature = "fault-injection"))]
+use crate::kv::FamilyWriter;
 use crate::kv::{
     engine_file_name,
     family::CfId,
@@ -13,7 +26,7 @@ use crate::kv::{
         flush_parent, DatabaseLifecycle, FolderNow, OwnedFolder, SelectedDatabaseLifecycle,
     },
     owner::{InitializationSession, SelectedInitializationSession},
-    FamilyPart, FamilyWriter, SelectedBulkStore,
+    FamilyPart, SelectedBulkStore,
 };
 use crate::lock::{DatabaseAdmission, PathLock};
 use crate::{MemoryConfig, RecoveryConfig, StorageError};
@@ -167,11 +180,8 @@ impl BulkLoad {
     }
 
     /// A writer for one stretch of `family`'s keys. Writers may run on different threads.
-    #[cfg_attr(
-        not(any(test, feature = "fault-injection")),
-        expect(dead_code, reason = "the row builders are not written yet")
-    )]
-    pub(crate) fn writer(&self, family: CfId) -> Result<FamilyWriter<'_>, StorageError> {
+    #[cfg(any(test, feature = "fault-injection"))]
+    fn writer(&self, family: CfId) -> Result<FamilyWriter<'_>, StorageError> {
         if family == CfId::Meta {
             return Err(StorageError::InvalidArgument {
                 reason: "meta is written from the counters",
@@ -199,11 +209,22 @@ impl BulkLoad {
     /// Takes the parts into the store, writes `meta`, verifies everything after a reopen and
     /// removes the marker. The parts of one family must be given in key order.
     pub fn finish(
-        mut self,
+        self,
         parts: Vec<FamilyPart>,
         counters: BulkCounters,
     ) -> Result<BulkReport, StorageError> {
-        match self.publish(&parts, &counters) {
+        self.finish_indexed(parts, counters, Vec::new())
+    }
+
+    /// As [`BulkLoad::finish`], for a load whose index rows are those of `indexes`.
+    #[doc(hidden)]
+    pub fn finish_indexed(
+        mut self,
+        parts: Vec<FamilyPart>,
+        counters: BulkCounters,
+        indexes: Vec<(LabelId, PropKeyId)>,
+    ) -> Result<BulkReport, StorageError> {
+        match self.publish(&parts, &counters, indexes) {
             Ok(report) => Ok(report),
             Err(error) => Err(self.failed(error)),
         }
@@ -213,8 +234,9 @@ impl BulkLoad {
         &mut self,
         parts: &[FamilyPart],
         counters: &BulkCounters,
+        indexes: Vec<(LabelId, PropKeyId)>,
     ) -> Result<BulkReport, StorageError> {
-        SelectedBulkStore::check_parts(self.id, parts)?;
+        self.store.check_parts(self.id, parts)?;
         self.at(BulkStep::BeforeIngest)?;
         for family in CfId::ALL {
             if parts.iter().any(|part| part.family == family) {
@@ -224,9 +246,9 @@ impl BulkLoad {
         }
         self.at(BulkStep::BeforeMeta)?;
         let session = SelectedInitializationSession::begin(self.store.owner()?)?;
-        write_fresh_meta(&session, DatabaseId(random_u128()?), 1, counters)?;
+        let uuid = DatabaseId(random_u128()?);
+        write_fresh_meta(&session, uuid, 1, counters)?;
         session.commit()?;
-        let meta = self.store.family_digest(CfId::Meta)?;
         self.at(BulkStep::AfterMeta)?;
         self.at(BulkStep::BeforeClose)?;
         self.store.close()?;
@@ -236,7 +258,14 @@ impl BulkLoad {
         self.store.reopen()?;
         self.unheld = false;
         self.at(BulkStep::BeforeVerify)?;
-        self.store.verify(parts, meta)?;
+        let check = Arc::new(Check::new(*counters, uuid, indexes));
+        let rows = Arc::clone(&check);
+        let tallies = self
+            .store
+            .verify(parts, move |family, tally: &mut Tally, key, value| {
+                rows.row(family, tally, key, value)
+            })?;
+        check.finish(tallies)?;
         self.at(BulkStep::AfterVerify)?;
         self.at(BulkStep::BeforeDrop)?;
         self.verify_folder()?;

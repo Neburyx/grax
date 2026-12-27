@@ -8,7 +8,7 @@
 mod backup;
 #[cfg_attr(
     not(any(test, feature = "fault-injection")),
-    expect(dead_code, reason = "the row builders are not written yet")
+    expect(dead_code, reason = "the import command is not written yet")
 )]
 mod bulk;
 mod catalog;
@@ -35,6 +35,12 @@ mod store_signals;
 pub mod tables;
 
 pub use backup::{BackupCost, BackupLimits, BackupReport};
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
+pub use bulk::{
+    AdjacencyWriter, BulkIndex, BulkRows, EdgeWriter, IndexWriter, LabelIndexWriter, NodeWriter,
+    PairWriter, Stretch,
+};
 #[doc(hidden)]
 #[cfg(any(test, feature = "fault-injection"))]
 pub use bulk::{BulkCounters, BulkLoad, BulkReport};

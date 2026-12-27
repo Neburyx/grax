@@ -13,7 +13,7 @@ use grax_core::{LabelId, PropKeyId, PropMap, RelTypeId, Value};
 use grax_storage::tables::{self as t};
 use grax_storage::{
     copy_database, BulkCounters, BulkEngineSettings, BulkHook, BulkLoad, BulkStep, Database,
-    StorageError,
+    SegmentOutcome, StorageError,
 };
 
 type Rows = Vec<(&'static str, Vec<(Vec<u8>, Vec<u8>)>)>;
@@ -50,8 +50,22 @@ fn work_folder(database: &Path) -> PathBuf {
 
 /// The rows of a small database written the ordinary way, and its counters.
 fn source(scratch: &Scratch) -> (Rows, BulkCounters) {
+    source_with_indexes(scratch, &[])
+}
+
+fn source_with_indexes(
+    scratch: &Scratch,
+    indexes: &[(LabelId, PropKeyId)],
+) -> (Rows, BulkCounters) {
     let path = scratch.path("source");
     let database = Database::create(&path).unwrap();
+    let txn = database.begin_write().unwrap();
+    for name in ["a", "b"] {
+        txn.intern_label(name).unwrap();
+    }
+    txn.intern_reltype("r").unwrap();
+    txn.intern_propkey("p").unwrap();
+    txn.commit().unwrap();
     let props = |n: i64| PropMap::from([(PropKeyId(0), Value::Int(n))]);
     let nodes: Vec<_> = (0..6)
         .map(|n| {
@@ -63,6 +77,15 @@ fn source(scratch: &Scratch) -> (Rows, BulkCounters) {
         database
             .create_edge(pair[0], pair[1], RelTypeId(0), props(1))
             .unwrap();
+    }
+    for _ in 0..2 {
+        database
+            .create_edge(nodes[0], nodes[0], RelTypeId(0), props(1))
+            .unwrap();
+    }
+    for &(label, prop) in indexes {
+        let job = database.create_index(label, prop).unwrap();
+        while database.run_index_job_segment(job, 100).unwrap() == SegmentOutcome::Progressed {}
     }
     drop(database);
     let rows = Database::closed_store_rows_for_test(&path).unwrap();
@@ -724,4 +747,170 @@ fn a_replaced_work_folder_is_not_reported_as_left_over() {
     let report = load.finish(Vec::new(), BulkCounters::default()).unwrap();
     assert_eq!(report.work_folder_left, None);
     assert!(work_folder(&database).exists());
+}
+
+fn family<'a>(rows: &'a mut Rows, name: &str) -> &'a mut Vec<(Vec<u8>, Vec<u8>)> {
+    &mut rows
+        .iter_mut()
+        .find(|(family, _)| *family == name)
+        .unwrap()
+        .1
+}
+
+/// Each family is what was written, but the families no longer say the same of one graph.
+#[test]
+fn families_that_disagree_stop_the_load() {
+    let reference = Scratch::new();
+    let source = source(&reference);
+    let number = |n: u64| n.to_be_bytes().to_vec();
+    type Change = Box<dyn Fn(&mut Rows)>;
+    let value = |name: &'static str, value: Vec<u8>| -> Change {
+        Box::new(move |rows| family(rows, name)[0].1 = value.clone())
+    };
+    let row = |name: &'static str, key: Vec<u8>, value: Vec<u8>| -> Change {
+        Box::new(move |rows| family(rows, name).push((key.clone(), value.clone())))
+    };
+    // Node records as stored: labels, then a count of properties and each key, kind and value.
+    let node = |record: &[u8]| value("nodes", record.to_vec());
+    let repeated = "a record with a repeated key or a null property";
+    let changes: Vec<(Change, &str)> = vec![
+        (node(&[1, 0, 2, 0, 2, 0, 0, 2, 0]), repeated),
+        (node(&[1, 0, 1, 0, 0]), repeated),
+        (node(&[1, 0, 1, 9, 2, 0]), "a node outside the totals"),
+        (node(&[2, 0, 0, 0]), "a node record"),
+        // One name that is not text, the same in both directions.
+        (
+            Box::new(|rows| {
+                family(rows, "label_fwd")[1].0 = vec![0xff];
+                family(rows, "label_rev")[1].1 = vec![0xff];
+            }),
+            "a name",
+        ),
+        // One self-loop of two is not counted.
+        (value("self_loop_degree", number(1)), "self-loop counts"),
+        // A relationship counted at another node, with as many in all.
+        (
+            Box::new(move |rows| {
+                let degrees = family(rows, "degree");
+                degrees[0].1 = number(2);
+                degrees.last_mut().unwrap().1 = number(2);
+            }),
+            "degrees",
+        ),
+        (value("out_adj", number(5)), "outgoing adjacency"),
+        (value("in_adj", number(5)), "incoming adjacency"),
+        // Another type, another node: the keys keep their order.
+        (
+            Box::new(|rows| family(rows, "out_pair").last_mut().unwrap().0[19] = 1),
+            "pairs",
+        ),
+        (
+            Box::new(|rows| family(rows, "label_index")[2].0[11] = 5),
+            "label index",
+        ),
+        (value("stat_label_count", number(4)), "label counts"),
+        (
+            value("stat_reltype_count", number(4)),
+            "relationship type counts",
+        ),
+        (value("degree", number(2)), "degrees"),
+        (value("degree", number(0)), "a count of zero"),
+        (
+            row("self_loop_degree", t::k_node_ty(1, 0).to_vec(), number(1)),
+            "self-loop counts",
+        ),
+        (value("label_rev", b"z".to_vec()), "label names"),
+        (value("propkey_rev", b"z".to_vec()), "property key names"),
+        (
+            value("reltype_rev", b"z".to_vec()),
+            "relationship type names",
+        ),
+        (row("prop_index", b"x".to_vec(), Vec::new()), "an index key"),
+        // An index the load was not told of.
+        (
+            row("index_jobs", number(0)[4..].to_vec(), number(1)),
+            "more index rows than indexes",
+        ),
+        (
+            Box::new(|rows| drop(family(rows, "edges").pop())),
+            "the totals",
+        ),
+    ];
+    let refused = |source: &(Rows, BulkCounters), expected: &str| {
+        let scratch = Scratch::new();
+        let database = scratch.path("loaded");
+        let error = run(&database, source, no_hook(), small_files()).unwrap_err();
+        assert!(error.to_string().contains(expected), "{expected}: {error}");
+        assert!(!database.exists(), "{expected}");
+    };
+    for (change, expected) in changes {
+        let mut changed = source.clone();
+        change(&mut changed.0);
+        refused(&changed, expected);
+    }
+    let mut changed = source.clone();
+    changed.1.edges_created += 1;
+    refused(&changed, "the totals");
+    let mut changed = source.clone();
+    changed.1.node_count -= 1;
+    refused(&changed, "outside the totals");
+}
+
+#[test]
+fn a_meta_row_other_than_expected_stops_the_load() {
+    let reference = Scratch::new();
+    let source = source(&reference);
+    let changes: [(&str, Option<&[u8]>); 4] = [
+        (t::M_NEXT_NODE, Some(&[0, 0, 0, 0, 0, 0, 0, 9])),
+        (t::M_UUID, Some(&[1; 16])),
+        (t::M_COMMIT_SEQ, None),
+        (t::M_MAX_DEGREE_BASELINE, Some(&[0; 8])),
+    ];
+    for (key, value) in changes {
+        let scratch = Scratch::new();
+        let database = scratch.path("loaded");
+        let hook = hook_at(BulkStep::AfterClose, move |path| {
+            let options = rocksdb::Options::default();
+            let families = rocksdb::DB::list_cf(&options, path).unwrap();
+            let db = rocksdb::DB::open_cf(&options, path, families).unwrap();
+            let meta = db.cf_handle("meta").unwrap();
+            match value {
+                Some(value) => db.put_cf(&meta, key, value).unwrap(),
+                None => db.delete_cf(&meta, key).unwrap(),
+            }
+        });
+        let error = run(&database, &source, hook, small_files()).unwrap_err();
+        let expected = "does not agree: meta";
+        assert!(error.to_string().contains(expected), "{key}: {error}");
+    }
+}
+
+#[test]
+fn each_count_of_an_index_is_checked_by_itself() {
+    let scratch = Scratch::new();
+    let indexes = [(LabelId(0), PropKeyId(0))];
+    let source = source_with_indexes(&scratch, &indexes);
+    for (damaged, expected) in [
+        (None, ""),
+        (Some("stat_index_entry_count"), "index entry counts"),
+        (Some("stat_index_distinct_count"), "distinct value counts"),
+        (Some("stat_index_value_count"), "value counts"),
+    ] {
+        let mut rows = source.0.clone();
+        if let Some(damaged) = damaged {
+            let (_, rows) = rows.iter_mut().find(|(name, _)| *name == damaged).unwrap();
+            rows[0].1 = 99u64.to_be_bytes().to_vec();
+        }
+        let database = scratch.path(&format!("loaded{}", damaged.unwrap_or_default()));
+        let load = BulkLoad::begin(&database).unwrap();
+        let parts = parts(&load, &rows);
+        let ended = load.finish_indexed(parts, source.1, indexes.to_vec());
+        match damaged {
+            None => drop(ended.unwrap()),
+            Some(_) => {
+                let error = ended.unwrap_err().to_string();
+                assert!(error.ends_with(expected), "{expected}: {error}");
+            }
+        }
+    }
 }

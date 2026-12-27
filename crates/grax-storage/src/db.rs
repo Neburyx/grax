@@ -3957,7 +3957,7 @@ impl crate::Storage for Database {
 
 // ---- meta / counter helpers ----------------------------------------------------------------
 
-fn codec_error(error: CodecError) -> StorageError {
+pub(crate) fn codec_error(error: CodecError) -> StorageError {
     StorageError::Codec(format!("{error:?}"))
 }
 
@@ -5803,6 +5803,27 @@ impl Drop for WriteTxn<'_> {
 
 // ---- coordinator apply functions (operate on an open write txn; no commit) -----------------
 
+/// The record a new node is stored as: labels sorted and without doubles, no null properties.
+pub(crate) fn node_record(labels: &[LabelId], props: PropMap) -> NodeRecord {
+    let mut labels = labels.to_vec();
+    labels.sort_unstable_by_key(|l| l.get());
+    labels.dedup_by_key(|l| l.get());
+    NodeRecord {
+        labels,
+        props: strip_nulls(props),
+    }
+}
+
+/// The record a new edge is stored as.
+pub(crate) fn edge_record(src: NodeId, dst: NodeId, ty: RelTypeId, props: PropMap) -> EdgeRecord {
+    EdgeRecord {
+        src,
+        dst,
+        ty,
+        props: strip_nulls(props),
+    }
+}
+
 /// The one shared implementation for node creation, consumed by both ordinary
 /// `WriteTxn::create_node` and bulk `Batch::create_node` (Phase R Slice 5 sub-slice 5b Story 1) —
 /// same operation order, same cost tally, same maintenance dispatch, over the neutral
@@ -5813,10 +5834,8 @@ fn batch_apply_create_node(
     labels: &[LabelId],
     props: PropMap,
 ) -> Result<(NodeId, WriteCost), StorageError> {
-    let mut labels = labels.to_vec();
-    labels.sort_unstable_by_key(|l| l.get());
-    labels.dedup_by_key(|l| l.get());
-    let props = strip_nulls(props);
+    let rec = node_record(labels, props);
+    let (labels, props) = (&rec.labels, &rec.props);
 
     // Before the id is allocated, so that a refused create stages nothing.
     let pairs: Vec<(u32, u32, &Value)> = labels
@@ -5839,10 +5858,6 @@ fn batch_apply_create_node(
     batch_counter_inc_meta(tables, M_NODE_COUNT)?;
     cost.add(1, 8);
 
-    let rec = NodeRecord {
-        labels: labels.clone(),
-        props: props.clone(),
-    };
     let encoded = encode(&rec)?;
     cost.add(1, 8 + encoded.len() as u64);
     tables.blind_put(
@@ -5851,7 +5866,7 @@ fn batch_apply_create_node(
         LogicalValue::Bytes(&encoded),
     )?;
 
-    for l in &labels {
+    for l in labels {
         let key = k_label(l.get(), node_id);
         tables.blind_put(
             CfId::LabelIndex,
@@ -5860,12 +5875,12 @@ fn batch_apply_create_node(
         )?;
         cost.add(1, 12);
     }
-    for l in &labels {
+    for l in labels {
         batch_stat_inc_u32(tables, CfId::StatLabelCount, l.get())?;
         cost.add(1, 12);
     }
-    for l in &labels {
-        for (k, v) in &props {
+    for l in labels {
+        for (k, v) in props {
             cost.merge(batch_maintain_prop_index_entry(
                 tables,
                 l.get(),
@@ -5962,13 +5977,7 @@ fn batch_apply_create_edge(
     // The id, the live-edge count and the created count, charged together.
     cost.add(1, 24);
 
-    let rec = EdgeRecord {
-        src,
-        dst,
-        ty,
-        props: strip_nulls(props),
-    };
-    let encoded = encode(&rec)?;
+    let encoded = encode(&edge_record(src, dst, ty, props))?;
     cost.add(1, 8 + encoded.len() as u64);
     tables.blind_put(
         CfId::Edges,

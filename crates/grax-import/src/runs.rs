@@ -272,17 +272,17 @@ impl RelationshipSink for EdgeRuns {
         ty: RelTypeId,
         props: &PropMap,
     ) -> Result<(), SinkError> {
-        let bytes = encode_record(props)?;
-        let length = u32::try_from(bytes.len())?;
         self.part.clear();
         self.part.extend_from_slice(&ty.get().to_be_bytes());
-        self.part.extend_from_slice(&length.to_be_bytes());
-        let mut chunks = bytes.chunks(SEGMENT_BYTES);
-        self.part
-            .extend_from_slice(chunks.next().unwrap_or_default());
-        self.segments
-            .push(&segment_key(edge.get(), 0), &self.part)?;
-        for (part, chunk) in (1..).zip(chunks) {
+        // The length, known once the properties are behind it.
+        self.part.extend_from_slice(&[0; 4]);
+        self.part = encode_record(props, std::mem::take(&mut self.part))?;
+        let length = u32::try_from(self.part.len() - SEGMENT_HEADER)?;
+        self.part[4..SEGMENT_HEADER].copy_from_slice(&length.to_be_bytes());
+        let first = self.part.len().min(SEGMENT_HEADER + SEGMENT_BYTES);
+        let (first, rest) = self.part.split_at(first);
+        self.segments.push(&segment_key(edge.get(), 0), first)?;
+        for (part, chunk) in (1..).zip(rest.chunks(SEGMENT_BYTES)) {
             self.segments.push(&segment_key(edge.get(), part), chunk)?;
         }
         Ok(())
@@ -317,7 +317,7 @@ pub(crate) struct Segments<'a> {
 }
 
 impl<'a> Segments<'a> {
-    /// Every edge of `edges` must be in `segments`.
+    /// Every edge of `edges` must be in `segments`, once.
     pub(crate) fn new(segments: &'a Sorted, edges: Range<u64>) -> Result<Self, SortError> {
         let (from, to) = (edges.start.to_be_bytes(), edges.end.to_be_bytes());
         Ok(Self {
@@ -330,6 +330,9 @@ impl<'a> Segments<'a> {
     /// The next edge's type and properties.
     pub(crate) fn next(&mut self) -> Result<Option<(EdgeId, RelTypeId, PropMap)>, LoadError> {
         let Some(edge) = self.edges.next() else {
+            if next(&mut self.records)?.is_some() {
+                return Err(broken("a segment more than the edges have"));
+            }
             return Ok(None);
         };
         let first = part(&mut self.records, edge, 0)?;
@@ -338,18 +341,24 @@ impl<'a> Segments<'a> {
         let [a, b, c, d, e, f, g, h] = *header;
         let ty = RelTypeId(u32::from_be_bytes([a, b, c, d]));
         let length = u32::from_be_bytes([e, f, g, h]) as usize;
-        if length > MAX_VALUE_BYTES || rest.len() > length {
+        // Every part but the last is full, so the length bounds their number.
+        if length > MAX_VALUE_BYTES || rest.len() != length.min(SEGMENT_BYTES) {
             return Err(broken("a segment has a wrong length"));
+        }
+        if length <= SEGMENT_BYTES {
+            let props = decode_record(rest)?;
+            return Ok(Some((EdgeId(edge), ty, props)));
         }
         self.bytes.clear();
         self.bytes.reserve(length);
         self.bytes.extend_from_slice(rest);
         for number in 1.. {
-            if self.bytes.len() >= length {
+            let left = length - self.bytes.len();
+            if left == 0 {
                 break;
             }
             let more = part(&mut self.records, edge, number)?;
-            if more.is_empty() || more.len() > length - self.bytes.len() {
+            if more.len() != left.min(SEGMENT_BYTES) {
                 return Err(broken("a segment has a wrong length"));
             }
             self.bytes.extend_from_slice(more);
@@ -359,12 +368,15 @@ impl<'a> Segments<'a> {
     }
 }
 
+fn next<'a>(records: &'a mut Merge<'_>) -> Result<Option<Record<'a>>, LoadError> {
+    records
+        .next()
+        .map_err(|error| LoadError::Sink(error.into()))
+}
+
 /// The payload of the next record, which must be that part of that edge.
 fn part<'a>(records: &'a mut Merge<'_>, edge: u64, part: u16) -> Result<&'a [u8], LoadError> {
-    let record = records
-        .next()
-        .map_err(|error| LoadError::Sink(error.into()))?;
-    match record {
+    match next(records)? {
         Some((key, payload)) if key == segment_key(edge, part) => Ok(payload),
         _ => Err(broken("a part of a segment is missing")),
     }

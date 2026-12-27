@@ -133,7 +133,7 @@ pub use prop_index::{
 pub use read::{LocalRead, SnapshotRead};
 /// The codec of stored records, for the work files of an import.
 #[doc(hidden)]
-pub use record::{decode as decode_record, encode as encode_record};
+pub use record::{decode_whole as decode_record, encode_onto as encode_record};
 pub use record::{EdgeRecord, NodeRecord};
 pub use registry::{TxnKind, TxnRegistry};
 #[cfg(any(test, feature = "fault-injection"))]

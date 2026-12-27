@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use grax_core::{PropKeyId, Value};
-use grax_storage::BulkLoad;
+use grax_storage::tables::k_prop_index;
+use grax_storage::{order_key, BulkLoad};
 
 use super::*;
-use crate::join::{join, resolved, Cut, Findings};
+use crate::join::{join, resolved, Cut, Findings, ENTRY_BYTES};
 use crate::load::{load_nodes, load_relationships, IndexName, Work};
 use crate::sort::Budget;
 use crate::{GroupKind, Options, Source, Spaces};
@@ -148,17 +149,29 @@ fn the_stages_fill_the_sorts_and_the_ends_resolve() {
     let edge_runs = edge_sorts.finish(relationships.sinks, &threads).unwrap();
 
     assert_eq!(node_runs.ids.records(), NODES);
-    let labels = records(&node_runs.labels);
-    assert_eq!(labels.len() as u64, NODES);
-    assert!(labels.is_sorted());
-    assert_eq!(node_runs.index.records(), (NODES + 1) / 3);
+    // Label `Ln` is the n-th named, and the label of every third node.
+    let label_key =
+        |label: u32, node: u64| [&label.to_be_bytes()[..], &node.to_be_bytes()].concat();
+    let mut labels: Vec<_> = (0..NODES)
+        .map(|n| (label_key((n % 3) as u32, n), Vec::new()))
+        .collect();
+    labels.sort_unstable();
+    assert_eq!(records(&node_runs.labels), labels);
+    let index: Vec<_> = (1..NODES)
+        .step_by(3)
+        .map(|n| {
+            let value = order_key::encode(&Value::Int(n as i64)).unwrap();
+            (k_prop_index(0, 0, &value, n), Vec::new())
+        })
+        .collect();
+    assert_eq!(records(&node_runs.index), index);
     assert_eq!(edge_runs.starts.records(), EDGES);
     assert_eq!(edge_runs.ends.records(), EDGES);
 
     let cut = Cut {
         edges: EDGES,
         edge_range: 512,
-        buffer_bytes: MAX_CHUNK,
+        buffer_bytes: 100 * ENTRY_BYTES,
     };
     let mut sinks = end_sorts.sinks(&making).unwrap();
     let mut findings = Findings::new(1);
@@ -182,6 +195,8 @@ fn the_stages_fill_the_sorts_and_the_ends_resolve() {
     for range in 0..EDGES.div_ceil(512) {
         let starts = resolved(&ends, Side::Start, range, cut, NODES).unwrap();
         let targets = resolved(&ends, Side::End, range, cut, NODES).unwrap();
+        let length = (EDGES - range * 512).min(512) as usize;
+        assert_eq!((starts.len(), targets.len()), (length, length));
         for (edge, (from, to)) in (range * 512..).zip(starts.iter().zip(&targets)) {
             assert_eq!((*from, *to), (edge % NODES, (edge * 7 + 1) % NODES));
         }
@@ -189,6 +204,8 @@ fn the_stages_fill_the_sorts_and_the_ends_resolve() {
 
     let mut found = 0;
     for range in [0..1000, 1000..1008, 1008..1008, 1008..EDGES] {
+        assert_eq!(found, range.start);
+        let end = range.end;
         let mut segments = Segments::new(&edge_runs.segments, range).unwrap();
         while let Some((edge, ty, props)) = segments.next().unwrap() {
             assert_eq!(edge.get(), found);
@@ -199,8 +216,8 @@ fn the_stages_fill_the_sorts_and_the_ends_resolve() {
             assert_eq!(got, format!("{:?}", expected.as_ref()), "{found}");
             found += 1;
         }
+        assert_eq!(found, end);
     }
-    assert_eq!(found, EDGES);
 
     drop((node_runs, edge_runs, ends, folder));
     assert!(!scratch.runs().exists());
@@ -211,7 +228,7 @@ fn a_segment_with_a_part_or_an_edge_missing_is_refused() {
     let props: PropMap = [(PropKeyId(0), Value::Str("x".repeat(3 * SEGMENT_BYTES)))]
         .into_iter()
         .collect();
-    let bytes = encode_record(&props).unwrap();
+    let bytes = encode_record(&props, Vec::new()).unwrap();
     let header = [1_u32.to_be_bytes(), (bytes.len() as u32).to_be_bytes()].concat();
     let parts: Vec<Vec<u8>> = bytes.chunks(SEGMENT_BYTES).map(<[u8]>::to_vec).collect();
     let whole: Vec<([u8; SEGMENT_KEY], Vec<u8>)> = (0..)
@@ -232,6 +249,12 @@ fn a_segment_with_a_part_or_an_edge_missing_is_refused() {
         (without(1), 1, Some("missing")),
         (without(whole.len() - 1), 1, Some("missing")),
         (whole.clone(), 2, Some("missing")),
+        ([&whole[..], &whole[..1]].concat(), 1, Some("missing")),
+        (
+            [&whole[..], &whole[whole.len() - 1..]].concat(),
+            1,
+            Some("more than"),
+        ),
     ];
     for (records, edges, refused) in cases {
         let scratch = Scratch::new();
@@ -257,6 +280,73 @@ fn a_segment_with_a_part_or_an_edge_missing_is_refused() {
             (result, _) => panic!("{refused:?}: {result:?}"),
         }
     }
+}
+
+/// What reading the segments of `edges` edges from these records is refused with.
+fn refused(records: &[([u8; SEGMENT_KEY], Vec<u8>)], edges: u64) -> Option<String> {
+    let scratch = Scratch::new();
+    let cancel = CancellationToken::new();
+    let folder = SortFolder::create(&scratch.runs()).unwrap();
+    let making = making(&folder, &cancel);
+    let sorter = making.sorter("t", SEGMENT_RECORD, &mut grant(1)).unwrap();
+    let mut writer = sorter.writer().unwrap();
+    for (key, payload) in records {
+        writer.push(key, payload).unwrap();
+    }
+    let sorted = sorted(sorter, vec![writer], &threads).unwrap();
+    let mut segments = Segments::new(&sorted, 0..edges).unwrap();
+    loop {
+        match segments.next() {
+            Ok(Some(_)) => {}
+            Ok(None) => return None,
+            Err(error) => return Some(error.to_string()),
+        }
+    }
+}
+
+#[test]
+fn a_segment_uses_its_bytes_up_and_has_its_parts_full() {
+    let record = |part, length: u32, bytes: &[u8]| {
+        let header = [1_u32.to_be_bytes(), length.to_be_bytes()].concat();
+        let start = if part == 0 { &header[..] } else { &[] };
+        (segment_key(0, part), [start, bytes].concat())
+    };
+    // An empty map, and one byte that is none of it.
+    let error = refused(&[record(0, 2, &[0, 1])], 1).unwrap();
+    assert!(error.contains("after a record"), "{error}");
+    let length = SEGMENT_BYTES as u32 + 1;
+    let short = [record(0, length, &[0]), record(1, length, &[0])];
+    let long = [record(0, 1, &[0, 0])];
+    for records in [&short[..], &long] {
+        let error = refused(records, 1).unwrap();
+        assert!(error.contains("wrong length"), "{error}");
+    }
+    let error = refused(&[record(0, 1, &[0]), record(1, 1, &[0])], 1).unwrap();
+    assert!(error.contains("more than the edges"), "{error}");
+}
+
+#[test]
+fn a_range_with_a_full_chunk_is_read_back() {
+    let scratch = Scratch::new();
+    let cancel = CancellationToken::new();
+    let folder = SortFolder::create(&scratch.runs()).unwrap();
+    let making = making(&folder, &cancel);
+    let sorts = EndSorts::new(&making, &mut grant(1)).unwrap();
+    let mut sinks = sorts.sinks(&making).unwrap();
+    let edges = (MAX_CHUNK / ENTRY_BYTES) as u64;
+    let chunk: Vec<u8> = (0..edges as u32)
+        .flat_map(|at| [&at.to_le_bytes()[..], &u64::from(at).to_le_bytes()].concat())
+        .collect();
+    assert_eq!(chunk.len(), MAX_CHUNK);
+    sinks[0].append(Side::End, 0, &chunk).unwrap();
+    let ends = sorts.finish(sinks, &threads).unwrap();
+    let cut = Cut {
+        edges,
+        edge_range: edges,
+        buffer_bytes: MAX_CHUNK,
+    };
+    let found = resolved(&ends, Side::End, 0, cut, edges).unwrap();
+    assert_eq!(found, (0..edges).collect::<Vec<_>>());
 }
 
 /// An output that takes nothing once `full` is set.

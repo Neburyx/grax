@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use grax_core::{LabelId, PropKeyId, Value};
 use grax_index::{EstimateBasis, Index, IndexKey, Predicate, SelectedIndex};
-use grax_storage::{order_key, Catalog, GraphStats, StorageError};
+use grax_storage::{Catalog, GraphStats, StorageError};
 
 use crate::ast::{balanced_chain, BinaryOp, Expr, ExprKind};
 use crate::bind::{
@@ -1126,6 +1126,7 @@ fn populate_value_anchor_selection(
                                 in_atoms: Vec::new(),
                                 prefix_atoms: Vec::new(),
                                 range_atoms: Vec::new(),
+                                list: None,
                             },
                         ));
                         &mut groups.last_mut().expect("group was just appended").1
@@ -1524,6 +1525,24 @@ pub enum ListSource {
 }
 
 impl ListSource {
+    /// Whether the two are the same list whatever the parameters hold.
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        let same = |a: &ValueSource, b: &ValueSource| match (a, b) {
+            (ValueSource::Literal(a), ValueSource::Literal(b)) => {
+                grax_core::cmp::total_cmp(a, b).is_eq()
+            }
+            (ValueSource::Parameter(a), ValueSource::Parameter(b)) => a == b,
+            _ => false,
+        };
+        match (self, other) {
+            (Self::Whole(a), Self::Whole(b)) => same(a, b),
+            (Self::Items(a), Self::Items(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
+            }
+            _ => false,
+        }
+    }
+
     /// The list's length, when `params` or the statement tells it.
     fn len(&self, params: &HashMap<String, Value>) -> Option<usize> {
         match self {
@@ -1537,42 +1556,73 @@ impl ListSource {
         }
     }
 
-    /// The list under `params`; `None` when a value is not known.
-    pub(crate) fn values<'a>(
-        &'a self,
-        params: &'a HashMap<String, Value>,
-    ) -> Option<Vec<&'a Value>> {
-        let known = |source: &'a ValueSource| match source {
-            ValueSource::Literal(value) => Some(value),
-            ValueSource::Parameter(name) => params.get(name),
-            ValueSource::Correlated(_) => None,
-        };
+    /// The list under `params`, borrowed; `None` when a value is not known. What is not a list
+    /// holds of nothing, so it reads as an empty one.
+    pub(crate) fn values<'a>(&'a self, params: &'a HashMap<String, Value>) -> Option<Items<'a>> {
+        let written = |items| Items::Written { items, params };
         match self {
-            Self::Items(items) => items.iter().map(known).collect(),
-            Self::Whole(source) => match known(source)? {
-                Value::List(items) => Some(items.iter().collect()),
-                _ => Some(Vec::new()),
-            },
+            Self::Items(items) => items
+                .iter()
+                .all(|source| known(source, params).is_some())
+                .then(|| written(items)),
+            Self::Whole(source) => Some(Items::Whole(match known(source, params)? {
+                Value::List(items) => items,
+                _ => &[],
+            })),
         }
     }
 }
 
-/// What a seek reads for a list: its values that a property can equal, each once, in index order,
-/// with their keys. `None` when the list holds a list or a map, which the index does not serve.
-pub(crate) fn sought_values<'a>(items: &[&'a Value]) -> Option<Vec<(Vec<u8>, &'a Value)>> {
-    let mut sought = Vec::with_capacity(items.len());
-    for &item in items {
-        match item {
-            Value::List(_) | Value::Map(_) => return None,
-            Value::Null => {}
-            Value::Float(number) if number.is_nan() => {}
-            // A value with no key is in no index, as for `=`.
-            value => sought.extend(order_key::encode(value).ok().map(|key| (key, value))),
+fn known<'a>(source: &'a ValueSource, params: &'a HashMap<String, Value>) -> Option<&'a Value> {
+    match source {
+        ValueSource::Literal(value) => Some(value),
+        ValueSource::Parameter(name) => params.get(name),
+        ValueSource::Correlated(_) => None,
+    }
+}
+
+/// The values of a list whose values are all known.
+#[derive(Clone, Copy)]
+pub(crate) enum Items<'a> {
+    Whole(&'a [Value]),
+    Written {
+        items: &'a [ValueSource],
+        params: &'a HashMap<String, Value>,
+    },
+}
+
+/// The longest list that is sought; a longer one is left to the filter.
+pub(crate) const MAX_SOUGHT_ITEMS: usize = 100_000;
+
+impl<'a> Items<'a> {
+    pub(crate) fn len(self) -> usize {
+        match self {
+            Self::Whole(items) => items.len(),
+            Self::Written { items, .. } => items.len(),
         }
     }
-    sought.sort_by(|a, b| a.0.cmp(&b.0));
-    sought.dedup_by(|a, b| a.0 == b.0);
-    Some(sought)
+
+    pub(crate) fn iter(self) -> impl Iterator<Item = &'a Value> {
+        (0..self.len()).map(move |i| match self {
+            Self::Whole(items) => &items[i],
+            Self::Written { items, params } => {
+                known(&items[i], params).expect("checked when the list was read")
+            }
+        })
+    }
+
+    /// Whether the index can serve the list: not too long, and no list or map in it.
+    pub(crate) fn seekable(self) -> bool {
+        self.len() <= MAX_SOUGHT_ITEMS
+            && !self
+                .iter()
+                .any(|item| matches!(item, Value::List(_) | Value::Map(_)))
+    }
+}
+
+/// Whether a property can be found equal to `value`.
+pub(crate) fn can_equal(value: &Value) -> bool {
+    !matches!(value, Value::Null) && !matches!(value, Value::Float(number) if number.is_nan())
 }
 
 pub(crate) fn list_source(expr: &Expr) -> Option<ListSource> {
@@ -1665,6 +1715,7 @@ struct AtomGroup {
     in_atoms: Vec<SeekAtom>,
     prefix_atoms: Vec<SeekAtom>,
     range_atoms: Vec<SeekAtom>,
+    list: Option<ListPrice>,
 }
 
 impl AtomGroup {
@@ -1706,6 +1757,7 @@ fn push_atom_group(
                 in_atoms: Vec::new(),
                 prefix_atoms: Vec::new(),
                 range_atoms: Vec::new(),
+                list: None,
             });
             groups.last_mut().expect("the group was just appended")
         }
@@ -1771,10 +1823,11 @@ fn family_estimate(
             }
             _ => unreachable!("a present equality family starts with an equality atom"),
         },
-        CandidateFamily::In => match group.in_atoms.first() {
-            Some(SeekAtom::In(list)) => list_estimate(list, key, index),
-            _ => unreachable!("a present IN family starts with an IN atom"),
-        },
+        CandidateFamily::In => list_estimate(
+            group.list.as_ref().expect("priced with the lists"),
+            key,
+            index,
+        ),
         CandidateFamily::Prefix => index.cardinality(key, EstimateBasis::Prefix),
         CandidateFamily::Range => index.cardinality(key, EstimateBasis::Range),
     }
@@ -1785,30 +1838,163 @@ const COUNTED_VALUES: usize = 1000;
 /// The length taken for a list that is not known.
 const UNKNOWN_LIST_LEN: usize = 100;
 
+/// What the planner holds of the list a property is sought by.
+#[derive(Debug)]
+enum ListPrice {
+    Unknown(usize),
+    /// Values spread over the distinct ones in order, and how many those are.
+    Known {
+        sample: Vec<Value>,
+        distinct: u64,
+    },
+}
+
+impl ListPrice {
+    fn of(list: &ListSource, params: &HashMap<String, Value>) -> Self {
+        let Some(items) = list.values(params) else {
+            return Self::Unknown(list.len(params).unwrap_or(UNKNOWN_LIST_LEN));
+        };
+        let mut sought: Vec<&Value> = items.iter().filter(|item| can_equal(item)).collect();
+        sought.sort_unstable_by(|a, b| grax_core::cmp::total_cmp(a, b));
+        sought.dedup_by(|a, b| grax_core::cmp::total_cmp(a, b).is_eq());
+        let counted = sought.len().min(COUNTED_VALUES);
+        Self::Known {
+            sample: (0..counted)
+                .map(|i| sought[i * sought.len() / counted].clone())
+                .collect(),
+            distinct: sought.len() as u64,
+        }
+    }
+}
+
 /// The entries a seek for a list would read: the stored counts of its values, or of values spread
-/// over the sorted list, scaled to all of them.
-fn list_estimate(list: &ListSource, key: IndexKey, index: &impl Index) -> Option<u64> {
+/// over them, scaled to all. A value costs one seek even when nothing has it.
+fn list_estimate(price: &ListPrice, key: IndexKey, index: &impl Index) -> Option<u64> {
     let average = index.cardinality(key, EstimateBasis::Equality)?;
+    Some(match price {
+        ListPrice::Unknown(len) => average.saturating_mul(*len as u64),
+        ListPrice::Known { sample, .. } if sample.is_empty() => 0,
+        ListPrice::Known { sample, distinct } => {
+            let sum: u64 = sample
+                .iter()
+                .map(|value| {
+                    index
+                        .hits(key, &Predicate::Eq(value.clone()), u64::MAX)
+                        .unwrap_or(0)
+                        .max(1)
+                })
+                .sum();
+            sum.saturating_mul(*distinct) / sample.len() as u64
+        }
+    })
+}
+
+/// Leaves a property sought either by one list or by its other filters. A list the index cannot
+/// serve is left to the filter; an equality wins over any list; beside a range or a prefix, the
+/// one that would read less wins.
+fn choose_lists(labels: &[LabelId], groups: &mut Vec<AtomGroup>, index: &impl Index) {
     let no_values = HashMap::new();
     let params = index.values().unwrap_or(&no_values);
-    let Some(sought) = list.values(params).and_then(|items| sought_values(&items)) else {
-        let len = list.len(params).unwrap_or(UNKNOWN_LIST_LEN);
-        return Some(average.saturating_mul(len as u64));
-    };
-    let counted = sought.len().min(COUNTED_VALUES);
-    if counted == 0 {
-        return Some(0);
+    for group in groups.iter_mut() {
+        if group.in_atoms.is_empty() {
+            continue;
+        }
+        let atoms = std::mem::take(&mut group.in_atoms);
+        if group.eq_position.is_none() {
+            group.in_atoms = seekable_lists(atoms, params);
+        }
+        let Some(SeekAtom::In(list)) = group.in_atoms.first() else {
+            group.in_position = None;
+            continue;
+        };
+        let price = ListPrice::of(list, params);
+        let key = labels
+            .iter()
+            .map(|&label| IndexKey {
+                label,
+                prop: group.pid,
+            })
+            .find_map(|key| index.selected_index(key));
+        let has_rest = group.prefix_position.or(group.range_position).is_some();
+        if let Some(selected) = key.filter(|_| has_rest) {
+            if list_wins(group, &price, selected, params, index) {
+                group.prefix_atoms.clear();
+                group.range_atoms.clear();
+                group.prefix_position = None;
+                group.range_position = None;
+            } else {
+                group.in_atoms.clear();
+                group.in_position = None;
+                continue;
+            }
+        }
+        group.list = Some(price);
     }
-    let sum: u64 = (0..counted)
-        .map(|i| {
-            let value = sought[i * sought.len() / counted].1.clone();
-            // No stored count: no node has the value.
-            index
-                .hits(key, &Predicate::Eq(value), u64::MAX)
-                .unwrap_or(0)
-        })
-        .sum();
-    Some(sum.saturating_mul(sought.len() as u64) / counted as u64)
+    groups.retain(|group| {
+        group
+            .eq_position
+            .or(group.in_position)
+            .or(group.prefix_position)
+            .or(group.range_position)
+            .is_some()
+    });
+}
+
+/// The lists of one property that can be sought: once their values are all known, only the one
+/// execution takes, which is the shortest.
+fn seekable_lists(mut atoms: Vec<SeekAtom>, params: &HashMap<String, Value>) -> Vec<SeekAtom> {
+    let values = |atom: &SeekAtom| match atom {
+        SeekAtom::In(list) => list
+            .values(params)
+            .map(|items| (items.seekable(), items.len())),
+        _ => unreachable!("only IN atoms are grouped as lists"),
+    };
+    atoms.retain(|atom| values(atom).is_none_or(|(seekable, _)| seekable));
+    atoms.sort_by_key(|atom| format!("{atom:?}"));
+    if atoms.iter().all(|atom| values(atom).is_some()) {
+        let shortest = atoms
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, atom)| values(atom).map(|(_, len)| len))
+            .map(|(at, _)| at);
+        if let Some(shortest) = shortest {
+            return vec![atoms.swap_remove(shortest)];
+        }
+    }
+    atoms
+}
+
+fn list_wins(
+    group: &AtomGroup,
+    price: &ListPrice,
+    selected: SelectedIndex,
+    params: &HashMap<String, Value>,
+    index: &impl Index,
+) -> bool {
+    let Some(list) = list_estimate(price, selected.key, index) else {
+        return true;
+    };
+    let mut rest = group.prefix_atoms.clone();
+    rest.extend(group.range_atoms.iter().cloned());
+    let family = if group.prefix_atoms.is_empty() {
+        EstimateBasis::Range
+    } else {
+        EstimateBasis::Prefix
+    };
+    match planned_seek(&SeekSource::Conjuncts(rest), params, selected) {
+        Some(PlannedSeek::Empty) => return false,
+        Some(PlannedSeek::Scan) => return true,
+        // Counted no further than the list: fewer entries than that, and the rest wins.
+        Some(PlannedSeek::Seek(predicate)) => {
+            if index.hits(selected.key, &predicate, list).is_some() {
+                return false;
+            }
+        }
+        Some(PlannedSeek::Each) | None => {}
+    }
+    index
+        .cardinality(selected.key, family)
+        .is_none_or(|rest| list < rest)
 }
 
 /// Ranks one complete key group under its highest-precedence present family. The persisted source
@@ -2082,6 +2268,7 @@ fn seek_candidate(
         }
     }
 
+    choose_lists(&labels, &mut groups, index);
     let mut best = None;
     if let Some(ranked) = rank_by_hits(&labels, &groups, index) {
         best = ranked.into_iter().min_by_key(|(rank, ..)| *rank);

@@ -14,8 +14,9 @@ mod prop;
 
 pub use label::{label_seek, LabelSeek};
 pub use prop::{
-    prepare_prop_seek, prepare_selected_prop_seek, prop_seek, selected_index_status,
-    PrepareOutcome, PreparedPropSeek, PropIndex, PropSeek, RangeBound, SelectedIndexStatus,
+    prepare_encoded_eq_seek, prepare_prop_seek, prepare_selected_prop_seek, prop_seek,
+    selected_index_status, PrepareOutcome, PreparedPropSeek, PropIndex, PropSeek, RangeBound,
+    SelectedIndexStatus,
 };
 
 use grax_core::{LabelId, PropKeyId, Value};

@@ -518,14 +518,14 @@ fn a_count_over_a_sought_list_reads_no_node() {
     for (filter, values) in [
         ("n.x IN $v", vec![list(&[5, 6, 5, 99])]),
         ("n.x IN [5, $v, null]", vec![text("a")]),
-        ("n.x IN $v AND n.x IN $w", vec![list(&[5]), list(&[6, 5])]),
+        ("n.x IN $v AND n.x IN $v", vec![list(&[5, 6])]),
         ("n.x = 5 AND n.x IN $v", vec![list(&[5, 6])]),
     ] {
         let answer = count(filter, &values);
         assert_ne!(answer.rows, ["Int(0)"], "{filter}");
         assert_eq!(answer.reads, 0, "{filter} {values:?}");
     }
-    // A list the seek was not made from, and does not cover, is still tested.
+    // Only the list the seek was made from is proven; another is still tested.
     let other = count("n.x IN $v AND n.x IN $w", &[list(&[5]), list(&[6, 7])]);
     assert_eq!(other.rows, ["Int(0)"]);
     assert!(other.reads > 0);

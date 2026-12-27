@@ -391,3 +391,105 @@ fn a_list_competes_by_the_stored_counts_of_its_values() {
         assert_eq!(sought(&view, &src, &HashMap::new()), "votes");
     });
 }
+
+fn plan_of<R: QueryReadProduct>(view: &R, src: &str, values: &HashMap<String, Value>) -> String {
+    let parsed = parse_statement(src).unwrap();
+    let prepared = prepare_statement_with_values(&parsed, view, values).unwrap();
+    format!("{:?}", prepared.physical)
+}
+
+fn ints(items: impl IntoIterator<Item = i64>) -> Value {
+    Value::List(items.into_iter().map(Value::Int).collect())
+}
+
+fn given<const N: usize>(values: [(&str, Value); N]) -> HashMap<String, Value> {
+    HashMap::from(values.map(|(name, value)| (name.to_owned(), value)))
+}
+
+#[test]
+fn a_list_the_index_cannot_serve_leaves_the_other_filters_sought() {
+    with_titles("index-choice-unserved", |db| {
+        let view = db.snapshot_read().unwrap();
+        let nested = Value::List(vec![ints([0]), Value::Int(995)]);
+        for list in [nested, ints(0..100_001)] {
+            let values = given([("votes", list)]);
+            let ranged = query("t.votes >= 990 AND t.votes IN $votes");
+            let plan = plan_of(&view, &ranged, &values);
+            assert!(plan.contains("Lower") && !plan.contains("In("), "{ranged}");
+            let other = query("t.kind = 'short' AND t.votes IN $votes");
+            assert_eq!(sought(&view, &other, &values), "kind");
+            let alone = plan_of(&view, &query("t.votes IN $votes"), &values);
+            assert!(!alone.contains("IndexSeekScan"));
+        }
+        let longest = given([("votes", ints(0..100_000))]);
+        assert!(plan_of(&view, &query("t.votes IN $votes"), &longest).contains("In("));
+    });
+}
+
+#[test]
+fn a_list_and_a_range_leave_the_one_that_reads_less() {
+    with_titles("index-choice-list-range", |db| {
+        let view = db.snapshot_read().unwrap();
+        for limit in ["", " LIMIT 1"] {
+            let plan = |filter: &str, votes: Value| {
+                let src = query(filter) + limit;
+                plan_of(&view, &src, &given([("votes", votes)]))
+            };
+            let wide = plan("t.votes >= 999 AND t.votes IN $votes", ints(0..1000));
+            assert!(wide.contains("Lower") && !wide.contains("In("), "{limit}");
+            let narrow = plan("t.votes >= 0 AND t.votes IN $votes", ints([5]));
+            assert!(
+                narrow.contains("In(") && !narrow.contains("Lower"),
+                "{limit}"
+            );
+        }
+    });
+}
+
+#[test]
+fn of_two_lists_the_shorter_is_priced_and_sought() {
+    with_titles("index-choice-two-lists", |db| {
+        let view = db.snapshot_read().unwrap();
+        let values = given([("a", ints(0..1000)), ("b", ints([950]))]);
+        for lists in [
+            "t.votes IN $a AND t.votes IN $b",
+            "t.votes IN $b AND t.votes IN $a",
+        ] {
+            let src = query(&format!("{lists} AND t.kind = 'short'"));
+            assert_eq!(sought(&view, &src, &values), "votes");
+            let plan = plan_of(&view, &src, &values);
+            assert!(plan.contains("Parameter(\"b\")))]"), "{plan}");
+            assert_eq!(answer(db, &src, &values).len(), 1);
+        }
+    });
+}
+
+#[test]
+fn a_value_no_node_has_still_costs_its_seek() {
+    with_titles("index-choice-absent", |db| {
+        let view = db.snapshot_read().unwrap();
+        let src = query("t.name = 'n0001' AND t.votes IN $votes");
+        let values = given([("votes", ints(5000..5100))]);
+        assert_eq!(sought(&view, &src, &values), "name");
+    });
+}
+
+#[test]
+fn the_values_of_a_sought_list_are_not_in_the_plan() {
+    with_titles("index-choice-list-redacted", |db| {
+        let view = db.snapshot_read().unwrap();
+        let names = Value::List(vec![Value::Str("n0007".into()), Value::Str("n0008".into())]);
+        let values = given([("names", names)]);
+        let src = query("t.name IN $names");
+        let parsed = parse_statement(&src).unwrap();
+        let prepared = prepare_statement_with_values(&parsed, &view, &values).unwrap();
+        let shown = format!(
+            "{:?}{}",
+            prepared.physical,
+            grax_query::render_plan(&prepared.physical)
+        );
+        assert!(shown.contains("IndexSeekScan"), "{shown}");
+        assert!(!shown.contains("n000"), "{shown}");
+        assert_eq!(answer(db, &src, &values).len(), 2);
+    });
+}

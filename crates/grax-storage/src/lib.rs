@@ -669,6 +669,9 @@ pub trait QueryReadProduct:
     fn forget_records(&self);
     /// A node scan has no more nodes: whatever was held open to follow it is let go.
     fn scan_ended(&self);
+    /// Whether a node has `label`: `None` when the node is absent. A snapshot keeps the record
+    /// for the property reads that follow.
+    fn node_has_label(&self, id: NodeId, label: LabelId) -> Result<Option<bool>, StorageError>;
     /// One property of a node: `None` when the node is absent, `Some(None)` when it has no such
     /// property.
     fn node_property(
@@ -1156,6 +1159,10 @@ impl QueryReadProduct for SnapshotRead {
         SnapshotRead::scan_ended(self);
     }
 
+    fn node_has_label(&self, id: NodeId, label: LabelId) -> Result<Option<bool>, StorageError> {
+        read::read_node_has_label(&self.records(), id, label)
+    }
+
     fn node_property(
         &self,
         id: NodeId,
@@ -1229,6 +1236,11 @@ impl QueryReadProduct for LocalRead<'_> {
     fn forget_records(&self) {}
 
     fn scan_ended(&self) {}
+
+    fn node_has_label(&self, id: NodeId, label: LabelId) -> Result<Option<bool>, StorageError> {
+        self.check_ingest_policy()?;
+        read::read_node_has_label(self.selected(), id, label)
+    }
 
     fn node_property(
         &self,

@@ -3812,8 +3812,8 @@ where
                     Check::Never => false,
                     Check::Label { slot, label } => {
                         let id = frame.node_at(*slot)?;
-                        let snap = view.node(id, db)?.ok_or(TraverseError::DanglingNode(id))?;
-                        snap.labels.contains(label)
+                        view.node_has_label(id, *label)?
+                            .ok_or(TraverseError::DanglingNode(id))?
                     }
                     Check::NodeProp { slot, prop, value } => {
                         let id = frame.node_at(*slot)?;

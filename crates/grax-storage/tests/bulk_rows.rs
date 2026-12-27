@@ -1,14 +1,14 @@
 //! A load built row by row holds what a normal load of the same graph holds.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use grax_core::{LabelId, NodeId, PropKeyId, PropMap, RelTypeId, Value};
 use grax_storage::{
-    BulkEngineSettings, BulkIndex, BulkLoad, BulkRows, Database, DictKind, EdgeRecord, NodeRecord,
-    SegmentOutcome, StorageError, Stretch,
+    AdjacencyGroup, BulkEngineSettings, BulkIndex, BulkLoad, BulkRows, Database, DictKind,
+    EdgeRecord, NodeRecord, SegmentOutcome, StorageError, Stretch,
 };
 use proptest::prelude::*;
 
@@ -157,22 +157,90 @@ fn run(rows: BulkRows<'_>, jobs: Vec<Job<'_>>, workers: usize) -> Vec<Stretch> {
 
 /// The stretches of the graph, each of at most `size` rows.
 fn stretches(rows: BulkRows<'_>, graph: &Graph, size: usize, workers: usize) -> Vec<Stretch> {
-    run(rows, jobs(graph, size), workers)
+    stretches_making(rows, graph, size, workers, &[], &Made::default())
 }
 
-/// The keys the node writers make for the indexes.
-type Keys = Mutex<Vec<Vec<u8>>>;
+/// The stretches of the graph's rows, then those of the counts its adjacency shows.
+fn stretches_making(
+    rows: BulkRows<'_>,
+    graph: &Graph,
+    size: usize,
+    workers: usize,
+    indexes: &[BulkIndex],
+    made: &Made,
+) -> Vec<Stretch> {
+    let mut built = run(rows, jobs_indexing(graph, size, indexes, made), workers);
+    built.extend(run(rows, count_jobs(made, size), workers));
+    built
+}
 
-fn jobs(graph: &Graph, size: usize) -> Vec<Job<'_>> {
-    static NONE: Keys = Mutex::new(Vec::new());
-    jobs_indexing(graph, size, &[], &NONE)
+/// Rows and self-loops by node, whether incoming, and type.
+type Groups = BTreeMap<(u64, bool, u32), (u64, u64)>;
+
+/// What the writers hand back for later writers.
+#[derive(Default)]
+struct Made {
+    /// The index keys of the nodes.
+    keys: Mutex<Vec<Vec<u8>>>,
+    groups: Mutex<Groups>,
+}
+
+impl Made {
+    fn group(&self, incoming: bool, group: AdjacencyGroup) {
+        let mut groups = self.groups.lock().unwrap();
+        let at = (group.node.get(), incoming, group.ty.get());
+        let total = groups.entry(at).or_default();
+        total.0 += group.count;
+        total.1 += group.self_loops;
+    }
+}
+
+/// The stretches of the degree and self-loop rows, each of at most `size` rows.
+fn count_jobs(made: &Made, size: usize) -> Vec<Job<'static>> {
+    let groups = made.groups.lock().unwrap();
+    let degrees: Vec<_> = groups
+        .iter()
+        .map(|(&at, &(count, _))| (at, count))
+        .collect();
+    let loops: Vec<_> = groups
+        .iter()
+        .filter(|(at, total)| !at.1 && total.1 > 0)
+        .map(|(&(node, _, ty), &(_, count))| (node, ty, count))
+        .collect();
+    let mut jobs: Vec<Job<'static>> = Vec::new();
+    for chunk in degrees.chunks(size) {
+        let chunk = chunk.to_vec();
+        jobs.push(Box::new(move |rows| {
+            let mut writer = rows.degrees()?;
+            for ((node, incoming, ty), count) in chunk {
+                writer.push(NodeId(node), incoming, RelTypeId(ty), count)?;
+            }
+            writer.finish()
+        }));
+    }
+    for chunk in loops.chunks(size) {
+        let chunk = chunk.to_vec();
+        jobs.push(Box::new(move |rows| {
+            let mut writer = rows.self_loops()?;
+            for (node, ty, count) in chunk {
+                writer.push(NodeId(node), RelTypeId(ty), count)?;
+            }
+            writer.finish()
+        }));
+    }
+    jobs
+}
+
+/// The stretches of the graph's own rows.
+fn jobs<'a>(graph: &'a Graph, size: usize, made: &'a Made) -> Vec<Job<'a>> {
+    jobs_indexing(graph, size, &[], made)
 }
 
 fn jobs_indexing<'a>(
     graph: &'a Graph,
     size: usize,
     indexes: &'a [BulkIndex],
-    keys: &'a Keys,
+    made: &'a Made,
 ) -> Vec<Job<'a>> {
     let mut jobs: Vec<Job<'_>> = vec![
         Box::new(|rows| rows.names(DictKind::Label, &LABELS)),
@@ -184,7 +252,7 @@ fn jobs_indexing<'a>(
             let mut writer = rows.nodes((chunk * size) as u64)?;
             for (ids, picked) in nodes {
                 let take = |key: &[u8]| {
-                    keys.lock().unwrap().push(key.to_vec());
+                    made.keys.lock().unwrap().push(key.to_vec());
                     Ok(())
                 };
                 let stored = writer.push(&labels(ids), props(picked), indexes, take)?;
@@ -237,9 +305,12 @@ fn jobs_indexing<'a>(
                     rows.out_adjacency()?
                 };
                 for (node, ty, edge, other) in chunk {
-                    writer.push(NodeId(node), RelTypeId(ty), edge, NodeId(other))?;
+                    let ended = writer.push(NodeId(node), RelTypeId(ty), edge, NodeId(other))?;
+                    ended.into_iter().for_each(|g| made.group(incoming, g));
                 }
-                writer.finish()
+                let (stretch, last) = writer.finish()?;
+                last.into_iter().for_each(|g| made.group(incoming, g));
+                Ok(stretch)
             }));
         }
     }
@@ -335,6 +406,8 @@ const ORDER: &str = "parts of a family overlap or are out of order";
 const IDS: &str = "stretches of ids do not follow on one another";
 const INDEX: &str = "the label index does not match the nodes";
 const ENDS: &str = "the adjacency does not match the edges";
+const DEGREES: &str = "the degrees do not match the edges";
+const LOOPS: &str = "the self-loop counts do not match the edges";
 const NO_PART: &str = "a table file of this load is in no part";
 
 /// What a load of `built` is refused with; nothing may be left of it.
@@ -365,7 +438,7 @@ fn a_stretch_left_out_given_twice_or_out_of_order_is_refused() {
         for (at, expected) in [(0, left_out), (count / 2, left_out), (count - 1, at_end)] {
             let error = refusal(&graph, |load, graph| {
                 let mut built = stretches(load.rows().unwrap(), graph, 1, 1);
-                assert_eq!(built.len(), 32);
+                assert_eq!(built.len(), 39);
                 built.remove(start + at);
                 built
             });
@@ -374,7 +447,8 @@ fn a_stretch_left_out_given_twice_or_out_of_order_is_refused() {
         let error = refusal(&graph, |load, graph| {
             let rows = load.rows().unwrap();
             let mut built = stretches(rows, graph, 1, 1);
-            let again = vec![jobs(graph, 1).remove(start)];
+            let made = Made::default();
+            let again = vec![jobs(graph, 1, &made).remove(start)];
             built.insert(start, run(rows, again, 1).remove(0));
             built
         });
@@ -388,6 +462,38 @@ fn a_stretch_left_out_given_twice_or_out_of_order_is_refused() {
         let expected = if ids { IDS } else { ORDER };
         assert!(error.contains(expected), "{start} swapped: {error}");
     }
+}
+
+#[test]
+fn counts_that_were_not_all_handed_over_are_refused() {
+    // Three groups on each side and one node with self-loops, after 32 other stretches.
+    let graph = fixed();
+    for (at, expected) in [(32, DEGREES), (37, DEGREES), (38, LOOPS)] {
+        let error = refusal(&graph, |load, graph| {
+            let mut built = stretches(load.rows().unwrap(), graph, 1, 1);
+            built.remove(at);
+            built
+        });
+        assert!(error.contains(expected), "{at} left out: {error}");
+        let error = refusal(&graph, |load, graph| {
+            let rows = load.rows().unwrap();
+            let mut built = stretches(rows, graph, 1, 1);
+            let made = Made::default();
+            run(rows, jobs(graph, 1, &made), 1);
+            // The second writer of the same row, in the place of the first.
+            let again = run(rows, count_jobs(&made, 1), 1);
+            built.push(again.into_iter().nth(at - 32).unwrap());
+            built
+        });
+        assert!(error.contains(expected), "{at} given twice: {error}");
+    }
+    let scratch = Scratch::new();
+    let load = begin(&scratch.path("loaded"));
+    let rows = load.rows().unwrap();
+    let mut degrees = rows.degrees().unwrap();
+    assert!(degrees.push(NodeId(0), false, RelTypeId(0), 0).is_err());
+    let mut loops = rows.self_loops().unwrap();
+    assert!(loops.push(NodeId(0), RelTypeId(0), 0).is_err());
 }
 
 /// A node without labels or edges at the end shows in no count.
@@ -563,9 +669,9 @@ fn indexed_graph() -> Graph {
 
 /// The stretches of the graph with its indexes, the index entries cut every `cut` entries.
 fn indexed_stretches(rows: BulkRows<'_>, graph: &Graph, size: usize, cut: usize) -> Vec<Stretch> {
-    let (indexes, keys) = (definitions(), Keys::default());
-    let mut built = run(rows, jobs_indexing(graph, size, &indexes, &keys), 3);
-    let mut keys = keys.into_inner().unwrap();
+    let (indexes, made) = (definitions(), Made::default());
+    let mut built = stretches_making(rows, graph, size, 3, &indexes, &made);
+    let mut keys = made.keys.into_inner().unwrap();
     keys.sort_unstable();
     let named = INDEXES.map(|(label, prop)| (LabelId(label), PropKeyId(prop)));
     built.push(rows.indexes(&named).unwrap());
@@ -708,7 +814,8 @@ fn index_stretches_that_do_not_fit_are_refused() {
     refused(&|rows, built| stray(rows, built, 4), "not given");
     refused(
         &|rows, built| {
-            let again = run(rows, vec![jobs(&graph, 100).remove(3)], 1);
+            let made = Made::default();
+            let again = run(rows, vec![jobs(&graph, 100, &made).remove(3)], 1);
             built.extend(again);
         },
         "stretches of ids",

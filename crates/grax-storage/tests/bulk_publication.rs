@@ -914,3 +914,20 @@ fn each_count_of_an_index_is_checked_by_itself() {
         }
     }
 }
+
+#[test]
+fn an_index_of_a_name_that_is_not_there_is_refused() {
+    let scratch = Scratch::new();
+    let source = source(&scratch);
+    for index in [(LabelId(2), PropKeyId(0)), (LabelId(0), PropKeyId(1))] {
+        let database = scratch.path("loaded");
+        let load = BulkLoad::begin(&database).unwrap();
+        let parts = parts(&load, &source.0);
+        let mut counters = source.1;
+        (counters.next_index, counters.next_index_job) = (1, 1);
+        let refused = load.finish_indexed(parts, counters, vec![index]);
+        let error = refused.unwrap_err().to_string();
+        assert!(error.ends_with("the names of the indexes"), "{error}");
+        assert!(!database.exists());
+    }
+}

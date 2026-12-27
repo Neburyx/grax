@@ -38,8 +38,8 @@ pub use backup::{BackupCost, BackupLimits, BackupReport};
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
 pub use bulk::{
-    AdjacencyWriter, BulkIndex, BulkRows, EdgeWriter, IndexWriter, LabelIndexWriter, NodeWriter,
-    PairWriter, Stretch,
+    AdjacencyGroup, AdjacencyWriter, BulkIndex, BulkRows, DegreeWriter, EdgeWriter, IndexWriter,
+    LabelIndexWriter, LoopWriter, NodeWriter, PairWriter, Stretch,
 };
 #[doc(hidden)]
 #[cfg(any(test, feature = "fault-injection"))]

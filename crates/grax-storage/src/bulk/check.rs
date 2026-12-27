@@ -407,6 +407,12 @@ impl Check {
         if let Some(at) = all.sums.iter().position(|&sum| sum != 0) {
             return disagree(SUMS[at]);
         }
+        let named = |&(label, prop): &(LabelId, PropKeyId)| {
+            u64::from(label.get()) < c.next_label && u64::from(prop.get()) < c.next_propkey
+        };
+        if !self.indexes.iter().all(named) {
+            return disagree("the names of the indexes");
+        }
         if all.meta != self.expected_meta() {
             return disagree("meta");
         }

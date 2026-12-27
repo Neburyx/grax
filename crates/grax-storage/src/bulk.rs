@@ -6,8 +6,8 @@ mod rows;
 
 #[cfg(any(test, feature = "fault-injection"))]
 pub use rows::{
-    AdjacencyWriter, BulkIndex, BulkRows, EdgeWriter, IndexWriter, LabelIndexWriter, NodeWriter,
-    PairWriter, Stretch,
+    AdjacencyGroup, AdjacencyWriter, BulkIndex, BulkRows, DegreeWriter, EdgeWriter, IndexWriter,
+    LabelIndexWriter, LoopWriter, NodeWriter, PairWriter, Stretch,
 };
 
 use check::{Check, Tally};

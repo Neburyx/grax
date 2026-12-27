@@ -1,26 +1,19 @@
 //! The node files: ids by place in the files, records written, and what the joins and indexes
 //! need handed to a sink.
 
-use std::collections::HashMap;
 use std::io::Read;
 use std::ops::Range;
-use std::path::Path;
-use std::sync::Arc;
 
-use grax_core::{DatabaseId, LabelId, NodeId, PropKeyId, PropMap, ResultCell, Value};
+use grax_core::{DatabaseId, LabelId, NodeId, PropMap, Value};
 use grax_storage::{BulkLoad, BulkRows, RowsHandle, Stretch};
-use grax_wire::{
-    convert_value, EntityNameResolver, WireCell, WireError, WireNode, MAX_VALUE_BYTES,
-};
+use grax_wire::{WireCell, WireNode};
 
-use super::flow::{Flow, InFlight, Job, Team};
-use super::names::MAX_NAME_BYTES;
+use super::flow::{Flow, Job};
+use super::rows::{may_be_too_large, oversized, refusal, wire_props, Limits, PieceNames};
+use super::stage::{self, Work, Worker};
 use super::{LoadError, Names, SinkError};
 use crate::places::Places;
-use crate::{Error, Parser, Piece, Reason, Row, Source, SpaceId};
-
-/// The largest node, as stored and as an answer carries it.
-const MAX_NODE_BYTES: usize = 1 << 20;
+use crate::{Parser, Reason, Row, Source, SpaceId};
 
 /// Takes what a thread finds beside the node records. Each thread has its own.
 pub trait NodeSink: Send + 'static {
@@ -28,14 +21,6 @@ pub trait NodeSink: Send + 'static {
     fn id(&mut self, space: SpaceId, id: &str, node: NodeId) -> Result<(), SinkError>;
     /// A label of a node, once for each.
     fn label(&mut self, label: LabelId, node: NodeId) -> Result<(), SinkError>;
-}
-
-/// How much runs at once.
-pub struct Work<S> {
-    /// The pieces in flight, which bounds the memory. Not zero.
-    pub pieces: usize,
-    /// One for each thread; not empty.
-    pub sinks: Vec<S>,
 }
 
 /// What the node files gave.
@@ -52,16 +37,6 @@ pub struct Nodes<S> {
     pub(crate) places: Places,
 }
 
-/// The ids of a piece's names.
-struct Ids {
-    /// Of the labels, by place.
-    labels: Vec<LabelId>,
-    /// By the header's property number.
-    keys: Vec<PropKeyId>,
-    /// The line whose names did not fit, and why; the ids of the rows before it are all there.
-    refused: Option<(u64, Reason)>,
-}
-
 /// What the pieces settle in turn.
 struct Settled {
     labels: Names,
@@ -76,58 +51,33 @@ pub fn load_nodes<R: Read, S: NodeSink>(
     sources: Vec<Source<R>>,
     work: Work<S>,
 ) -> Result<Nodes<S>, LoadError> {
-    load_within(load, sources, work, MAX_NAME_BYTES)
+    load_within(load, sources, work, Limits::default())
 }
 
 pub(super) fn load_within<R: Read, S: NodeSink>(
     load: &BulkLoad,
     sources: Vec<Source<R>>,
     work: Work<S>,
-    name_room: usize,
+    limits: Limits,
 ) -> Result<Nodes<S>, LoadError> {
-    if work.pieces == 0 || work.sinks.is_empty() {
-        let none = "an import needs a piece and a thread";
-        return Err(grax_storage::StorageError::InvalidArgument { reason: none }.into());
-    }
-    let flow = Arc::new(Flow::new(
-        work.pieces,
-        Settled {
-            labels: Names::default(),
-            prop_keys: Names::default(),
-            name_room,
-            stretches: Vec::new(),
-        },
-    ));
-    // All handles first: nothing may fail between the first thread and the last join.
-    let handles: Result<Vec<_>, _> = work.sinks.iter().map(|_| load.rows_handle()).collect();
-    let mut team = Team::new(&flow);
-    let mut unstarted = None;
-    for (sink, rows) in work.sinks.into_iter().zip(handles?) {
-        let flow = Arc::clone(&flow);
-        let spawned = std::thread::Builder::new()
-            .name("grax-import-worker".to_owned())
-            .spawn(move || run(&flow, rows, sink));
-        match spawned {
-            Ok(thread) => team.add(thread),
-            Err(error) => {
-                unstarted = Some(error);
-                break;
-            }
-        }
-    }
-    let places = match unstarted {
-        Some(_) => Places::default(),
-        None => cut(&flow, sources),
+    stage::check(&work)?;
+    let worker = |sink| {
+        Ok(NodeWorker {
+            rows: load.rows_handle()?,
+            record: limits.record,
+            sink,
+            parser: Parser::default(),
+            parsed: Parsed::default(),
+        })
     };
-    let (sinks, panicked) = team.join();
-    if let Some(error) = unstarted {
-        return Err(LoadError::Thread(error));
-    }
-    let flow = Arc::into_inner(flow).ok_or(LoadError::Panicked)?;
-    let mut settled = flow.finish()?;
-    if panicked {
-        return Err(LoadError::Panicked);
-    }
+    let workers: Result<Vec<_>, LoadError> = work.sinks.into_iter().map(worker).collect();
+    let shared = Settled {
+        labels: Names::default(),
+        prop_keys: Names::default(),
+        name_room: limits.names,
+        stretches: Vec::new(),
+    };
+    let (mut settled, sinks, places) = stage::run(sources, work.pieces, workers?, shared)?;
     settled
         .stretches
         .sort_unstable_by_key(|(number, _)| *number);
@@ -140,67 +90,39 @@ pub(super) fn load_within<R: Read, S: NodeSink>(
     })
 }
 
-/// Cuts the groups one after another and gives each piece its ids.
-fn cut<R: Read>(flow: &Flow<Settled>, sources: Vec<Source<R>>) -> Places {
-    let mut places = Places::default();
-    let mut number = 0;
-    for (group, mut source) in sources.into_iter().enumerate() {
-        let header = Arc::clone(source.header());
-        loop {
-            let Some(mut piece) = flow.free_piece() else {
-                return places;
-            };
-            match source.next_piece(&mut piece) {
-                Ok(true) => {
-                    let first_id = places.take(group, &header, &piece);
-                    let header = Arc::clone(&header);
-                    flow.send(Job {
-                        number,
-                        first_id,
-                        header,
-                        options: source.options(),
-                        piece,
-                    });
-                    number += 1;
-                }
-                Ok(false) => {
-                    flow.give_back(piece);
-                    break;
-                }
-                Err(error) => {
-                    flow.fail(number, error.into());
-                    return places;
-                }
-            }
-        }
-    }
-    places
+struct NodeWorker<S> {
+    rows: RowsHandle,
+    /// The largest node.
+    record: usize,
+    sink: S,
+    parser: Parser,
+    parsed: Parsed,
 }
 
-/// A thread: piece after piece until none is left.
-fn run<S: NodeSink>(flow: &Flow<Settled>, rows: RowsHandle, mut sink: S) -> S {
-    let mut parser = Parser::default();
-    let mut parsed = Parsed::default();
-    while let Some(job) = flow.next_job() {
-        let _in_flight = InFlight::new(flow, job.number);
+impl<S: NodeSink> Worker for NodeWorker<S> {
+    type Shared = Settled;
+    type Sink = S;
+
+    fn piece(&mut self, flow: &Flow<Settled>, job: &Job) -> Result<(), LoadError> {
         // A row that is refused ends the reading; what stands before it is still checked.
-        let refused = parsed.read(&mut parser, &job);
-        let done = parsed
-            .write(flow, rows.rows(), &job, &mut sink)
-            .and_then(|()| refused.map_or(Ok(()), Err));
-        if let Err(error) = done {
-            flow.fail(job.number, error);
+        let refused = self.parsed.read(&mut self.parser, job, self.record);
+        let written = self
+            .parsed
+            .write(flow, self.rows.rows(), job, self.record, &mut self.sink);
+        if oversized(self.parsed.held(), job.options.piece_bytes) {
+            self.parsed = Parsed::default();
+            self.parser = Parser::default();
         }
-        if parsed.give_back(job.options.piece_bytes) {
-            parser = Parser::default();
+        written.and_then(|()| refused.map_or(Ok(()), Err))
+    }
+
+    fn end(self, failed: bool) -> S {
+        // Otherwise the load is left as one that can only be given up.
+        if !failed {
+            self.rows.finish();
         }
-        flow.give_back(job.piece);
+        self.sink
     }
-    // Otherwise the load is left as one that can only be given up.
-    if !flow.failed() {
-        rows.finish();
-    }
-    sink
 }
 
 struct NodeData {
@@ -216,40 +138,28 @@ struct NodeData {
 struct Parsed {
     ids: String,
     rows: Vec<NodeData>,
-    /// The labels of the piece's group, as places in `label_names`: every row has them.
+    /// The labels of the piece's group, as places among its names: every row has them.
     group_labels: Vec<usize>,
     /// Of each row, the other labels it has, each once.
     labels: Vec<usize>,
     /// Of each row, its values by the header's property number.
     props: Vec<(usize, Value)>,
-    /// The labels of the piece in the order of first use, each with the line of it.
-    label_names: Vec<(String, u64)>,
-    label_places: HashMap<String, usize>,
+    names: PieceNames,
     /// By place: the number, from 1, of the last row that took the label; the largest number
     /// for a label of the group.
     taken: Vec<usize>,
-    /// The header's properties that the piece stores, in the order of first use.
-    used: Vec<(usize, u64)>,
-    seen: Vec<bool>,
 }
-
-/// The multiple of a piece's size that the buffers for its rows may stay at.
-const KEPT: usize = 16;
 
 impl Parsed {
     /// Reads the rows of the piece up to the first that is refused.
-    fn read(&mut self, parser: &mut Parser, job: &Job) -> Option<LoadError> {
+    fn read(&mut self, parser: &mut Parser, job: &Job, record: usize) -> Option<LoadError> {
         self.ids.clear();
         self.rows.clear();
         self.group_labels.clear();
         self.labels.clear();
         self.props.clear();
-        self.label_names.clear();
-        self.label_places.clear();
         self.taken.clear();
-        self.used.clear();
-        self.seen.clear();
-        self.seen.resize(job.header.properties().len(), false);
+        self.names.clear(job.header.properties().len());
         let group = job.header.group_labels();
         let mut group_bytes = 0;
         let mut rows = parser.rows(&job.header, job.options, &job.piece);
@@ -290,9 +200,7 @@ impl Parsed {
             }
             let first_prop = self.props.len();
             for (property, value) in node.properties.drain(..) {
-                if !std::mem::replace(&mut self.seen[property], true) {
-                    self.used.push((property, line));
-                }
+                self.names.property(property, line);
                 self.props.push((property, value));
             }
             let row = NodeData {
@@ -301,7 +209,7 @@ impl Parsed {
                 labels: first_label..self.labels.len(),
                 props: first_prop..self.props.len(),
             };
-            if self.answer_too_large(job, &row, group_bytes, job.first_id + at) {
+            if self.answer_too_large(job, &row, group_bytes, job.first_id + at, record) {
                 return Some(refusal(&job.piece, line, Reason::NodeTooLarge));
             }
             self.rows.push(row);
@@ -310,14 +218,10 @@ impl Parsed {
         None
     }
 
+    /// The place of `label` among the piece's names.
     fn place(&mut self, label: &str, line: u64) -> usize {
-        if let Some(&place) = self.label_places.get(label) {
-            return place;
-        }
-        let place = self.label_names.len();
-        self.label_names.push((label.to_owned(), line));
-        self.label_places.insert(label.to_owned(), place);
-        self.taken.push(0);
+        let place = self.names.name(label, line);
+        self.taken.resize(self.names.len(), 0);
         place
     }
 
@@ -327,32 +231,24 @@ impl Parsed {
             + self.rows.capacity() * size_of::<NodeData>()
             + self.labels.capacity() * size_of::<usize>()
             + self.props.capacity() * size_of::<(usize, Value)>()
-            + self.label_names.capacity() * size_of::<(String, u64)>()
-            + self.label_places.capacity() * size_of::<(String, usize)>()
-    }
-
-    /// Drops the buffers if a piece has made them far larger than a piece usually does.
-    fn give_back(&mut self, piece_bytes: usize) -> bool {
-        let large = self.held() > KEPT * piece_bytes.max(1 << 16);
-        if large {
-            *self = Self::default();
-        }
-        large
+            + self.names.held()
     }
 
     /// Whether the node is more than one answer value may be.
-    fn answer_too_large(&self, job: &Job, row: &NodeData, group_bytes: usize, id: u64) -> bool {
+    fn answer_too_large(
+        &self,
+        job: &Job,
+        row: &NodeData,
+        group_bytes: usize,
+        id: u64,
+        limit: usize,
+    ) -> bool {
         let names = job.header.properties();
         let labels = &self.labels[row.labels.clone()];
         let props = &self.props[row.props.clone()];
         // Almost every node is far below; only one that may not be is measured.
-        let label_bytes = labels.iter().map(|&l| 6 * self.label_names[l].0.len() + 3);
-        let prop_bytes = props
-            .iter()
-            .map(|(p, value)| 6 * names[*p].len() + 4 + at_most(value));
-        if 256 + group_bytes + label_bytes.sum::<usize>() + prop_bytes.sum::<usize>()
-            <= MAX_VALUE_BYTES
-        {
+        let own = labels.iter().map(|&l| 6 * self.names.get(l).len() + 3);
+        if !may_be_too_large(limit, group_bytes + own.sum::<usize>(), names, props) {
             return false;
         }
         let cell = WireCell::Node(WireNode {
@@ -363,56 +259,11 @@ impl Parsed {
                 .group_labels
                 .iter()
                 .chain(labels)
-                .map(|&l| self.label_names[l].0.clone())
+                .map(|&l| self.names.get(l).to_owned())
                 .collect(),
-            props: props
-                .iter()
-                .filter_map(|(p, value)| {
-                    let value = ResultCell::Value(value.clone());
-                    let cell = convert_value(&value, &NoNames).ok()?;
-                    Some((names[*p].clone(), cell))
-                })
-                .collect(),
+            props: wire_props(names, props),
         });
-        cell.validate_response_size(MAX_VALUE_BYTES).is_err()
-    }
-
-    /// Gives the piece's names their ids, row by row, so that where the room for names ends
-    /// does not depend on the pieces.
-    fn settle(&self, job: &Job, settled: &mut Settled) -> Ids {
-        let header = job.header.properties();
-        let room = &mut settled.name_room;
-        let mut ids = Ids {
-            labels: Vec::with_capacity(self.label_names.len()),
-            keys: vec![PropKeyId(0); header.len()],
-            refused: None,
-        };
-        let mut used = self.used.iter().peekable();
-        let mut new_labels = self.label_names.iter().peekable();
-        loop {
-            let label_line = new_labels.peek().map(|(_, line)| *line);
-            let key_line = used.peek().map(|(_, line)| *line);
-            let label_next = match (label_line, key_line) {
-                (None, None) => return ids,
-                (label, key) => label.is_some_and(|label| key.is_none_or(|key| label <= key)),
-            };
-            if label_next {
-                if let Some((name, line)) = new_labels.next() {
-                    match settled.labels.id(name, room) {
-                        Ok(id) => ids.labels.push(LabelId(id)),
-                        Err(reason) => ids.refused = Some((*line, reason)),
-                    }
-                }
-            } else if let Some(&(property, line)) = used.next() {
-                match settled.prop_keys.id(&header[property], room) {
-                    Ok(id) => ids.keys[property] = PropKeyId(id),
-                    Err(reason) => ids.refused = Some((line, reason)),
-                }
-            }
-            if ids.refused.is_some() {
-                return ids;
-            }
-        }
+        cell.validate_response_size(limit).is_err()
     }
 
     /// Settles the piece's names in its turn, then writes its table.
@@ -421,35 +272,40 @@ impl Parsed {
         flow: &Flow<Settled>,
         rows: BulkRows<'_>,
         job: &Job,
+        limit: usize,
         sink: &mut S,
     ) -> Result<(), LoadError> {
-        let settled = flow.in_turn(job.number, |settled| self.settle(job, settled));
+        let settled = flow.in_turn(job.number, |settled| {
+            let header = job.header.properties();
+            let Settled {
+                labels,
+                prop_keys,
+                name_room,
+                ..
+            } = settled;
+            self.names.settle(header, labels, prop_keys, name_room)
+        });
         // An earlier piece failed: this one is given up.
-        let Some(settled) = settled else {
+        let Some(ids) = settled else {
             return Ok(());
         };
-        let Ids {
-            labels: label_ids,
-            keys,
-            refused,
-        } = settled;
-        let fits = |line| refused.as_ref().is_none_or(|(end, _)| line < *end);
 
         let mut writer = rows.nodes(job.first_id)?;
         let mut props = self.props.drain(..);
         let mut labels = Vec::new();
-        let rows_with_names = self.rows.iter().take_while(|row| fits(row.line));
+        let rows_with_names = self.rows.iter().take_while(|row| ids.fits(row.line));
         for (id, row) in (job.first_id..).zip(rows_with_names) {
             labels.clear();
             let own = &self.labels[row.labels.clone()];
-            labels.extend(self.group_labels.iter().chain(own).map(|&l| label_ids[l]));
+            let all = self.group_labels.iter().chain(own);
+            labels.extend(all.map(|&l| LabelId(ids.names[l])));
             let values: PropMap = props
                 .by_ref()
                 .take(row.props.len())
-                .map(|(property, value)| (keys[property], value))
+                .map(|(property, value)| (ids.keys[property], value))
                 .collect();
             let stored = writer.push(&labels, values, &[], |_| Ok(()))?;
-            if writer.record_bytes() > MAX_NODE_BYTES {
+            if writer.record_bytes() > limit {
                 return Err(refusal(&job.piece, row.line, Reason::NodeTooLarge));
             }
             if let Some((space, text)) = &row.id {
@@ -461,7 +317,7 @@ impl Parsed {
             }
         }
         drop(props);
-        if let Some((line, reason)) = refused {
+        if let Some((line, reason)) = ids.refused {
             return Err(refusal(&job.piece, line, reason));
         }
         let mut stretch = writer.finish()?;
@@ -475,58 +331,15 @@ impl Parsed {
     }
 }
 
-/// The refusal of the row at `line` of `piece`.
-fn refusal(piece: &Piece, line: u64, reason: Reason) -> LoadError {
-    LoadError::from(Error {
-        file: piece
-            .path()
-            .map_or_else(|| Path::new("").into(), Arc::clone),
-        file_index: piece.file_index(),
-        line,
-        column: None,
-        reason,
-    })
-}
-
-/// No less than the bytes of `value` in an answer: a byte of text takes six at most.
-fn at_most(value: &Value) -> usize {
-    match value {
-        Value::Null | Value::Bool(_) => 8,
-        Value::Int(_) | Value::Float(_) => 64,
-        Value::Str(text) => 6 * text.len() + 2,
-        Value::Bytes(bytes) => 2 * bytes.len() + 64,
-        Value::List(items) => 2 + items.iter().map(|item| at_most(item) + 1).sum::<usize>(),
-        Value::Map(map) => {
-            let entry = |(key, item): (&String, &Value)| 6 * key.len() + 4 + at_most(item);
-            64 + map.iter().map(entry).sum::<usize>()
-        }
-    }
-}
-
-/// A plain value names nothing.
-struct NoNames;
-
-impl EntityNameResolver for NoNames {
-    fn label(&self, _: LabelId) -> Result<&str, WireError> {
-        Err(WireError::InvalidEntity)
-    }
-
-    fn reltype(&self, _: grax_core::RelTypeId) -> Result<&str, WireError> {
-        Err(WireError::InvalidEntity)
-    }
-
-    fn propkey(&self, _: PropKeyId) -> Result<&str, WireError> {
-        Err(WireError::InvalidEntity)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
     use std::path::Path;
 
+    use std::sync::Arc;
+
     use super::*;
-    use crate::{GroupKind, Options, Spaces};
+    use crate::{GroupKind, Options, Piece, Spaces};
 
     #[test]
     fn buffers_that_a_piece_blew_up_are_dropped() {
@@ -546,10 +359,13 @@ mod tests {
             piece,
         };
         let mut parsed = Parsed::default();
-        assert!(parsed.read(&mut Parser::default(), &job).is_none());
+        let record = Limits::default().record;
+        assert!(parsed.read(&mut Parser::default(), &job, record).is_none());
         let large = parsed.held();
-        assert!(!parsed.give_back(large));
-        assert!(parsed.give_back(1));
-        assert!(parsed.held() == 0, "{}", parsed.held());
+        // The text of the names is counted, not only their places.
+        assert!(large >= 2 * labels.concat().len(), "{large}");
+        assert!(!oversized(large, large));
+        assert!(oversized(large, 1));
+        assert_eq!(Parsed::default().held(), 0);
     }
 }

@@ -8,6 +8,7 @@ use grax_core::{LabelId, NodeId, PropKeyId, Value};
 use grax_storage::{BulkLoad, Database, DictKind};
 
 use super::nodes::load_within;
+use super::rows::Limits;
 use super::*;
 use crate::{GroupKind, Options, Reason, Source, SpaceId, Spaces};
 
@@ -231,19 +232,27 @@ fn a_label_given_more_than_once_is_stored_once() {
     assert_eq!(loaded.nodes[2].0, [0, 2]);
 }
 
+/// The usual limits, with `names` bytes for the names.
+fn room(names: usize) -> Limits {
+    Limits {
+        names,
+        ..Limits::default()
+    }
+}
+
 /// What the node stage refuses `groups` with; the load is then given up.
 fn refused(
     groups: &Groups,
     piece_bytes: usize,
     end: End,
     work: Work<Collect>,
-    name_room: usize,
+    limits: Limits,
 ) -> LoadError {
     let scratch = Scratch::new();
     let path = scratch.0.join("db");
     let load = BulkLoad::begin(&path).unwrap();
     let sources = sources(groups, piece_bytes, end);
-    let Err(error) = load_within(&load, sources, work, name_room) else {
+    let Err(error) = load_within(&load, sources, work, limits) else {
         panic!("loaded");
     };
     // Every thread has ended and let its handle go unfinished: nothing can be published.
@@ -272,7 +281,7 @@ fn the_earliest_bad_row_is_reported_whatever_the_threads() {
         group(&[], &["m:int\ny\n"]),
     ];
     for round in 0..40 {
-        let error = refused(&groups, 1 + round % 7, End::Stop, work(4, 5), 100);
+        let error = refused(&groups, 1 + round % 7, End::Stop, work(4, 5), room(100));
         let (file, line, reason) = refusal(error);
         assert_eq!((file.as_str(), line), ("g0f1", 24), "{round}");
         assert!(matches!(reason, Reason::Value { .. }), "{reason}");
@@ -284,7 +293,13 @@ fn names_beyond_their_room_are_refused_at_the_row_that_brings_them() {
     // `ab` and `cd` take four bytes; the label of the third row is one too many.
     let groups = vec![group(&[], &["ab:ID,:LABEL\n1,cd\n2,cd\n3,e\n"])];
     for piece_bytes in [1, 100] {
-        let (_, line, reason) = refusal(refused(&groups, piece_bytes, End::Stop, work(3, 3), 4));
+        let (_, line, reason) = refusal(refused(
+            &groups,
+            piece_bytes,
+            End::Stop,
+            work(3, 3),
+            room(4),
+        ));
         assert_eq!(line, 4);
         assert!(matches!(reason, Reason::TooManyNames), "{reason}");
     }
@@ -301,7 +316,7 @@ fn a_node_over_one_mebibyte_is_refused_as_stored_or_as_answered() {
     let fits = format!("s\n{}\n", "y".repeat(400_000));
     for groups in [answered, stored] {
         let groups = vec![group(&[], &[&groups])];
-        let (_, line, reason) = refusal(refused(&groups, 4, End::Stop, work(2, 2), 100));
+        let (_, line, reason) = refusal(refused(&groups, 4, End::Stop, work(2, 2), room(100)));
         assert_eq!(line, 3);
         assert!(matches!(reason, Reason::NodeTooLarge), "{reason}");
     }
@@ -322,7 +337,7 @@ fn a_sink_that_fails_or_panics_stops_the_import() {
             for sink in &mut work.sinks {
                 sink.fail_at = Some((37, panics));
             }
-            let error = refused(&groups, 8, End::Stop, work, 100);
+            let error = refused(&groups, 8, End::Stop, work, room(100));
             match error {
                 LoadError::Panicked => assert!(panics),
                 LoadError::Sink(error) => {
@@ -337,7 +352,7 @@ fn a_sink_that_fails_or_panics_stops_the_import() {
 #[test]
 fn a_read_that_fails_stops_the_import() {
     let groups = vec![group(&[], &["a\n1\n2\n3\n"])];
-    let (_, _, reason) = refusal(refused(&groups, 2, End::Fail, work(2, 2), 100));
+    let (_, _, reason) = refusal(refused(&groups, 2, End::Fail, work(2, 2), room(100)));
     assert!(matches!(reason, Reason::Io(_)), "{reason}");
 }
 
@@ -351,11 +366,19 @@ fn an_import_without_a_thread_or_a_piece_is_refused() {
     }
 }
 
+/// Limits under which a small row is too large, for tests that read one many times.
+fn small(names: usize) -> Limits {
+    Limits {
+        names,
+        record: 2_000,
+    }
+}
+
 #[test]
 fn the_first_refusal_in_a_file_wins_whatever_the_pieces() {
     // Too large as stored, small as answered.
-    let large = vec!["1"; 130_000].join(";");
-    let answer = "\u{1}".repeat(200_000);
+    let large = vec!["1"; 300].join(";");
+    let answer = "\u{1}".repeat(400);
     let header = "f:float[],s,:LABEL\n";
     let fine = "1,,a\n";
     let large = format!("{large},,a\n");
@@ -376,8 +399,8 @@ fn the_first_refusal_in_a_file_wins_whatever_the_pieces() {
     for (rows, line, kind) in cases {
         let text = format!("{header}{}", rows.concat());
         let groups = vec![group(&[], &[&text])];
-        for piece_bytes in [1, 64, 1 << 19, 1 << 22] {
-            let error = refused(&groups, piece_bytes, End::Stop, work(3, 3), 3);
+        for piece_bytes in [1, 64, 1 << 10, 1 << 22] {
+            let error = refused(&groups, piece_bytes, End::Stop, work(3, 3), small(3));
             let (_, found, reason) = refusal(error);
             let found_kind = match reason {
                 Reason::NodeTooLarge => "node",

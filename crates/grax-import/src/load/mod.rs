@@ -4,13 +4,16 @@
 mod flow;
 mod names;
 mod nodes;
+mod rows;
+mod stage;
 #[cfg(test)]
 mod tests;
 
 use grax_storage::StorageError;
 
 pub use names::Names;
-pub use nodes::{load_nodes, NodeSink, Nodes, Work};
+pub use nodes::{load_nodes, NodeSink, Nodes};
+pub use stage::Work;
 
 use crate::Error;
 

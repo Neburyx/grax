@@ -149,7 +149,8 @@ impl<S> Flow<S> {
         keep(&mut self.lock().shared);
     }
 
-    /// Records that piece `number` failed. A panic outranks every refusal.
+    /// Records that piece `number` failed. A panic outranks every refusal, also an earlier one:
+    /// that the report does not depend on the threads holds for refusals, not for panics.
     pub(crate) fn fail(&self, number: u64, error: LoadError) {
         let mut state = self.lock();
         let replaces = match &state.failure {

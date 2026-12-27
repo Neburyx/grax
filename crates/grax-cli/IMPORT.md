@@ -153,19 +153,19 @@ A file whose name holds a comma cannot be given: rename it. In `--nodes` and `--
 the text before the first `=` of the value is read as labels or a type. For a file whose name
 holds `=` and that has none, put an empty one in front: `--nodes==a=b.csv`.
 
-The command starts by printing the most threads it will use and the memory it has chosen. **In a container, give
-`--memory`**: the default is read from the machine and its control group, and can be more than the
-container may use.
+The command starts by printing the most threads it will use and the memory it has chosen. **In a
+container, give `--memory`**: the default is read from the machine and its control group, and can be
+more than the container may use.
 
 ## Disk space
 
 The database, the work files and the sort files all need room, and the sort files are large. With
 `--temp` the sort files can go to another volume.
 
-Before the steps that write much, the command estimates what the step needs. Where the volume
-does not have it, the first checks warn and the later ones stop. It is an estimate and can be wrong in either direction.
-`--no-space-check` turns the refusal off. A volume that fills up then ends the import with an
-error.
+Before the steps that write much, the command estimates what the step needs. Where the volume does
+not have it, the first checks warn and the later ones stop. It is an estimate and can be wrong in
+either direction. `--no-space-check` turns the refusal off. A volume that fills up then ends the
+import with an error.
 
 ## When an import stops
 
@@ -179,11 +179,12 @@ database is published.
 - **The process is killed, or the machine stops:** the database folder, the work folder and the
   sort folder stay. A database that was not finished does not open.
 
-Before you delete anything, make sure that no other import is using the same database name or
-the same `--temp` folder. If `grax open` opens the database, it is complete: keep it, and delete
-only the work and sort folders. Delete the database only if `grax open` says that it was not
-finished: `migration required: no on-disk schema found`. A failure for another reason, such as
-the database being in use or the limit on open files, says nothing about it.
+Before you delete anything, make sure that no other import is using the same database name or the
+same `--temp` folder. If `grax open` opens the database, it is complete: keep it, and delete only
+the work and sort folders. Delete the database only if `grax open` says that it was not finished,
+`migration required: no on-disk schema found`, or says `not a Grax column-family store` of a folder
+with no file named `CURRENT`, which a kill in the first moment of an import leaves. A failure for
+another reason, such as the database being in use or the limit on open files, says nothing about it.
 
 The command ends with status `0` when the database is complete, and `130` after a second Ctrl-C.
 Status `1` usually means that there is no database, but not where the message says that the
@@ -192,6 +193,6 @@ database is complete: then it is.
 ## Open files
 
 Grax keeps all the table files of a database open. `grax import`, `grax open` and `grax-server`
-raise the soft limit on open files as far as the system allows. Where that is still too low, the import says
-so before it starts. If a large database does not open, raise the hard limit (`ulimit -n`, or the
-setting of your service manager) and try again.
+raise the soft limit on open files as far as the system allows. Where that is still too low, the
+import says so before it starts. If a large database does not open, raise the hard limit
+(`ulimit -n`, or the setting of your service manager) and try again.

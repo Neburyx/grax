@@ -17,6 +17,8 @@ use grax_storage::{
 use super::*;
 use crate::{GroupKind, Options, VolumeRoom};
 
+mod random;
+
 const COLUMNS: [(&str, &str); 18] = [
     ("k", "int"),
     ("s", "string"),
@@ -154,10 +156,18 @@ fn cell(value: &Value) -> String {
     }
 }
 
+/// Quoted where it has to be: an empty field would be no value.
+fn field(text: &str) -> String {
+    match text.is_empty() || text.contains([',', '"']) {
+        true => format!("\"{}\"", text.replace('"', "\"\"")),
+        false => text.to_owned(),
+    }
+}
+
 fn cells(props: &Props) -> String {
     let of = |(name, _): &(&str, &str)| {
         let found = props.iter().find(|(has, _)| has == name);
-        found.map_or_else(String::new, |(_, value)| cell(value))
+        found.map_or_else(String::new, |(_, value)| field(&cell(value)))
     };
     COLUMNS.iter().map(of).collect::<Vec<_>>().join(",")
 }
@@ -182,6 +192,20 @@ impl Scratch {
         indexes: &[(&str, &str)],
         settings: &ImportSettings<'_>,
     ) -> Result<ImportReport, LoadError> {
+        // Small ranges, so that there are many of them.
+        let cut = (64 << 10, 1 << 10);
+        self.import_cut(graph, name, indexes, settings, cut)
+    }
+
+    /// As [`Scratch::import`], with the bytes of a piece and the edge ids of a range.
+    fn import_cut(
+        &self,
+        graph: &Graph,
+        name: &str,
+        indexes: &[(&str, &str)],
+        settings: &ImportSettings<'_>,
+        (piece_bytes, edge_range): (usize, u64),
+    ) -> Result<ImportReport, LoadError> {
         let header: Vec<_> = COLUMNS.iter().map(|(n, t)| format!("{n}:{t}")).collect();
         let header = header.join(",");
         let mut nodes = format!(":ID,:LABEL,{header}\n");
@@ -197,7 +221,7 @@ impl Scratch {
             let path = self.0.join(format!("{name}-{file}"));
             fs::write(&path, text).unwrap();
             let options = Options {
-                piece_bytes: 64 << 10,
+                piece_bytes,
                 ..Options::default()
             };
             Source::open(vec![path], kind, options, &mut spaces).unwrap()
@@ -217,8 +241,7 @@ impl Scratch {
             })
             .collect();
         let sources = (vec![nodes], edges, &spaces);
-        // Small ranges, so that there are many of them.
-        import_within(&self.0.join(name), sources, &indexes, settings, 1 << 10)
+        import_within(&self.0.join(name), sources, &indexes, settings, edge_range)
     }
 
     fn gone(&self, name: &str) -> bool {

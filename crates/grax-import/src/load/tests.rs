@@ -35,6 +35,8 @@ impl Drop for Scratch {
 struct Collect {
     ids: Vec<(u32, String, u64)>,
     labels: Vec<(u32, u64)>,
+    keys: Vec<Vec<u8>>,
+    fail_keys: bool,
     /// The node at which the sink fails, and whether by a panic.
     fail_at: Option<(u64, bool)>,
 }
@@ -53,6 +55,14 @@ impl NodeSink for Collect {
 
     fn label(&mut self, label: LabelId, node: NodeId) -> Result<(), SinkError> {
         self.labels.push((label.get(), node.get()));
+        Ok(())
+    }
+
+    fn index_key(&mut self, key: &[u8]) -> Result<(), SinkError> {
+        if self.fail_keys {
+            return Err("no room for keys".into());
+        }
+        self.keys.push(key.to_vec());
         Ok(())
     }
 }
@@ -142,20 +152,50 @@ struct Loaded {
     nodes: Vec<Record>,
     ids: Vec<(u32, String, u64)>,
     labels: Vec<(u32, u64)>,
+    /// The label and property of each index, and the keys of all, sorted.
+    indexes: Vec<(u32, u32)>,
+    keys: Vec<Vec<u8>>,
 }
 
 fn load(groups: &Groups, piece_bytes: usize, threads: usize, pieces: usize) -> Loaded {
+    load_indexed(groups, &[], piece_bytes, threads, pieces)
+}
+
+fn indexes(names: &[(&str, &str)]) -> Vec<IndexName> {
+    let owned = |&(label, property): &(&str, &str)| IndexName {
+        label: label.to_owned(),
+        property: property.to_owned(),
+    };
+    names.iter().map(owned).collect()
+}
+
+/// Loads node files with no relationships, and publishes the database.
+fn load_indexed(
+    groups: &Groups,
+    asked: &[IndexName],
+    piece_bytes: usize,
+    threads: usize,
+    pieces: usize,
+) -> Loaded {
     let scratch = Scratch::new();
     let path = scratch.0.join("db");
     let load = BulkLoad::begin(&path).unwrap();
     let sources = sources(groups, piece_bytes, End::Stop);
-    let nodes = load_nodes(&load, sources, work(threads, pieces)).unwrap();
+    let mut nodes = load_nodes(&load, sources, asked, work(threads, pieces)).unwrap();
+    let none = Work {
+        pieces: 1,
+        sinks: vec![Edges::default()],
+    };
+    let mut relationships = load_relationships(&nodes, Vec::<Source<Text>>::new(), none).unwrap();
+    let named = name_indexes(&mut nodes, &mut relationships).unwrap();
+    let mut keys: Vec<_> = nodes.sinks.iter().flat_map(|s| s.keys.clone()).collect();
+    keys.sort_unstable();
     let mut ids: Vec<_> = nodes.sinks.iter().flat_map(|s| s.ids.clone()).collect();
     ids.sort_unstable_by_key(|id| id.2);
     let mut labels: Vec<_> = nodes.sinks.iter().flat_map(|s| s.labels.clone()).collect();
     labels.sort_unstable();
     let label_names: Vec<&str> = nodes.labels.iter().collect();
-    let prop_names: Vec<&str> = nodes.prop_keys.iter().collect();
+    let prop_names: Vec<&str> = relationships.prop_keys.iter().collect();
     let mut stretches = nodes.stretches;
     let rows = load.rows().unwrap();
     stretches.push(rows.names(DictKind::Label, &label_names).unwrap());
@@ -165,8 +205,13 @@ fn load(groups: &Groups, piece_bytes: usize, threads: usize, pieces: usize) -> L
         index.push(LabelId(label), NodeId(node)).unwrap();
     }
     stretches.push(index.finish().unwrap());
+    let mut index = rows.index_entries().unwrap();
+    for key in &keys {
+        index.push(key).unwrap();
+    }
+    stretches.push(index.finish().unwrap());
     let count = nodes.places.count();
-    load.finish_rows(stretches, &[]).unwrap();
+    load.finish_rows(stretches, &named).unwrap();
 
     let database = Database::open(&path).unwrap();
     let read = |id| {
@@ -186,6 +231,8 @@ fn load(groups: &Groups, piece_bytes: usize, threads: usize, pieces: usize) -> L
         nodes: found,
         ids,
         labels,
+        indexes: named.iter().map(|(l, p)| (l.get(), p.get())).collect(),
+        keys,
     }
 }
 
@@ -248,11 +295,22 @@ fn refused(
     work: Work<Collect>,
     limits: Limits,
 ) -> LoadError {
+    refused_indexed(groups, &[], piece_bytes, end, work, limits)
+}
+
+fn refused_indexed(
+    groups: &Groups,
+    asked: &[IndexName],
+    piece_bytes: usize,
+    end: End,
+    work: Work<Collect>,
+    limits: Limits,
+) -> LoadError {
     let scratch = Scratch::new();
     let path = scratch.0.join("db");
     let load = BulkLoad::begin(&path).unwrap();
     let sources = sources(groups, piece_bytes, end);
-    let Err(error) = load_within(&load, sources, work, limits) else {
+    let Err(error) = load_within(&load, sources, asked, work, limits) else {
         panic!("loaded");
     };
     // Every thread has ended and let its handle go unfinished: nothing can be published.
@@ -362,7 +420,7 @@ fn an_import_without_a_thread_or_a_piece_is_refused() {
     let load = BulkLoad::begin(scratch.0.join("db")).unwrap();
     for work in [work(0, 1), work(1, 0)] {
         let sources = sources(&graph(), 100, End::Stop);
-        assert!(load_nodes(&load, sources, work).is_err());
+        assert!(load_nodes(&load, sources, &[], work).is_err());
     }
 }
 
@@ -423,7 +481,7 @@ fn a_reader_that_panics_leaves_a_load_that_can_only_be_given_up() {
         let load = BulkLoad::begin(&path).unwrap();
         let sources = sources(&vec![group(&[], &[&rows])], 8, End::Panic);
         let caught = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            load_nodes(&load, sources, work(threads, pieces)).map(|_| ())
+            load_nodes(&load, sources, &[], work(threads, pieces)).map(|_| ())
         }));
         assert!(caught.is_err());
         // The threads have ended: no handle is held, and none was finished.
@@ -527,7 +585,8 @@ fn relationships(
     let scratch = Scratch::new();
     let load = BulkLoad::begin(scratch.0.join("db")).unwrap();
     let node = vec![group(&[], &["name:ID\na\n"])];
-    let nodes = load_within(&load, sources(&node, 100, End::Stop), work(1, 1), limits)?;
+    let source = sources(&node, 100, End::Stop);
+    let nodes = load_within(&load, source, &[], work(1, 1), limits)?;
     let options = Options {
         piece_bytes,
         ..Options::default()
@@ -653,4 +712,148 @@ fn a_relationship_that_is_refused_is_the_first_in_the_files() {
             );
         }
     }
+}
+
+#[test]
+fn indexes_get_a_key_for_each_node_that_has_both_names() {
+    let asked = indexes(&[
+        ("B", "age"),
+        ("Person", "name"),
+        ("Zed", "nothing"),
+        ("A", "plain"),
+    ]);
+    let loaded = load_indexed(&graph(), &asked, 1 << 20, 1, 1);
+    // What only an index names comes after all that the files name.
+    assert_eq!(loaded.label_names, ["Person", "B", "A", "C", "Zed"]);
+    assert_eq!(loaded.prop_names.last().unwrap(), "nothing");
+    assert_eq!(loaded.indexes, [(1, 2), (0, 0), (4, 6), (2, 5)]);
+    let mut expected = 0;
+    for (number, &(label, prop)) in (0_u32..).zip(&loaded.indexes) {
+        let has = |node: &&Record| node.0.contains(&label) && node.1.iter().any(|p| p.0 == prop);
+        let nodes = loaded.nodes.iter().filter(has).count();
+        let of = |key: &&Vec<u8>| key.starts_with(&number.to_be_bytes());
+        assert_eq!(loaded.keys.iter().filter(of).count(), nodes, "{number}");
+        assert_eq!(nodes == 0, number == 2, "{number}");
+        expected += nodes;
+    }
+    assert_eq!(loaded.keys.len(), expected);
+    for (piece_bytes, threads, pieces) in [(1, 4, 6), (30, 3, 1), (100, 8, 2)] {
+        let again = load_indexed(&graph(), &asked, piece_bytes, threads, pieces);
+        assert_eq!(again, loaded, "{piece_bytes} {threads} {pieces}");
+    }
+}
+
+#[test]
+fn a_value_no_index_can_hold_is_refused_at_its_column() {
+    let long = "x".repeat(3000);
+    // A node without the label keeps what no index could hold.
+    let free = "1,a;b,,f,\n";
+    let fine = "2,,s,k,L\n";
+    let list = "3,a;b,,t,L\n";
+    let text = format!("4,,{long},t,L\n");
+    let id = format!("5,,,{long},L\n");
+    let asked = indexes(&[("L", "tags"), ("L", "s"), ("L", "key")]);
+    let cases = [
+        (list.to_owned(), "tags:string[]", "not indexable"),
+        (text, "s", "exceeds"),
+        (id, "key:ID", "exceeds"),
+    ];
+    for (row, column, what) in cases {
+        let file = format!("n:int,tags:string[],s,key:ID,:LABEL\n{free}{fine}{row}x,,,,\n");
+        let groups = vec![group(&[], &[&file])];
+        for piece_bytes in [1, 64, 1 << 22] {
+            let error = refused_indexed(
+                &groups,
+                &asked,
+                piece_bytes,
+                End::Stop,
+                work(3, 3),
+                room(100),
+            );
+            let LoadError::Refused(error) = error else {
+                panic!("{error}");
+            };
+            assert_eq!((error.line, error.column.as_deref()), (4, Some(column)));
+            let reason = error.reason.to_string();
+            assert!(
+                reason.contains("cannot be indexed") && reason.contains(what),
+                "{reason}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_index_that_cannot_be_is_refused_before_anything_is_loaded() {
+    let scratch = Scratch::new();
+    let load = BulkLoad::begin(scratch.0.join("db")).unwrap();
+    for (asked, what) in [
+        (indexes(&[("L", "order")]), "order"),
+        (indexes(&[("a b", "p")]), "a b"),
+        (indexes(&[("L", "p"), ("M", "p"), ("L", "p")]), ":L(p)"),
+    ] {
+        let sources = sources(&graph(), 100, End::Stop);
+        let Err(error) = load_nodes(&load, sources, &asked, work(1, 1)) else {
+            panic!("loaded");
+        };
+        assert!(matches!(error, LoadError::Index { .. }), "{error}");
+        assert!(error.to_string().contains(what), "{error}");
+    }
+    // Nothing was begun, so the load can still be used.
+    load.finish_rows(Vec::new(), &[]).unwrap();
+}
+
+#[test]
+fn names_only_an_index_uses_come_after_those_of_the_relationships() {
+    let scratch = Scratch::new();
+    let load = BulkLoad::begin(scratch.0.join("db")).unwrap();
+    let node = vec![group(&[], &["name:ID\na\n"])];
+    let asked = indexes(&[("Zed", "only"), ("Zed", "w")]);
+    let loaded = load_within(
+        &load,
+        sources(&node, 100, End::Stop),
+        &asked,
+        work(1, 1),
+        room(16),
+    );
+    let mut nodes = loaded.unwrap();
+    let text = ":START_ID,:END_ID,:TYPE,w:int\na,a,R,1\n";
+    let file = (
+        Path::new("r").into(),
+        Text(io::Cursor::new(text.into()), End::Stop),
+    );
+    let kind = GroupKind::Relationships { rel_type: None };
+    let options = Options::default();
+    let source = Source::new(vec![file], kind, options, &mut Spaces::default()).unwrap();
+    let edges = Work {
+        pieces: 1,
+        sinks: vec![Edges::default()],
+    };
+    let mut relationships = load_relationships(&nodes, vec![source], edges).unwrap();
+    let named = name_indexes(&mut nodes, &mut relationships).unwrap();
+    assert_eq!(
+        named,
+        [(LabelId(0), PropKeyId(2)), (LabelId(0), PropKeyId(1))]
+    );
+    let keys: Vec<_> = relationships.prop_keys.iter().collect();
+    assert_eq!(keys, ["name", "w", "only"]);
+    // `name`, `R`, `w`, `Zed` and `only` take 13 of the 16 bytes; no room is left for more.
+    let asked = indexes(&[("Zed", "only"), ("Zed", "toolong")]);
+    nodes.indexes = asked.into();
+    let error = name_indexes(&mut nodes, &mut relationships).unwrap_err();
+    assert!(error.to_string().contains("64 MiB"), "{error}");
+}
+
+#[test]
+fn a_sink_that_cannot_take_a_key_stops_the_import() {
+    let mut work = work(2, 2);
+    for sink in &mut work.sinks {
+        sink.fail_keys = true;
+    }
+    let asked = indexes(&[("Person", "name")]);
+    let error = refused_indexed(&graph(), &asked, 8, End::Stop, work, room(100));
+    let LoadError::Sink(error) = error else {
+        panic!("{error}");
+    };
+    assert_eq!(error.to_string(), "no room for keys");
 }

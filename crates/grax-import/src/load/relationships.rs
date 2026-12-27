@@ -43,6 +43,8 @@ pub struct Relationships<S> {
     /// Those of the nodes, followed by the ones only relationships have.
     pub prop_keys: Names,
     pub sinks: Vec<S>,
+    /// What the names may still take.
+    pub(super) name_room: usize,
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "the join of ids is not written yet")
@@ -84,6 +86,7 @@ pub fn load_relationships<R: Read, N, S: RelationshipSink>(
     Ok(Relationships {
         types: settled.types,
         prop_keys: settled.prop_keys,
+        name_room: settled.name_room,
         sinks,
         places,
     })

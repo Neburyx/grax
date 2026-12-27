@@ -3,6 +3,7 @@
 //! to sinks.
 
 mod flow;
+mod indexes;
 mod names;
 mod nodes;
 mod relationships;
@@ -13,12 +14,13 @@ mod tests;
 
 use grax_storage::StorageError;
 
+pub use indexes::{name_indexes, IndexName};
 pub use names::Names;
 pub use nodes::{load_nodes, NodeSink, Nodes};
 pub use relationships::{load_relationships, RelationshipSink, Relationships};
 pub use stage::Work;
 
-use crate::Error;
+use crate::{Error, Reason};
 
 pub type SinkError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -35,6 +37,9 @@ pub enum LoadError {
     Sink(SinkError),
     #[error("a thread of the import could not be started: {0}")]
     Thread(std::io::Error),
+    /// An index that was asked for is refused.
+    #[error("the index {index}: {reason}")]
+    Index { index: String, reason: Box<Reason> },
     #[error("a thread of the import panicked")]
     Panicked,
 }

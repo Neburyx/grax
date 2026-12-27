@@ -85,6 +85,18 @@ impl Header {
         &self.properties
     }
 
+    /// The header cell, fit for a message, of the column that gives the property `name`.
+    pub(crate) fn property_title(&self, name: &str) -> Option<&str> {
+        let wanted = self.properties.iter().position(|known| known == name)?;
+        let gives = |column: &&Column| match column.kind {
+            Kind::Property { property, .. } => property == wanted,
+            Kind::Id { property, .. } => property == Some(wanted),
+            _ => false,
+        };
+        let column = self.columns.iter().find(gives)?;
+        Some(&column.title)
+    }
+
     pub(crate) fn parse(
         line: &str,
         group: GroupKind,

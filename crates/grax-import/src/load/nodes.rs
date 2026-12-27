@@ -3,13 +3,17 @@
 
 use std::io::Read;
 use std::ops::Range;
+use std::sync::Arc;
 
 use grax_core::{DatabaseId, LabelId, NodeId, PropMap, Value};
-use grax_storage::{BulkLoad, BulkRows, RowsHandle, Stretch};
+use grax_storage::{BulkLoad, BulkRows, RowsHandle, StorageError, Stretch};
 use grax_wire::{WireCell, WireNode};
 
 use super::flow::{Flow, Job};
-use super::rows::{may_be_too_large, oversized, refusal, wire_props, Limits, PieceNames};
+use super::indexes::{self, IndexName};
+use super::rows::{
+    may_be_too_large, oversized, refusal, refusal_in, wire_props, Limits, PieceNames,
+};
 use super::stage::{self, Work, Worker};
 use super::{LoadError, Names, SinkError};
 use crate::places::Places;
@@ -21,6 +25,9 @@ pub trait NodeSink: Send + 'static {
     fn id(&mut self, space: SpaceId, id: &str, node: NodeId) -> Result<(), SinkError>;
     /// A label of a node, once for each.
     fn label(&mut self, label: LabelId, node: NodeId) -> Result<(), SinkError>;
+    /// The key of a node's entry in one of the indexes, for an [`grax_storage::BulkRows`]
+    /// index writer to take in the order of the keys.
+    fn index_key(&mut self, key: &[u8]) -> Result<(), SinkError>;
 }
 
 /// What the node files gave.
@@ -32,6 +39,7 @@ pub struct Nodes<S> {
     pub sinks: Vec<S>,
     /// What holds for the relationships: the names have taken their part.
     pub(super) limits: Limits,
+    pub(super) indexes: Arc<[IndexName]>,
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "the join of ids is not written yet")
@@ -48,25 +56,31 @@ struct Settled {
 }
 
 /// Reads the node files of `sources`, in that order, and writes their records into `load`.
+/// The keys of `indexes` go to the sinks; [`super::name_indexes`] says what they are of.
 pub fn load_nodes<R: Read, S: NodeSink>(
     load: &BulkLoad,
     sources: Vec<Source<R>>,
+    indexes: &[IndexName],
     work: Work<S>,
 ) -> Result<Nodes<S>, LoadError> {
-    load_within(load, sources, work, Limits::default())
+    load_within(load, sources, indexes, work, Limits::default())
 }
 
 pub(super) fn load_within<R: Read, S: NodeSink>(
     load: &BulkLoad,
     sources: Vec<Source<R>>,
+    indexes: &[IndexName],
     work: Work<S>,
     limits: Limits,
 ) -> Result<Nodes<S>, LoadError> {
     stage::check(&work)?;
+    indexes::check(indexes)?;
+    let indexes: Arc<[IndexName]> = indexes.into();
     let worker = |sink| {
         Ok(NodeWorker {
             rows: load.rows_handle()?,
             record: limits.record,
+            indexes: Arc::clone(&indexes),
             sink,
             parser: Parser::default(),
             parsed: Parsed::default(),
@@ -92,6 +106,7 @@ pub(super) fn load_within<R: Read, S: NodeSink>(
             names: settled.name_room,
             ..limits
         },
+        indexes,
         places,
     })
 }
@@ -100,6 +115,7 @@ struct NodeWorker<S> {
     rows: RowsHandle,
     /// The largest node.
     record: usize,
+    indexes: Arc<[IndexName]>,
     sink: S,
     parser: Parser,
     parsed: Parsed,
@@ -112,9 +128,13 @@ impl<S: NodeSink> Worker for NodeWorker<S> {
     fn piece(&mut self, flow: &Flow<Settled>, job: &Job) -> Result<(), LoadError> {
         // A row that is refused ends the reading; what stands before it is still checked.
         let refused = self.parsed.read(&mut self.parser, job, self.record);
-        let written = self
-            .parsed
-            .write(flow, self.rows.rows(), job, self.record, &mut self.sink);
+        let into = Target {
+            rows: self.rows.rows(),
+            record: self.record,
+            indexes: &self.indexes,
+            sink: &mut self.sink,
+        };
+        let written = self.parsed.write(flow, job, into);
         if oversized(self.parsed.held(), job.options.piece_bytes) {
             self.parsed = Parsed::default();
             self.parser = Parser::default();
@@ -129,6 +149,15 @@ impl<S: NodeSink> Worker for NodeWorker<S> {
         }
         self.sink
     }
+}
+
+/// Where a thread's rows and what it finds beside them go.
+struct Target<'a, S> {
+    rows: BulkRows<'a>,
+    /// The largest node.
+    record: usize,
+    indexes: &'a [IndexName],
+    sink: &'a mut S,
 }
 
 struct NodeData {
@@ -276,11 +305,15 @@ impl Parsed {
     fn write<S: NodeSink>(
         &mut self,
         flow: &Flow<Settled>,
-        rows: BulkRows<'_>,
         job: &Job,
-        limit: usize,
-        sink: &mut S,
+        into: Target<'_, S>,
     ) -> Result<(), LoadError> {
+        let Target {
+            rows,
+            record,
+            indexes,
+            sink,
+        } = into;
         let settled = flow.in_turn(job.number, |settled| {
             let header = job.header.properties();
             let Settled {
@@ -289,10 +322,11 @@ impl Parsed {
                 name_room,
                 ..
             } = settled;
-            self.names.settle(header, labels, prop_keys, name_room)
+            let ids = self.names.settle(header, labels, prop_keys, name_room);
+            (ids, indexes::known(indexes, labels, prop_keys))
         });
         // An earlier piece failed: this one is given up.
-        let Some(ids) = settled else {
+        let Some((ids, known)) = settled else {
             return Ok(());
         };
 
@@ -310,8 +344,28 @@ impl Parsed {
                 .take(row.props.len())
                 .map(|(property, value)| (ids.keys[property], value))
                 .collect();
-            let stored = writer.push(&labels, values, &[], |_| Ok(()))?;
-            if writer.record_bytes() > limit {
+            let mut failed = None;
+            let stored = writer.push(&labels, values, &known, |key| {
+                sink.index_key(key).map_err(|error| {
+                    failed = Some(error);
+                    // Only to stop the writer: the sink's error is the one reported.
+                    StorageError::Io("the sink of the index keys failed".to_owned())
+                })
+            });
+            if let Some(error) = failed {
+                return Err(LoadError::Sink(error));
+            }
+            let stored = stored.map_err(|error| match error {
+                StorageError::IndexEncodingError { prop, reason, .. } => {
+                    let index = known.iter().find(|index| index.prop == prop);
+                    let name = index.map(|index| &indexes[index.number as usize].property);
+                    let column = name.and_then(|name| job.header.property_title(name));
+                    let reason = Reason::NotIndexable(reason);
+                    refusal_in(&job.piece, row.line, column, reason)
+                }
+                error => error.into(),
+            })?;
+            if writer.record_bytes() > record {
                 return Err(refusal(&job.piece, row.line, Reason::NodeTooLarge));
             }
             if let Some((space, text)) = &row.id {
@@ -341,8 +395,6 @@ impl Parsed {
 mod tests {
     use std::io::Cursor;
     use std::path::Path;
-
-    use std::sync::Arc;
 
     use super::*;
     use crate::{GroupKind, Options, Piece, Spaces};
@@ -374,6 +426,7 @@ mod tests {
             rows: load.rows_handle().unwrap(),
             // Far above the node, so that it is not measured.
             record: usize::MAX,
+            indexes: Arc::new([]),
             sink: Nothing,
             parser: Parser::default(),
             parsed: Parsed::default(),
@@ -399,6 +452,10 @@ mod tests {
         }
 
         fn label(&mut self, _: LabelId, _: NodeId) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        fn index_key(&mut self, _: &[u8]) -> Result<(), SinkError> {
             Ok(())
         }
     }

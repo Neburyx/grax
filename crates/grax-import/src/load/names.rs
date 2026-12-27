@@ -21,6 +21,10 @@ impl Names {
         self.names.iter().map(|name| &**name)
     }
 
+    pub(crate) fn get(&self, name: &str) -> Option<u32> {
+        self.ids.get(name).copied()
+    }
+
     /// The id of `name`, giving it one if it is new. `room` is what names may still take.
     pub(crate) fn id(&mut self, name: &str, room: &mut usize) -> Result<u32, Reason> {
         if let Some(&id) = self.ids.get(name) {

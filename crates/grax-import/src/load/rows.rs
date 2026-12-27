@@ -152,13 +152,23 @@ impl PieceNames {
 
 /// The refusal of the row at `line` of `piece`.
 pub(super) fn refusal(piece: &Piece, line: u64, reason: Reason) -> LoadError {
+    refusal_in(piece, line, None, reason)
+}
+
+/// The same, naming the column.
+pub(super) fn refusal_in(
+    piece: &Piece,
+    line: u64,
+    column: Option<&str>,
+    reason: Reason,
+) -> LoadError {
     LoadError::from(Error {
         file: piece
             .path()
             .map_or_else(|| Path::new("").into(), Arc::clone),
         file_index: piece.file_index(),
         line,
-        column: None,
+        column: column.map(str::to_owned),
         reason,
     })
 }

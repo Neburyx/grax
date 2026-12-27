@@ -103,6 +103,8 @@ pub enum Reason {
         id: Box<str>,
         space: Option<Box<str>>,
     },
+    #[error("the value cannot be indexed: {0}")]
+    NotIndexable(String),
     #[error("the node is over 1 MiB, stored or as an answer")]
     NodeTooLarge,
     /// The ids of the ends are not known when a relationship is measured, so they count as

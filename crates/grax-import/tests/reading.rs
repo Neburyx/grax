@@ -410,6 +410,14 @@ fn an_earlier_bad_row_wins_over_a_read_error() {
     assert_eq!(errors[0].line, 2);
     assert!(matches!(errors[0].reason, Reason::Value { .. }));
     assert!(matches!(errors[1].reason, Reason::Io(_)) && errors[1].line > 2);
+
+    // The line named may be good, so the text does not blame it.
+    let files = vec![(Path::new("f").into(), Broken(b"a\n1\n2"))];
+    let (_, errors) = read_all(files, nodes(&[]), options);
+    assert_eq!(
+        errors[0].to_string(),
+        "f:2: reading failed at or after this line: gone"
+    );
 }
 
 #[test]

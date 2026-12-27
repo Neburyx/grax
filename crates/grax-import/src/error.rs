@@ -8,7 +8,8 @@ pub struct Error {
     pub file: Arc<Path>,
     /// Index of the file in its group.
     pub file_index: usize,
-    /// Counted from 1. For a read error, the first line that was not handed out.
+    /// Counted from 1. For a read error, the first line that was not handed out: reading
+    /// failed at or after it, and the line itself may be good.
     pub line: u64,
     /// The header cell of the column, shortened.
     pub column: Option<String>,
@@ -37,7 +38,7 @@ impl std::error::Error for Error {}
 /// Why something was refused. Text taken from a file is already shortened and escaped.
 #[derive(Debug, thiserror::Error)]
 pub enum Reason {
-    #[error("cannot read: {0}")]
+    #[error("reading failed at or after this line: {0}")]
     Io(#[from] std::io::Error),
     #[error("delimiter, array delimiter and quote must be three different ASCII characters")]
     Marks,

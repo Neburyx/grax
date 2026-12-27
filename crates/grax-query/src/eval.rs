@@ -26,9 +26,11 @@
 //! treated as `NULL` defensively, not as a user-visible error.
 
 use std::cell::RefCell;
+use std::collections::hash_map::Entry;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use grax_core::cmp::{self, Trilean};
 use grax_core::{
@@ -651,6 +653,16 @@ fn in_items(needle: &EvalCell, items: &[EvalCell]) -> EvalCell {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The sets built, and the answers taken from a set.
+    pub(crate) static SET_USE: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The sets of list parameters, which all closures of one statement share.
+#[derive(Clone, Default)]
+pub(crate) struct ParameterSets(Rc<RefCell<HashMap<String, Option<Rc<InSet>>>>>);
+
 /// The lists of `IN` that are the same on every row, each hashed when first read. One belongs to one
 /// compiled closure and must not outlive the expressions it keys by address.
 pub struct InSets {
@@ -658,7 +670,8 @@ pub struct InSets {
     cancel: Option<CancellationToken>,
     deadline: Option<Deadline>,
     /// `None` for a list that has to be walked.
-    lists: RefCell<HashMap<*const Expr, Option<InSet>>>,
+    lists: RefCell<HashMap<*const Expr, Option<Rc<InSet>>>>,
+    parameters: ParameterSets,
 }
 
 impl InSets {
@@ -666,12 +679,14 @@ impl InSets {
         governor: MemoryGovernor,
         cancel: Option<CancellationToken>,
         deadline: Option<Deadline>,
+        parameters: ParameterSets,
     ) -> Self {
         Self {
             governor,
             cancel,
             deadline,
             lists: RefCell::default(),
+            parameters,
         }
     }
 
@@ -684,13 +699,34 @@ impl InSets {
     ) -> Result<Option<EvalCell>, TraverseError> {
         let mut lists = self.lists.borrow_mut();
         let key: *const Expr = list;
-        if let Some(set) = lists.get(&key) {
-            return Ok(set.as_ref().map(|set| set.answer(needle)));
+        let set = match lists.entry(key) {
+            Entry::Occupied(held) => held.into_mut(),
+            Entry::Vacant(free) => free.insert(self.set_of(list, params)?),
+        };
+        #[cfg(test)]
+        if set.is_some() {
+            SET_USE.with(|u| u.set((u.get().0, u.get().1 + 1)));
         }
-        let set = self.hash(list, params)?;
-        let answer = set.as_ref().map(|set| set.answer(needle));
-        lists.insert(key, set);
-        Ok(answer)
+        Ok(set.as_ref().map(|set| set.answer(needle)))
+    }
+
+    fn set_of(
+        &self,
+        list: &Expr,
+        params: &HashMap<String, Value>,
+    ) -> Result<Option<Rc<InSet>>, TraverseError> {
+        let ExprKind::Parameter(name) = &list.kind else {
+            return Ok(self.hash(list, params)?.map(Rc::new));
+        };
+        if let Some(shared) = self.parameters.0.borrow().get(name) {
+            return Ok(shared.clone());
+        }
+        let set = self.hash(list, params)?.map(Rc::new);
+        self.parameters
+            .0
+            .borrow_mut()
+            .insert(name.clone(), set.clone());
+        Ok(set)
     }
 
     fn hash(
@@ -715,7 +751,6 @@ impl InSets {
         };
         let mut set = InSet {
             len: items.len(),
-            _charge: Some(charge),
             ..InSet::default()
         };
         for (index, item) in items.into_iter().enumerate() {
@@ -731,6 +766,12 @@ impl InSets {
                 return Ok(None);
             }
         }
+        // Duplicates took no room.
+        let mut charge = charge;
+        charge.shrink(bytes.saturating_sub(set.held_bytes()));
+        set._charge = Some(charge);
+        #[cfg(test)]
+        SET_USE.with(|u| u.set((u.get().0 + 1, u.get().1)));
         Ok(Some(set))
     }
 }
@@ -805,6 +846,14 @@ impl InSet {
             Value::List(_) | Value::Map(_) => return false,
         }
         true
+    }
+
+    /// The charge for what the set holds.
+    fn held_bytes(&self) -> usize {
+        let scalars = self.ints.len() + self.floats.len() + self.strings.len() + self.bytes.len();
+        let text: usize = self.strings.iter().map(String::len).sum();
+        let bytes: usize = self.bytes.iter().map(Vec::len).sum();
+        scalars * SET_ITEM_BYTES + text + bytes
     }
 
     /// As [`in_items`] over the list's own items. A node, list or map equals none of them.
@@ -1099,7 +1148,12 @@ mod tests {
     }
 
     fn sets(cap: usize) -> InSets {
-        InSets::new(MemoryGovernor::new(cap), None, None)
+        InSets::new(
+            MemoryGovernor::new(cap),
+            None,
+            None,
+            ParameterSets::default(),
+        )
     }
 
     #[test]
@@ -1176,19 +1230,42 @@ mod tests {
     }
 
     #[test]
+    fn duplicates_are_not_charged() {
+        let governor = MemoryGovernor::new(1 << 20);
+        let sets = InSets::new(governor.clone(), None, None, ParameterSets::default());
+        let params = HashMap::from([("list".into(), Value::List(vec![Value::Int(1); 3000]))]);
+        let needle = EvalCell::Value(Value::Int(1));
+        sets.answer(&parameter(), &needle, &params).unwrap();
+        assert_eq!(governor.in_use(), SET_ITEM_BYTES);
+    }
+
+    #[test]
     fn hashing_is_charged_and_cancelled() {
         let list = parameter();
         let needle = EvalCell::Value(Value::Int(1));
-        let params = HashMap::from([("list".to_string(), Value::List(vec![Value::Int(1); 3000]))]);
+        let params = HashMap::from([(
+            "list".to_string(),
+            Value::List((0..3000).map(Value::Int).collect()),
+        )]);
         let governor = MemoryGovernor::new(1 << 20);
         let token = CancellationToken::new();
-        let sets = InSets::new(governor.clone(), Some(token.clone()), None);
+        let sets = InSets::new(
+            governor.clone(),
+            Some(token.clone()),
+            None,
+            ParameterSets::default(),
+        );
         assert!(sets.answer(&list, &needle, &params).unwrap().is_some());
         assert_eq!(governor.in_use(), 3000 * SET_ITEM_BYTES);
         drop(sets);
         assert_eq!(governor.in_use(), 0);
         token.cancel();
-        let sets = InSets::new(governor.clone(), Some(token), None);
+        let sets = InSets::new(
+            governor.clone(),
+            Some(token),
+            None,
+            ParameterSets::default(),
+        );
         assert!(matches!(
             sets.answer(&list, &needle, &params),
             Err(TraverseError::Cancelled)

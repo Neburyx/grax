@@ -57,7 +57,7 @@ use crate::bind::{
 };
 use crate::eval::{
     eval, eval_predicate, pred_eq_cell, property_of, read_edge_prop, read_node_prop, EvalCtx,
-    InSets,
+    InSets, ParameterSets,
 };
 use crate::explain::render_plan_with_caps;
 use crate::logical::AggregateItem;
@@ -2178,6 +2178,7 @@ where
         incoming: None,
         writes: Vec::new(),
         writing: writes(physical),
+        parameter_sets: ParameterSets::default(),
         cur_scope: &EMPTY_SCOPE,
         next_scope: None,
         sorted_items: Vec::new(),
@@ -2853,6 +2854,7 @@ where
     writes: Vec<WriteClause<'t, P>>,
     /// Whether the statement has a write clause, in any part.
     writing: bool,
+    parameter_sets: ParameterSets,
     cur_scope: &'t BTreeMap<String, Slot>,
     next_scope: Option<&'t BTreeMap<String, Slot>>,
     /// The sort keys of the projection being compiled that sort by the item written as they are.
@@ -4006,7 +4008,12 @@ where
 
     /// Where one compiled closure keeps the lists of `IN` that it hashes.
     fn in_sets(&self) -> InSets {
-        InSets::new(self.governor.clone(), self.cancel.clone(), self.deadline)
+        InSets::new(
+            self.governor.clone(),
+            self.cancel.clone(),
+            self.deadline,
+            self.parameter_sets.clone(),
+        )
     }
 
     /// [`Compiler::carried_fn`] over the items of a written list.
@@ -4017,6 +4024,7 @@ where
         let scope = self.cur_scope;
         let db = self.db;
         let writing = self.writing;
+        let in_sets = self.in_sets();
         Box::new(move |index, frame: &Frame| {
             let ectx = EvalCtx {
                 view,
@@ -4026,7 +4034,7 @@ where
                 db,
                 strict: writing,
                 strict_properties: writing,
-                in_sets: None,
+                in_sets: Some(&in_sets),
             };
             eval(&items[index], frame, &ectx)
         })
@@ -6046,6 +6054,7 @@ mod var_length_conversion_tests {
 #[cfg(test)]
 mod inline_parameter_resolution_tests {
     use super::*;
+    use crate::eval::SET_USE;
     use grax_core::PropMap;
     use grax_index::PropIndex;
     use grax_storage::{CatalogRow, Database, IndexState, StoreGraphStats};
@@ -6798,6 +6807,49 @@ mod inline_parameter_resolution_tests {
             Some(&number),
             Some(&equal_inclusive)
         ));
+    }
+
+    #[test]
+    fn a_list_parameter_is_hashed_once_for_the_statement() {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("in-once").unwrap());
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        let borrowed = owned.borrow();
+        let db = borrowed.handle();
+        let key_value = multi_row_fixture(db, 3);
+        let (physical, scopes) = physical_and_scopes(
+            db,
+            "MATCH (n:Person {key: $k})-[:KNOWS]->(m) \
+             RETURN 1 IN $list AS a, 2 IN $list AS b, [1 IN $list] AS c",
+        );
+        let topo = StoreProductTopology::new(db.snapshot_read().unwrap());
+        let catalog = db.catalog().unwrap();
+        let gov = MemoryGovernor::new(1 << 20);
+        let params = HashMap::from([
+            ("k".to_string(), key_value),
+            ("list".to_string(), Value::List(vec![Value::Int(1); 100])),
+        ]);
+
+        SET_USE.with(|u| u.set((0, 0)));
+        let rs = execute(
+            &physical,
+            &scopes,
+            &topo,
+            &catalog,
+            &params,
+            db.database_id(),
+            &gov,
+            Caps::default(),
+        )
+        .expect("execution ok");
+        assert_eq!(rs.rows.len(), 3);
+        assert_eq!(SET_USE.with(std::cell::Cell::get), (1, 9));
+
+        drop(catalog);
+        drop(topo);
+        drop(borrowed);
+        owned.close().unwrap();
     }
 
     #[test]

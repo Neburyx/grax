@@ -90,7 +90,12 @@ fn a_list_answers_the_same_in_every_clause() {
         "MATCH (t:T) WHERE t.n = 2 RETURN t.n IN $list, NOT t.n IN $list, null IN $list, 1 IN $list",
         &long,
     );
-    assert_eq!(returned.len(), 1);
+    let expected = answer(
+        db,
+        "MATCH (t:T) WHERE t.n = 2 RETURN true, false, null, false",
+        &[],
+    );
+    assert_eq!(returned, expected);
     let sorted = answer(
         db,
         "MATCH (t:T) WHERE t.n < 4 RETURN t.n ORDER BY t.n IN $list DESC, t.n",

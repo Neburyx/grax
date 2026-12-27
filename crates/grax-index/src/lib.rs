@@ -66,10 +66,10 @@ pub struct SelectedIndex {
     pub generation: Generation,
 }
 
-/// A property-index seek predicate (P3 scope item 7). An index seek is a **candidate generator**
-/// (ADR-050) — `IndexSeekScan`, a later slice, re-applies the original `WHERE` predicate as a
-/// residual filter on whatever this yields, so `Predicate` only needs to describe a *range* over
-/// the index's total order, not full query-predicate semantics (no `!=`, no boolean combinators).
+/// A property-index seek predicate (P3 scope item 7). It describes a *range* over the index's
+/// total order, not full query-predicate semantics (no `!=`, no boolean combinators). A seek
+/// yields no entry its predicate is false for, so the executor may leave untested what the
+/// predicate proves; it tests every other filter as a residual.
 #[derive(Clone, Debug)]
 pub enum Predicate {
     /// Equality — `1` and `1.0` both match via `OrderKey`'s unified numeric domain.
@@ -93,8 +93,7 @@ pub enum EstimateBasis<'a> {
     Prefix,
 }
 
-/// Planner-facing index access. Seeks are **candidate generators** (residual filtering applies,
-/// ADR-050); stats never change answers (ADR-062).
+/// Planner-facing index access. Stats never change answers (ADR-062).
 pub trait Index {
     /// Estimated matching-row cardinality for planning (`None` when no index/stat is available).
     /// Predicate-aware: an `Eq` (concrete or, per

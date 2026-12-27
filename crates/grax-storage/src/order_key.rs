@@ -19,12 +19,11 @@
 //! **Deliberately not reversible.** Encoding is a many-to-one canonicalization on purpose:
 //! predicate-equal values (`1`/`1.0`, `-0.0`/`+0.0`) collapse to one key. There is no `decode`.
 //!
-//! **Cross-type/candidate-generator note (ADR-050, for later slices):** the *tag* byte ordering here
-//! (`Bool < Number < String`) matches `Value::tag_rank()`'s relative order among the indexable
-//! subset, so a single index's keys sort consistently even if the underlying property holds mixed
-//! dynamic types across different nodes. But an index seek is a **candidate generator**, not an
-//! exact answer — the executor re-applies the original predicate. This module only owns the byte
-//! encoding; seek/residual-filter logic is `grax-index`'s job in a later slice.
+//! **Cross-type note:** the *tag* byte ordering here (`Bool < Number < String`) matches
+//! `Value::tag_rank()`'s relative order among the indexable subset, so a single index's keys sort
+//! consistently even if the underlying property holds mixed dynamic types across different nodes.
+//! The order is not the predicates': `NaN` sorts above every number yet compares with none.
+//! This module only owns the byte encoding; `grax-index` chooses the range a seek reads.
 
 use grax_core::Value;
 

@@ -146,8 +146,8 @@ fn explain_index_vs_scan() {
 /// Core-P6B sub-slice 3a, Story 2: the deferred `SeekSource` an `IndexSeekScan` now carries in place
 /// of a concrete `Predicate` must render exactly as stably as the concrete predicate it replaces
 /// (ADR-068: planning is a pure function of one snapshot, no clock/RNG/hidden state), and the
-/// promoted equality's own original expression must still be present as a residual check, per
-/// ADR-050 — the same invariant `explain_index_vs_scan` above establishes for the pre-3a concrete
+/// promoted equality's own original expression must still be present in the plan (the executor
+/// decides whether the seek proves it) — the same invariant `explain_index_vs_scan` above establishes for the pre-3a concrete
 /// case, now re-proven for the equality-only deferred representation.
 #[test]
 fn explain_index_seek_is_stable_and_retains_its_residual() {
@@ -183,8 +183,7 @@ fn explain_index_seek_is_stable_and_retains_its_residual() {
     );
     assert!(
         has_arg(seek, "prop_filters", "PropKeyId(1)"),
-        "the promoted equality's own inline prop_filters entry must remain as a residual check, \
-         not be dropped as \"already applied\" (ADR-050)"
+        "the plan must keep the promoted equality's own inline prop_filters entry"
     );
 
     drop(borrowed);

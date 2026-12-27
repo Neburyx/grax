@@ -410,10 +410,8 @@ fn fx_name_prop(db: &Database) -> grax_core::PropKeyId {
 // ================================================================================================
 // index_residual_matches_scan (slice 19c; ADR-050): equality ordering's edge cases (NaN, ±Inf,
 // -0.0/0.0, mixed Int/Float) must match identically whether the seek runs through an *online* index
-// (candidate generation + residual re-filter) or falls back to a full label-scan (residual filter
-// only, no index at all) — the residual filter is the one piece of logic both paths share, so this
-// differential is really asking "does that shared residual filter, not the index, decide the
-// answer."
+// (the seek answers its own predicate) or falls back to a full label-scan (the filter decides, no
+// index at all), so this differential asks whether the two agree on equality.
 // ================================================================================================
 
 #[test]
@@ -431,9 +429,9 @@ fn index_residual_matches_scan() {
     // the physical plan for `WHERE p.score = $probe` shows `LabelScan` whether or not the index is
     // online). Those values' *comparison-ordering* correctness is independently covered at the
     // `grax-core`/`grax-storage` level (`total_order_laws`, `order_key`'s own proptest +
-    // `orderkey.rs`'s libFuzzer oracle) — this test's real, exercisable job is the ADR-050 residual
-    // re-filter for values that *do* reach a seek: non-negative literal-expressible ones, spanning
-    // exactly the mixed-numeric/cross-type equality cases ADR-050 cares about.
+    // `orderkey.rs`'s libFuzzer oracle) — this test's real, exercisable job is the values that *do*
+    // reach a seek: non-negative literal-expressible ones, spanning the mixed-numeric and
+    // cross-type equality cases.
     let authority = TemporaryCleanupAuthority::new(
         TemporaryDatabaseTarget::reserve("residual-edge-cases").unwrap(),
     );

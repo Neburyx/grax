@@ -328,9 +328,9 @@ fn a_limit_ends_the_read() {
     let p = people("range-limit", 500, |i| (i, String::new()));
     let db = p.owned.handle();
     let all = "MATCH (n:Person) WHERE n.k >= 0 RETURN n.k AS k";
-    // One unit of work for the candidate read, one for the predicate checked on it.
-    assert_eq!(seek_profile(db, all), (500, 1000));
-    assert_eq!(seek_profile(db, &format!("{all} LIMIT 3")), (3, 6));
+    // One unit of work for each candidate read; the entry answers the predicate.
+    assert_eq!(seek_profile(db, all), (500, 500));
+    assert_eq!(seek_profile(db, &format!("{all} LIMIT 3")), (3, 3));
     p.owned.close().unwrap();
 }
 

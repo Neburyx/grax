@@ -3,7 +3,7 @@
 //! drives it to a [`ResultSet`].
 //!
 //! **What this slice covers:** the read path — `AllNodesScan`/`LabelScan`/`IndexSeekScan` seeds (the
-//! last over [`grax_index::prop_seek`] + the ADR-050 residual re-filter), `Expand`/`ExpandInto`/
+//! last over [`grax_index::prop_seek`] + a residual filter for what the seek does not prove), `Expand`/`ExpandInto`/
 //! `VarLengthExpand` (including ADR-067 bound-set closure), residual property/label filters and
 //! `WHERE` as [`grax_traverse::Filter`] keep-closures over the [`crate::eval`] evaluator, `SKIP`/
 //! `LIMIT`, non-aggregate/non-`DISTINCT` `RETURN`/`WITH` projection, the multi-segment `WITH`-fold
@@ -60,6 +60,10 @@ use crate::eval::{
 };
 use crate::explain::render_plan_with_caps;
 use crate::logical::AggregateItem;
+use crate::optimize::{
+    match_pushed_equality, match_pushed_prefix, match_pushed_range, value_source_candidate,
+    Candidate, RangeAtomKind,
+};
 use crate::optimize::{SeekAtom, SeekSource, ValueSource};
 use crate::pattern::Direction as PatternDirection;
 use crate::physical::{
@@ -350,9 +354,60 @@ pub(crate) fn parameter_resolution_count() -> u32 {
 /// bytes but no cursor; empty is a predicate fact; fallback means the selected index cannot safely
 /// supply candidates and the caller must enumerate the key's label instead.
 enum ResolvedSeek {
-    Prepared(PreparedPropSeek),
+    /// With the predicate the range was made from: every node the seek yields satisfies it.
+    Prepared(PreparedPropSeek, Predicate),
     ProvablyEmpty,
     ScanFallback,
+}
+
+impl ResolvedSeek {
+    /// What holds of every node the seek yields. A fallback scan proves nothing, and an empty
+    /// seek yields none.
+    fn proof(&self) -> Option<Predicate> {
+        match self {
+            Self::Prepared(_, answered) => Some(answered.clone()),
+            Self::ProvablyEmpty | Self::ScanFallback => None,
+        }
+    }
+}
+
+/// What a filter asks of the sought property.
+#[derive(Clone, Copy)]
+enum Asked {
+    Eq,
+    Prefix,
+    Range(RangeAtomKind),
+}
+
+/// Whether every value that satisfies `seek` also satisfies `asked` of `value`, so that the test
+/// cannot drop a row. `false` when in doubt: the filter then stays.
+fn seek_implies(seek: &Predicate, asked: Asked, value: &Value) -> bool {
+    match (seek, asked) {
+        (Predicate::Eq(sought), Asked::Eq) => cmp::pred_eq(sought, value) == Trilean::True,
+        (Predicate::Prefix(sought), Asked::Prefix) => {
+            matches!(value, Value::Str(prefix) if sought.starts_with(prefix.as_str()))
+        }
+        (Predicate::Range { lo, hi }, Asked::Range(kind)) => {
+            // The seek's end on the same side must be at least as tight.
+            let (end, inclusive, inside) = match kind {
+                RangeAtomKind::Lower { inclusive } => (lo, inclusive, std::cmp::Ordering::Greater),
+                RangeAtomKind::Upper { inclusive } => (hi, inclusive, std::cmp::Ordering::Less),
+            };
+            let (bound, bound_included) = match end {
+                Bound::Included(bound) => (bound, true),
+                Bound::Excluded(bound) => (bound, false),
+                Bound::Unbounded => return false,
+            };
+            if !valid_range_bound(value) || range_domain(bound) != range_domain(value) {
+                return false;
+            }
+            match cmp::total_cmp(bound, value) {
+                std::cmp::Ordering::Equal => inclusive || !bound_included,
+                order => order == inside,
+            }
+        }
+        _ => false,
+    }
 }
 
 enum ResolvedAtom {
@@ -505,7 +560,7 @@ where
         };
         match prepare(&predicate)? {
             Some(PrepareOutcome::Prepared(prepared)) => {
-                return Ok(ResolvedSeek::Prepared(prepared));
+                return Ok(ResolvedSeek::Prepared(prepared, predicate));
             }
             Some(PrepareOutcome::ProvablyEmpty) => return Ok(ResolvedSeek::ProvablyEmpty),
             None => return Ok(ResolvedSeek::ScanFallback),
@@ -3123,8 +3178,15 @@ where
                 ..
             } => {
                 let group = self.begin_node();
-                let src = self.compile_index_seek(group, *key, *selected, seek, slot.0)?;
-                let checks = self.node_checks(slot.0, residual_labels, prop_filters, pushed_where);
+                let (src, proof) = self.compile_index_seek(group, *key, *selected, seek, slot.0)?;
+                let checks = self.seek_checks(
+                    slot.0,
+                    residual_labels,
+                    *key,
+                    proof.as_ref(),
+                    prop_filters,
+                    pushed_where,
+                );
                 Ok(self.wrap_checks(group, src, checks))
             }
             // Core-P6B ADR-078/sub-slice 1c: `applied` is destructured directly, never compiled via
@@ -3205,21 +3267,22 @@ where
                 let child = self.compile_op(child)?;
                 let edge_slot = self.edge_slot(*edge);
                 self.rel_count += 1;
-                let (into_target, node_slot) = match target {
-                    PhysicalCloseTarget::Slot(s) => (IntoTarget::Node(s.0), s.0),
+                let (into_target, node_slot, set_proof) = match target {
+                    PhysicalCloseTarget::Slot(s) => (IntoTarget::Node(s.0), s.0, None),
                     PhysicalCloseTarget::BuildSet {
                         key,
                         selected,
                         seek,
                         to_slot,
                     } => {
-                        let set = self.build_set(group, *key, *selected, seek)?;
+                        let (set, proof) = self.build_set(group, *key, *selected, seek)?;
                         (
                             IntoTarget::Set {
                                 set,
                                 to_slot: to_slot.0,
                             },
                             to_slot.0,
+                            Some((*key, proof)),
                         )
                     }
                 };
@@ -3240,8 +3303,13 @@ where
                         .in_clause(*clause),
                     ),
                 );
-                let mut checks =
-                    self.node_checks(node_slot, to_labels, to_prop_filters, to_pushed_where);
+                let mut checks = self.target_checks(
+                    node_slot,
+                    to_labels,
+                    set_proof,
+                    to_prop_filters,
+                    to_pushed_where,
+                );
                 checks.extend(self.edge_checks(edge_slot, edge_prop_filters, edge_pushed_where));
                 Ok(self.wrap_checks(group, op, checks))
             }
@@ -3278,6 +3346,7 @@ where
                     Some(m) => (*m).max(0) as usize,
                     None => self.caps.max_path_len,
                 };
+                let mut set_proof = None;
                 let var_target = match target {
                     PhysicalVarTarget::Any => VarTarget::Any,
                     PhysicalVarTarget::Node(s) => VarTarget::Node(s.0),
@@ -3285,7 +3354,11 @@ where
                         key,
                         selected,
                         seek,
-                    } => VarTarget::Set(self.build_set(group, *key, *selected, seek)?),
+                    } => {
+                        let (set, proof) = self.build_set(group, *key, *selected, seek)?;
+                        set_proof = Some((*key, proof));
+                        VarTarget::Set(set)
+                    }
                 };
                 let id = self.fresh_id_for(group);
                 let mut walk = VarLengthExpand::new(
@@ -3306,7 +3379,13 @@ where
                     walk = walk.unbounded();
                 }
                 let op: BoxedOp<'t, P> = self.maybe_timed(id, Box::new(walk));
-                let checks = self.node_checks(to.0, to_labels, to_prop_filters, to_pushed_where);
+                let checks = self.target_checks(
+                    to.0,
+                    to_labels,
+                    set_proof,
+                    to_prop_filters,
+                    to_pushed_where,
+                );
                 let op = self.wrap_checks(group, op, checks);
                 let Some(edge_slot) = edge else {
                     return Ok(op);
@@ -3439,9 +3518,10 @@ where
                     self.view,
                     selected,
                 )?;
+                let proof = resolved.proof();
                 let seek: AppliedSeekFn<'t, P> =
                     Box::new(move |_frame, ctx: &ExecCtx<'_, P>| match &resolved {
-                        ResolvedSeek::Prepared(prepared) => {
+                        ResolvedSeek::Prepared(prepared, _) => {
                             match prepared.open(view, Some(ctx.governor)) {
                                 Ok(seek) => {
                                     let iter = seek.map(|r| r.map_err(index_error_to_traverse));
@@ -3459,7 +3539,14 @@ where
                             Ok(Box::new(iter) as Box<dyn Iterator<Item = _>>)
                         }
                     });
-                let checks = self.node_checks(slot.0, residual_labels, prop_filters, pushed_where);
+                let checks = self.seek_checks(
+                    slot.0,
+                    residual_labels,
+                    key,
+                    proof.as_ref(),
+                    prop_filters,
+                    pushed_where,
+                );
                 (slot.0, seek, checks)
             }
             PhysicalOp::LabelScan {
@@ -3501,11 +3588,11 @@ where
         })
     }
 
-    /// An `IndexSeekScan` compiles to an [`IndexSeek`] over the seek's candidates (ADR-050: the
-    /// seek is a *candidate generator*; the caller re-applies the original predicate as a residual —
-    /// done by `node_checks`, since the seek's `prop_filters` entry is retained). If the index is no
-    /// longer `Online` at execution time, fall back to a `LabelScan` on the key's label (the residual
-    /// predicate still prunes) — conservatively slower, never wrong (ADR-068).
+    /// An `IndexSeekScan` compiles to an [`IndexSeek`] over the seek's candidates, with what the
+    /// seek proves of them; the caller tests the rest as a residual ([`Self::seek_checks`]). If the
+    /// index is no longer `Online` at execution time, fall back to a `LabelScan` on the key's label,
+    /// which proves nothing, so every filter is tested — conservatively slower, never wrong
+    /// (ADR-068).
     ///
     /// The index and its bounds are resolved here; the cursor is opened and read only as the plan is
     /// pulled, so each candidate examined is one unit of work (ADR-064's "db-hit") as it is read.
@@ -3516,17 +3603,14 @@ where
         selected: SelectedIndex,
         seek: &SeekSource,
         slot: usize,
-    ) -> Result<BoxedOp<'t, P>, ExecError> {
+    ) -> Result<(BoxedOp<'t, P>, Option<Predicate>), ExecError> {
         debug_assert_eq!(key, selected.key);
         self.refuse_seek_after_write()?;
-        match resolve_selected_seek_source(
-            seek,
-            self.params,
-            self.param_cache,
-            self.view,
-            selected,
-        )? {
-            ResolvedSeek::Prepared(prepared) => {
+        let resolved =
+            resolve_selected_seek_source(seek, self.params, self.param_cache, self.view, selected)?;
+        let proof = resolved.proof();
+        let op: BoxedOp<'t, P> = match resolved {
+            ResolvedSeek::Prepared(prepared, _) => {
                 let view = self.view;
                 let open: SeekOpenFn<'t, P> = Box::new(move |ctx: &ExecCtx<'_, P>| {
                     let cursor = prepared
@@ -3536,18 +3620,19 @@ where
                     Ok(Box::new(candidates) as SeekCandidates<'t>)
                 });
                 let id = self.fresh_id_for(group);
-                Ok(self.maybe_timed(id, Box::new(IndexSeek::new(id, slot, open))))
+                self.maybe_timed(id, Box::new(IndexSeek::new(id, slot, open)))
             }
             ResolvedSeek::ProvablyEmpty => {
                 let id = self.fresh_id_for(group);
                 self.profile.record_work(id, 0);
-                Ok(self.maybe_timed(id, Box::new(NodesByIds::new(id, Vec::new(), slot))))
+                self.maybe_timed(id, Box::new(NodesByIds::new(id, Vec::new(), slot)))
             }
             ResolvedSeek::ScanFallback => {
                 let id = self.fresh_id_for(group);
-                Ok(self.maybe_timed(id, Box::new(LabelScan::new(id, self.view, key.label, slot))))
+                self.maybe_timed(id, Box::new(LabelScan::new(id, self.view, key.label, slot)))
             }
-        }
+        };
+        Ok((op, proof))
     }
 
     /// Build the ADR-067 bound set (memory-governed) from an index seek's candidates. If the index
@@ -3568,7 +3653,7 @@ where
         key: IndexKey,
         selected: SelectedIndex,
         seek: &SeekSource,
-    ) -> Result<BoundSet, ExecError> {
+    ) -> Result<(BoundSet, Option<Predicate>), ExecError> {
         debug_assert_eq!(key, selected.key);
 
         // A build set is consumed during compilation, before the normal drive `ExecCtx` exists.
@@ -3585,15 +3670,12 @@ where
         control.check_control()?;
         self.refuse_seek_after_write()?;
 
+        let resolved =
+            resolve_selected_seek_source(seek, self.params, self.param_cache, self.view, selected)?;
+        let proof = resolved.proof();
         let candidates: Box<dyn Iterator<Item = Result<NodeId, TraverseError>> + '_> =
-            match resolve_selected_seek_source(
-                seek,
-                self.params,
-                self.param_cache,
-                self.view,
-                selected,
-            )? {
-                ResolvedSeek::Prepared(prepared) => Box::new(
+            match resolved {
+                ResolvedSeek::Prepared(prepared, _) => Box::new(
                     prepared
                         .open(self.view, Some(self.governor))?
                         .map(|result| result.map_err(index_error_to_traverse)),
@@ -3650,7 +3732,7 @@ where
         let set = BoundSet::build(ids, self.governor)?;
         let build_id = self.fresh_id_for(group);
         self.profile.record_work(build_id, examined as u64);
-        Ok(set)
+        Ok((set, proof))
     }
 
     fn edge_slot(&mut self, edge: Option<Slot>) -> usize {
@@ -3692,6 +3774,88 @@ where
             });
         }
         checks
+    }
+
+    /// [`Self::node_checks`] for a node taken from an index seek on `key`, without what `proof`
+    /// already answers: an inline property or a `WHERE` conjunct on the sought property that
+    /// every entry read satisfies. With nothing left, the node is not read for the test.
+    ///
+    /// The entry is believed, as a label scan believes its own index: a node whose record is
+    /// damaged or does not match the entry is not noticed here, only by a later read of it.
+    fn seek_checks(
+        &self,
+        slot: usize,
+        labels: &[LabelId],
+        key: IndexKey,
+        proof: Option<&Predicate>,
+        prop_filters: &[(BoundPropKey, Expr)],
+        pushed_where: &[Expr],
+    ) -> Vec<Check> {
+        let Some(proof) = proof else {
+            return self.node_checks(slot, labels, prop_filters, pushed_where);
+        };
+        let implied = |asked, value: &Expr| {
+            let value = match value_source_candidate(value) {
+                Some(Candidate::Literal(value)) => Some(value),
+                Some(Candidate::Parameter(name)) => self.params.get(name),
+                None => None,
+            };
+            value.is_some_and(|value| seek_implies(proof, asked, value))
+        };
+        let prop_filters: Vec<_> = prop_filters
+            .iter()
+            .filter(|(prop, value)| {
+                *prop != BoundPropKey::Known(key.prop) || !implied(Asked::Eq, value)
+            })
+            .cloned()
+            .collect();
+        let pushed_where: Vec<_> = pushed_where
+            .iter()
+            .filter(|conjunct| {
+                let Some((name, value, asked)) = match_pushed_equality(conjunct)
+                    .map(|(name, value)| (name, value, Asked::Eq))
+                    .or_else(|| {
+                        match_pushed_prefix(conjunct)
+                            .map(|(name, value)| (name, value, Asked::Prefix))
+                    })
+                    .or_else(|| {
+                        match_pushed_range(conjunct)
+                            .map(|(name, value, kind)| (name, value, Asked::Range(kind)))
+                    })
+                else {
+                    return true;
+                };
+                // A lookup that fails keeps the filter, which then reports it.
+                self.catalog.propkey_id(name).ok().flatten() != Some(key.prop)
+                    || !implied(asked, value)
+            })
+            .cloned()
+            .collect();
+        self.node_checks(slot, labels, &prop_filters, &pushed_where)
+    }
+
+    /// The checks on a relationship's far node. A node that is in a set built from an index, or
+    /// from the scan that stands in for it, has the key's label.
+    fn target_checks(
+        &self,
+        slot: usize,
+        labels: &[LabelId],
+        set: Option<(IndexKey, Option<Predicate>)>,
+        prop_filters: &[(BoundPropKey, Expr)],
+        pushed_where: &[Expr],
+    ) -> Vec<Check> {
+        let Some((key, proof)) = set else {
+            return self.node_checks(slot, labels, prop_filters, pushed_where);
+        };
+        let labels: Vec<_> = labels.iter().copied().filter(|&l| l != key.label).collect();
+        self.seek_checks(
+            slot,
+            &labels,
+            key,
+            proof.as_ref(),
+            prop_filters,
+            pushed_where,
+        )
     }
 
     /// The label `expr` asks of the node in `slot`, when that is all it asks. A statement that
@@ -5911,9 +6075,8 @@ mod inline_parameter_resolution_tests {
         let key = w.intern_propkey("key").unwrap();
         w.commit().unwrap();
 
-        // The `key` property is set on the node itself too, not only registered in the index --
-        // ADR-050's residual re-check re-evaluates the original `n.key = $k` conjunct against the
-        // node's actual stored property, so a seeded-but-unset property would be filtered back out.
+        // The `key` property is set on the node itself too, not only registered in the index, as a
+        // maintained index has it: a scan, or a seek applied row by row, reads it from the node.
         let n = db
             .create_node(vec![person], PropMap::from([(key, Value::Int(7))]))
             .unwrap();
@@ -5960,7 +6123,7 @@ mod inline_parameter_resolution_tests {
             SeekAtom::Eq(ValueSource::Parameter("k".to_string())),
             SeekAtom::Eq(ValueSource::Parameter("k".to_string())),
         ]);
-        let ResolvedSeek::Prepared(prepared) =
+        let ResolvedSeek::Prepared(prepared, _) =
             resolve_seek_source(&equal, &params, &cache, &view, key).unwrap()
         else {
             panic!("equal order-key classes must produce a prepared seek");
@@ -6058,7 +6221,7 @@ mod inline_parameter_resolution_tests {
             SeekAtom::Prefix(ValueSource::Literal(Value::Str("al".to_string()))),
             SeekAtom::Prefix(ValueSource::Parameter("nested".to_string())),
         ]);
-        let ResolvedSeek::Prepared(prepared) =
+        let ResolvedSeek::Prepared(prepared, _) =
             resolve_seek_source(&nested, &params, &cache, &view, key).unwrap()
         else {
             panic!("nested prefixes must prepare the longer prefix");
@@ -6121,7 +6284,7 @@ mod inline_parameter_resolution_tests {
             SeekAtom::Eq(ValueSource::Literal(Value::Str("alphabet".to_string()))),
             SeekAtom::Prefix(ValueSource::Literal(Value::Str("a".to_string()))),
         ]);
-        let ResolvedSeek::Prepared(prepared) =
+        let ResolvedSeek::Prepared(prepared, _) =
             resolve_seek_source(&eq_wins, &params, &cache, &view, key).unwrap()
         else {
             panic!("a non-contradictory equality family has precedence");
@@ -6139,7 +6302,7 @@ mod inline_parameter_resolution_tests {
             SeekAtom::Eq(ValueSource::Literal(Value::Str("alphabet".to_string()))),
             SeekAtom::Prefix(ValueSource::Literal(Value::Str("z".to_string()))),
         ]);
-        let ResolvedSeek::Prepared(prepared) =
+        let ResolvedSeek::Prepared(prepared, _) =
             resolve_seek_source(&incompatible_prefix_loses, &params, &cache, &view, key).unwrap()
         else {
             panic!("cross-family incompatibility stays residual; equality still prepares");
@@ -6165,7 +6328,7 @@ mod inline_parameter_resolution_tests {
                 inclusive: false,
             },
         ]);
-        let ResolvedSeek::Prepared(prepared) =
+        let ResolvedSeek::Prepared(prepared, _) =
             resolve_seek_source(&incompatible_range_loses, &params, &cache, &view, key).unwrap()
         else {
             panic!("a valid losing Range stays residual; Prefix still prepares");
@@ -6248,7 +6411,7 @@ mod inline_parameter_resolution_tests {
             ),
         ];
         for (source, expected) in cases {
-            let ResolvedSeek::Prepared(prepared) =
+            let ResolvedSeek::Prepared(prepared, _) =
                 resolve_seek_source(&source, &params, &cache, &view, key).unwrap()
             else {
                 panic!("valid range must prepare");
@@ -6311,7 +6474,7 @@ mod inline_parameter_resolution_tests {
                 inclusive: true,
             },
         ]);
-        let ResolvedSeek::Prepared(prepared) =
+        let ResolvedSeek::Prepared(prepared, _) =
             resolve_seek_source(&inclusive_singleton, &params, &cache, &view, key).unwrap()
         else {
             panic!("inclusive equal endpoints prepare a singleton equivalence class");
@@ -6405,7 +6568,7 @@ mod inline_parameter_resolution_tests {
         ]);
 
         let prepared_nodes = |source: SeekSource, cache: &ParamCache| {
-            let ResolvedSeek::Prepared(prepared) =
+            let ResolvedSeek::Prepared(prepared, _) =
                 resolve_seek_source(&source, &params, cache, &view, key).unwrap()
             else {
                 panic!("a surviving range bound must still prepare a seek");

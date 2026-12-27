@@ -2030,7 +2030,7 @@ fn a_damaged_table_finishes_a_public_cursor_at_its_first_engine_error() {
             .collect();
         crate::kv::plant_rows_for_test(path, &rows);
         crate::kv::damage_nodes_tables_for_test(path);
-        Database::open_with_limits(path, WriteLimits::default())
+        Database::open_uncompacted_for_test(path, true)
     })
     .unwrap();
     let db = owned.handle();
@@ -3161,7 +3161,7 @@ fn an_engine_error_under_the_iterator_is_the_reads_result_and_is_latched() {
         let target = TemporaryDatabaseTarget::reserve("iterator-error").unwrap();
         OwnedTemporaryDatabase::create(&TemporaryCleanupAuthority::new(target), |path| {
             damaged_middle(path, overwritten);
-            Database::open_with_limits(path, WriteLimits::default())
+            Database::open_uncompacted_for_test(path, true)
         })
         .unwrap()
     };

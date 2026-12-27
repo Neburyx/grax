@@ -119,16 +119,26 @@ pub(crate) fn deleted_entries_skipped<T>(run: impl FnOnce() -> T) -> (T, u64) {
     (out, skipped)
 }
 
+/// A closed store's native handle for the helpers below. Automatic compaction is off: the engine
+/// rewrites a lone table on its own, and meets a damaged one at a time of its choosing.
+#[cfg(test)]
+fn open_uncompacted_native_for_test(store: &Path) -> definitions::NativeDb {
+    let mut options =
+        crate::kv::owner::StoreOptions::from(crate::MemoryConfig::DEFAULT_STORE_CACHE);
+    options.no_automatic_compaction = true;
+    definitions::open_native(
+        store,
+        definitions::DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
+        &definitions::StoreResources::new(&options),
+    )
+    .unwrap()
+}
+
 /// Writes rows straight into the families of a closed store, bypassing the neutral writers that
 /// reject malformed keys. The store must not be open elsewhere.
 #[cfg(test)]
 pub(crate) fn plant_rows_for_test(store: &Path, rows: &[(CfId, Vec<u8>, Vec<u8>)]) {
-    let native = definitions::open_native(
-        store,
-        definitions::DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
-        &definitions::default_resources(),
-    )
-    .unwrap();
+    let native = open_uncompacted_native_for_test(store);
     for (family, key, value) in rows {
         fixtures::raw_put(&native, *family, key, value);
     }
@@ -137,12 +147,7 @@ pub(crate) fn plant_rows_for_test(store: &Path, rows: &[(CfId, Vec<u8>, Vec<u8>)
 /// [`plant_rows_for_test`] for a row that must be gone.
 #[cfg(test)]
 pub(crate) fn remove_row_for_test(store: &Path, family: CfId, key: &[u8]) {
-    let native = definitions::open_native(
-        store,
-        definitions::DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
-        &definitions::default_resources(),
-    )
-    .unwrap();
+    let native = open_uncompacted_native_for_test(store);
     fixtures::raw_delete(&native, family, key);
 }
 
@@ -219,12 +224,7 @@ pub(crate) fn damage_nodes_tables_for_test(store: &Path) {
 /// The same, with the byte at `offset` of each file, so that only the block holding it is damaged.
 #[cfg(test)]
 pub(crate) fn damage_nodes_tables_at_for_test(store: &Path, offset: usize) {
-    let native = definitions::open_native(
-        store,
-        definitions::DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
-        &definitions::default_resources(),
-    )
-    .unwrap();
+    let native = open_uncompacted_native_for_test(store);
     let handle = native.cf_handle(column_family_name(CfId::Nodes)).unwrap();
     native.flush_cf(&handle).unwrap();
     let files: Vec<_> = native

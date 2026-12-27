@@ -78,6 +78,8 @@ pub enum Reason {
     WrongKind(String),
     #[error("a second `{0}` column or name")]
     Duplicate(String),
+    #[error("asked for twice")]
+    IndexTwice,
     #[error("a property column needs a name")]
     NoName,
     #[error("an ID space needs a name")]

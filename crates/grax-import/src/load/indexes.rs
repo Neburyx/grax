@@ -32,7 +32,7 @@ pub(super) fn check(indexes: &[IndexName]) -> Result<(), LoadError> {
         let names = check_name(&index.label).and_then(|()| check_name(&index.property));
         names.map_err(|reason| index.refused(reason))?;
         if indexes[..at].contains(index) {
-            return Err(index.refused(Reason::Duplicate("index".to_owned())));
+            return Err(index.refused(Reason::IndexTwice));
         }
     }
     Ok(())

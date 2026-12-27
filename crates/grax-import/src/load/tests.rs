@@ -721,12 +721,17 @@ fn indexes_get_a_key_for_each_node_that_has_both_names() {
         ("Person", "name"),
         ("Zed", "nothing"),
         ("A", "plain"),
+        ("Person", "age"),
+        ("B", "name"),
     ]);
     let loaded = load_indexed(&graph(), &asked, 1 << 20, 1, 1);
     // What only an index names comes after all that the files name.
     assert_eq!(loaded.label_names, ["Person", "B", "A", "C", "Zed"]);
     assert_eq!(loaded.prop_names.last().unwrap(), "nothing");
-    assert_eq!(loaded.indexes, [(1, 2), (0, 0), (4, 6), (2, 5)]);
+    assert_eq!(
+        loaded.indexes,
+        [(1, 2), (0, 0), (4, 6), (2, 5), (0, 2), (1, 0)]
+    );
     let mut expected = 0;
     for (number, &(label, prop)) in (0_u32..).zip(&loaded.indexes) {
         let has = |node: &&Record| node.0.contains(&label) && node.1.iter().any(|p| p.0 == prop);
@@ -759,21 +764,24 @@ fn a_value_no_index_can_hold_is_refused_at_its_column() {
         (id, "key:ID", "exceeds"),
     ];
     for (row, column, what) in cases {
-        let file = format!("n:int,tags:string[],s,key:ID,:LABEL\n{free}{fine}{row}x,,,,\n");
-        let groups = vec![group(&[], &[&file])];
-        for piece_bytes in [1, 64, 1 << 22] {
+        let first = format!("n:int,tags:string[],s,key:ID,:LABEL\n{free}{fine}");
+        let second = format!("{row}x,,,,\n");
+        let groups = vec![group(&[], &[&first, &second])];
+        for (piece_bytes, threads) in [(1, 1), (1, 3), (64, 3), (1 << 22, 1), (1 << 22, 3)] {
             let error = refused_indexed(
                 &groups,
                 &asked,
                 piece_bytes,
                 End::Stop,
-                work(3, 3),
+                work(threads, 3),
                 room(100),
             );
             let LoadError::Refused(error) = error else {
                 panic!("{error}");
             };
-            assert_eq!((error.line, error.column.as_deref()), (4, Some(column)));
+            assert_eq!(error.file, Path::new("g0f1").into());
+            assert_eq!((error.file_index, error.line), (1, 1));
+            assert_eq!(error.column.as_deref(), Some(column));
             let reason = error.reason.to_string();
             assert!(
                 reason.contains("cannot be indexed") && reason.contains(what),
@@ -790,7 +798,10 @@ fn an_index_that_cannot_be_is_refused_before_anything_is_loaded() {
     for (asked, what) in [
         (indexes(&[("L", "order")]), "order"),
         (indexes(&[("a b", "p")]), "a b"),
-        (indexes(&[("L", "p"), ("M", "p"), ("L", "p")]), ":L(p)"),
+        (
+            indexes(&[("L", "p"), ("M", "p"), ("L", "p")]),
+            ":L(p): asked for twice",
+        ),
     ] {
         let sources = sources(&graph(), 100, End::Stop);
         let Err(error) = load_nodes(&load, sources, &asked, work(1, 1)) else {
@@ -805,43 +816,44 @@ fn an_index_that_cannot_be_is_refused_before_anything_is_loaded() {
 
 #[test]
 fn names_only_an_index_uses_come_after_those_of_the_relationships() {
-    let scratch = Scratch::new();
-    let load = BulkLoad::begin(scratch.0.join("db")).unwrap();
-    let node = vec![group(&[], &["name:ID\na\n"])];
-    let asked = indexes(&[("Zed", "only"), ("Zed", "w")]);
-    let loaded = load_within(
-        &load,
-        sources(&node, 100, End::Stop),
-        &asked,
-        work(1, 1),
-        room(16),
-    );
-    let mut nodes = loaded.unwrap();
-    let text = ":START_ID,:END_ID,:TYPE,w:int\na,a,R,1\n";
-    let file = (
-        Path::new("r").into(),
-        Text(io::Cursor::new(text.into()), End::Stop),
-    );
-    let kind = GroupKind::Relationships { rel_type: None };
-    let options = Options::default();
-    let source = Source::new(vec![file], kind, options, &mut Spaces::default()).unwrap();
-    let edges = Work {
-        pieces: 1,
-        sinks: vec![Edges::default()],
-    };
-    let mut relationships = load_relationships(&nodes, vec![source], edges).unwrap();
-    let named = name_indexes(&mut nodes, &mut relationships).unwrap();
-    assert_eq!(
-        named,
-        [(LabelId(0), PropKeyId(2)), (LabelId(0), PropKeyId(1))]
-    );
-    let keys: Vec<_> = relationships.prop_keys.iter().collect();
-    assert_eq!(keys, ["name", "w", "only"]);
-    // `name`, `R`, `w`, `Zed` and `only` take 13 of the 16 bytes; no room is left for more.
-    let asked = indexes(&[("Zed", "only"), ("Zed", "toolong")]);
-    nodes.indexes = asked.into();
-    let error = name_indexes(&mut nodes, &mut relationships).unwrap_err();
-    assert!(error.to_string().contains("64 MiB"), "{error}");
+    // `name`, `R`, `w`, `Zed` and `only` take 13 of the 16 bytes.
+    for (last, fits) in [("abc", true), ("abcd", false)] {
+        let scratch = Scratch::new();
+        let load = BulkLoad::begin(scratch.0.join("db")).unwrap();
+        let node = vec![group(&[], &["name:ID\na\n"])];
+        let asked = indexes(&[("Zed", "only"), ("Zed", "w"), ("Zed", last)]);
+        let loaded = load_within(
+            &load,
+            sources(&node, 100, End::Stop),
+            &asked,
+            work(1, 1),
+            room(16),
+        );
+        let mut nodes = loaded.unwrap();
+        let text = ":START_ID,:END_ID,:TYPE,w:int\na,a,R,1\n";
+        let file = (
+            Path::new("r").into(),
+            Text(io::Cursor::new(text.into()), End::Stop),
+        );
+        let kind = GroupKind::Relationships { rel_type: None };
+        let options = Options::default();
+        let source = Source::new(vec![file], kind, options, &mut Spaces::default()).unwrap();
+        let edges = Work {
+            pieces: 1,
+            sinks: vec![Edges::default()],
+        };
+        let mut relationships = load_relationships(&nodes, vec![source], edges).unwrap();
+        let named = name_indexes(&mut nodes, &mut relationships);
+        if !fits {
+            let error = named.unwrap_err().to_string();
+            assert!(error.contains("64 MiB"), "{error}");
+            continue;
+        }
+        let ids = [2, 1, 3].map(|prop| (LabelId(0), PropKeyId(prop)));
+        assert_eq!(named.unwrap(), ids);
+        let keys: Vec<_> = relationships.prop_keys.iter().collect();
+        assert_eq!(keys, ["name", "w", "only", "abc"]);
+    }
 }
 
 #[test]

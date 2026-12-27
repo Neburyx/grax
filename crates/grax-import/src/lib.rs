@@ -46,6 +46,7 @@ mod lowest;
 #[cfg_attr(not(test), expect(dead_code, reason = "the loader is not written yet"))]
 mod places;
 mod row;
+pub mod sort;
 mod source;
 mod value;
 

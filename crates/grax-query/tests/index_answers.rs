@@ -355,23 +355,34 @@ fn only_what_the_entry_does_not_prove_reads_the_node() {
 fn a_far_node_taken_from_an_index_is_not_read_either() {
     let graph = graph("index-answers-far");
     let db = graph.owned.handle();
+    // Each statement with the operator and the target its plan shows for the set.
     let statements = [
-        "MATCH (a:P {x: 5})-[:R]->(b:P {x: 6}) RETURN count(*)",
-        "MATCH (a:P), (b:P) WHERE a.x = 5 AND b.x >= 0 MATCH (a)-[:R]->(b) RETURN count(*)",
-        "MATCH (a:P {x: 5})-[:R*1..2]->(b:P {x: 6}) RETURN count(*)",
+        (
+            "MATCH (a:P {x: 5})-[:R]->(b:P {x: 6}) RETURN count(*)",
+            "ExpandInto",
+            "BuildSet {",
+        ),
+        (
+            "MATCH (a:P), (b:P) WHERE a.x = 5 AND b.x >= 0 MATCH (a)-[:R]->(b) RETURN count(*)",
+            "ExpandInto",
+            "BuildSet {",
+        ),
+        (
+            "MATCH (a:P {x: 5})-[:R*1..2]->(b:P {x: 6}) RETURN count(*)",
+            "VarLengthExpandInto",
+            "Set {",
+        ),
     ];
-    let plain = statements.map(|src| run(db, src, &Params::new()).rows);
+    let plain = statements.map(|(src, ..)| run(db, src, &Params::new()).rows);
     index(db);
-    let mut sets = 0;
-    for (src, plain) in statements.iter().zip(plain) {
+    for ((src, operator, target), plain) in statements.into_iter().zip(plain) {
         let indexed = run(db, src, &Params::new());
         assert_eq!(indexed.rows, plain, "{src}");
-        if indexed.plan.contains("BuildSet") {
-            sets += 1;
-            assert_eq!(indexed.reads, 0, "{src}: {}", indexed.plan);
-        }
+        let shown = &indexed.plan;
+        assert!(shown.contains(operator), "{src}: {shown}");
+        assert!(shown.contains(target), "{src}: {shown}");
+        assert_eq!(indexed.reads, 0, "{src}: {shown}");
     }
-    assert!(sets > 0, "no statement built a set from the index");
     graph.owned.close().unwrap();
 }
 
@@ -394,7 +405,7 @@ fn a_seek_applied_to_each_row_is_answered_by_its_entries_too() {
         );
         assert!(answer.plan.contains("ApplySeek"), "{}", answer.plan);
         assert_eq!(answer.rows, [format!("Int({hits})")], "{v:?}");
-        assert!(answer.reads <= 2, "{v:?}: {}", answer.reads);
+        assert_eq!(answer.reads, hits, "{v:?}");
     }
     graph.owned.close().unwrap();
 }

@@ -658,8 +658,8 @@ fn parameters_substitute_and_unknown_errors() {
 
 #[test]
 fn index_seek_path_returns_the_same_answer_as_a_scan() {
-    // With an online index on :Person(name), the planner picks an IndexSeekScan; the ADR-050
-    // residual re-filter must still return exactly the matching node — identical to a label scan.
+    // With an online index on :Person(name), the planner picks an IndexSeekScan, which must return
+    // exactly the matching node — identical to a label scan.
     let authority =
         TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("index-seek").unwrap());
     let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();

@@ -3,7 +3,7 @@
 //! drives it to a [`ResultSet`].
 //!
 //! **What this slice covers:** the read path — `AllNodesScan`/`LabelScan`/`IndexSeekScan` seeds (the
-//! last over [`grax_index::prop_seek`] + the ADR-050 residual re-filter), `Expand`/`ExpandInto`/
+//! last over [`grax_index::prop_seek`] + a residual filter for what the seek does not prove), `Expand`/`ExpandInto`/
 //! `VarLengthExpand` (including ADR-067 bound-set closure), residual property/label filters and
 //! `WHERE` as [`grax_traverse::Filter`] keep-closures over the [`crate::eval`] evaluator, `SKIP`/
 //! `LIMIT`, non-aggregate/non-`DISTINCT` `RETURN`/`WITH` projection, the multi-segment `WITH`-fold
@@ -6075,9 +6075,8 @@ mod inline_parameter_resolution_tests {
         let key = w.intern_propkey("key").unwrap();
         w.commit().unwrap();
 
-        // The `key` property is set on the node itself too, not only registered in the index --
-        // ADR-050's residual re-check re-evaluates the original `n.key = $k` conjunct against the
-        // node's actual stored property, so a seeded-but-unset property would be filtered back out.
+        // The `key` property is set on the node itself too, not only registered in the index, as a
+        // maintained index has it: a scan, or a seek applied row by row, reads it from the node.
         let n = db
             .create_node(vec![person], PropMap::from([(key, Value::Int(7))]))
             .unwrap();

@@ -108,10 +108,9 @@ pub enum EdgeOrder {
 /// One node of the physical operator tree lowered from one segment's [`PatternGraphPlan`]. Every
 /// scan/expand variant carries its residual `prop_filters`/`pushed_where` through **unchanged**
 /// (never resolved, never dropped — slice 13 owns the expression evaluator that turns these into
-/// `Filter` keep-closures) — including, per ADR-050, the *specific* `prop_filters` entry an
-/// `IndexSeekScan` used as its own seek predicate: this module never proves an index encoding
-/// exactly equivalent to the original predicate, so it is always kept as a residual too, never
-/// dropped as "already applied."
+/// `Filter` keep-closures) — including the *specific* `prop_filters` entry an `IndexSeekScan` used
+/// as its own seek predicate. The plan keeps it; the executor, which knows the values, leaves it
+/// untested when the seek proves it.
 #[derive(Clone, Debug)]
 pub enum PhysicalOp {
     /// No `MATCH` at all (a write-only segment, e.g. bare `CREATE (n)`) — produces exactly one row

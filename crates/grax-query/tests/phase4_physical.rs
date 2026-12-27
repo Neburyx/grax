@@ -215,8 +215,8 @@ fn inline_equality_filter_with_online_index_lowers_to_index_seek_scan() {
                     if matches!(atoms.as_slice(), [SeekAtom::Eq(ValueSource::Literal(_))])
             ));
             assert!(residual_labels.is_empty());
-            // ADR-050: the matched prop_filters entry is never dropped, even though it also became
-            // the seek predicate.
+            // The plan keeps the matched prop_filters entry, even though it also became the seek
+            // predicate.
             assert_eq!(prop_filters.len(), 1);
         }
         other => panic!("expected IndexSeekScan, got {other:?}"),
@@ -265,7 +265,7 @@ fn lowest_cardinality_property_wins_the_index_seek_when_two_qualify() {
             assert_eq!(
                 prop_filters.len(),
                 2,
-                "both inline properties remain as residual checks (ADR-050), including the losing one"
+                "the plan keeps both inline properties, including the losing one"
             );
         }
         other => panic!("expected IndexSeekScan, got {other:?}"),

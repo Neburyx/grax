@@ -315,6 +315,7 @@ mod tests {
             db: db.database_id(),
             strict: false,
             strict_properties: false,
+            in_sets: None,
         };
         let frame = Frame::new(0, 0);
         exprs

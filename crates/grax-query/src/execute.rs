@@ -57,6 +57,7 @@ use crate::bind::{
 };
 use crate::eval::{
     eval, eval_predicate, pred_eq_cell, property_of, read_edge_prop, read_node_prop, EvalCtx,
+    InSets,
 };
 use crate::explain::render_plan_with_caps;
 use crate::logical::AggregateItem;
@@ -4003,6 +4004,11 @@ where
         })
     }
 
+    /// Where one compiled closure keeps the lists of `IN` that it hashes.
+    fn in_sets(&self) -> InSets {
+        InSets::new(self.governor.clone(), self.cancel.clone(), self.deadline)
+    }
+
     /// [`Compiler::carried_fn`] over the items of a written list.
     fn item_of(&self, items: Vec<Expr>) -> ItemFn<'t> {
         let view = self.view;
@@ -4020,6 +4026,7 @@ where
                 db,
                 strict: writing,
                 strict_properties: writing,
+                in_sets: None,
             };
             eval(&items[index], frame, &ectx)
         })
@@ -4033,6 +4040,7 @@ where
         let scope = self.cur_scope;
         let db = self.db;
         let strict_properties = self.writing;
+        let in_sets = self.in_sets();
         Box::new(move |frame: &Frame| -> Result<bool, TraverseError> {
             let ectx = EvalCtx {
                 view,
@@ -4042,6 +4050,7 @@ where
                 db,
                 strict: false,
                 strict_properties,
+                in_sets: Some(&in_sets),
             };
             for c in &checks {
                 let ok = match c {
@@ -4088,6 +4097,7 @@ where
         let params = self.params;
         let db = self.db;
         let strict_properties = self.writing;
+        let in_sets = self.in_sets();
         Box::new(move |frame: &Frame| -> Result<bool, TraverseError> {
             let ectx = EvalCtx {
                 view,
@@ -4097,6 +4107,7 @@ where
                 db,
                 strict: false,
                 strict_properties,
+                in_sets: Some(&in_sets),
             };
             Ok(eval_predicate(&predicate, frame, &ectx)? == Trilean::True)
         })
@@ -4181,6 +4192,7 @@ where
         let scope = self.cur_scope;
         let db = self.db;
         let strict_properties = self.writing;
+        let in_sets = self.in_sets();
         Box::new(move |frame: &Frame| {
             let ectx = EvalCtx {
                 view,
@@ -4190,6 +4202,7 @@ where
                 db,
                 strict,
                 strict_properties,
+                in_sets: Some(&in_sets),
             };
             eval(&expr, frame, &ectx)
         })
@@ -4205,6 +4218,7 @@ where
         let params = self.params;
         let db = self.db;
         let strict = self.writing && !self.terminal;
+        let in_sets = self.in_sets();
         Box::new(move |frame: &Frame| {
             let ectx = EvalCtx {
                 view,
@@ -4214,6 +4228,7 @@ where
                 db,
                 strict,
                 strict_properties: true,
+                in_sets: Some(&in_sets),
             };
             eval(&expr, frame, &ectx)
         })
@@ -4953,6 +4968,7 @@ where
             db: self.db,
             strict: false,
             strict_properties: self.writing,
+            in_sets: None,
         };
         match eval(expr, &frame, &ectx)? {
             grax_traverse::EvalCell::Value(Value::Int(n)) if n >= 0 => Ok(n as u64),

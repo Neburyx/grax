@@ -154,6 +154,11 @@ fn a_node_reached_over_a_relationship_is_read_once_for_its_label_and_property() 
              RETURN person, count(*) AS movies ORDER BY movies DESC, person LIMIT 20",
             10,
         ),
+        // A label tested in `WHERE` keeps the record too.
+        (
+            "MATCH (p)-[:ACTED_IN]->(t:Title) WHERE p:Person RETURN count(p.nconst)",
+            0,
+        ),
     ] {
         let topology = StoreProductTopology::new(db.snapshot_read().unwrap());
         let statement = parse_statement(src).unwrap();

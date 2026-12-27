@@ -351,15 +351,17 @@ fn eval_label_test<R: QueryReadProduct>(
     match base {
         EvalCell::Value(Value::Null) => Ok(null()),
         EvalCell::NodeRef(id) => {
-            let snap = ctx
-                .view
-                .node(*id, ctx.db)?
-                .ok_or(TraverseError::DanglingNode(*id))?;
+            let dangling = || TraverseError::DanglingNode(*id);
             for name in labels {
-                // An un-interned label name cannot be carried by anything → the conjunction fails.
-                match ctx.catalog.label_id(name)? {
-                    Some(lid) if snap.labels.contains(&lid) => {}
-                    _ => return Ok(bool_cell(false)),
+                // An un-interned label name cannot be carried by anything → the conjunction fails,
+                // for a node that is there.
+                let Some(lid) = ctx.catalog.label_id(name)? else {
+                    ctx.view.node(*id, ctx.db)?.ok_or_else(dangling)?;
+                    return Ok(bool_cell(false));
+                };
+                // Keeps the record for the property reads that follow.
+                if !ctx.view.node_has_label(*id, lid)?.ok_or_else(dangling)? {
+                    return Ok(bool_cell(false));
                 }
             }
             Ok(bool_cell(true))

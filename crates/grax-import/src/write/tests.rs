@@ -91,8 +91,13 @@ fn the_indexes_written_from_the_sorts_are_those_of_the_nodes() {
         let (labels, index) = (found.labels, found.index);
         // 1 label per node on average, and `A` in two indexes' labels.
         assert_eq!(labels.records(), NODES * 5 / 4);
+        // Each sort is cut into several ranges, and each range gives one stretch.
+        let ranges = |sorted: &Sorted| sorted.boundaries(RANGES * threads).len() + 1;
+        let (label_ranges, index_ranges) = (ranges(&labels), ranges(&index));
+        assert!(label_ranges >= threads.max(2), "{label_ranges}");
+        assert!(index_ranges >= threads.max(2), "{index_ranges}");
         let written = indexes(&load, labels, index, found.threads, &cancel).unwrap();
-        assert!(written.len() > 2 * threads, "{}", written.len());
+        assert_eq!(written.len(), label_ranges + index_ranges);
         let mut stretches = found.nodes.stretches;
         let rows = load.rows().unwrap();
         let labels: Vec<&str> = found.nodes.labels.iter().collect();

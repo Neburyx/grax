@@ -33,6 +33,7 @@ mod error;
 mod fields;
 mod header;
 mod row;
+pub mod sort;
 mod source;
 mod value;
 

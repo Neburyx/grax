@@ -1,13 +1,22 @@
 //! Holds both engines' stores to the rows the input must leave behind. The rows are derived here
 //! from the input alone; a store's own rows come as the text its read-back program wrote after it
 //! was closed. It opens no store, and names no storage type.
+//!
+//! [`parity`] holds neither side's rows but those of the small families: of every other family it
+//! keeps a [`Tally`], to which rows are added one at a time, in any order.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{BufRead, BufReader, Read},
+    path::Path,
+};
 
 use super::{
+    chain_input::Selection,
     drive::{expect, Expected, Input, Phase, Source},
     gate::Run,
-    identity::sha256_hex,
+    identity::{hex, Sha256},
     prefix,
     record::{named, BaseCheck, Record},
     second::{Base, Edge, Property, Stream, RELATION_TYPES},
@@ -55,7 +64,7 @@ pub(super) type Store = BTreeMap<&'static str, Rows>;
 pub(super) const UUID: &[u8] = b"uuid";
 
 /// What the rows of one arm are, given those of the input: every stated difference between the two
-/// stores is here and nowhere else.
+/// stores is here and nowhere else. `edges` is how many the store was ever given.
 pub(super) fn for_arm(common: &Store, arm: &str, edges: u64) -> Store {
     let mut store = common.clone();
     let meta = store.get_mut("meta").expect("every store has meta");
@@ -133,14 +142,36 @@ pub(super) fn derived(stream: &Stream, edges: u64, commits: u64, named: bool) ->
         .into_iter()
         .map(|name| (name, Rows::new()))
         .collect();
+    rows_of(
+        stream,
+        edges,
+        None,
+        commits,
+        named,
+        &mut |family, key, value| {
+            store
+                .get_mut(family)
+                .expect("a listed family")
+                .insert(key, value);
+        },
+    )?;
+    Ok(store)
+}
+
+/// Gives `put`, once each, every row of [`derived`], as the store is when those of the edges that
+/// `gone` selects have been deleted again. The next edge id stays where the last edge left it.
+fn rows_of(
+    stream: &Stream,
+    edges: u64,
+    gone: Option<&Selection>,
+    commits: u64,
+    named: bool,
+    put: &mut dyn FnMut(&'static str, Vec<u8>, Vec<u8>),
+) -> Outcome<()> {
+    let kept = |id: &u64| !gone.is_some_and(|gone| gone.is_deleted(*id));
+    let survivors = (0..edges).filter(kept).count() as u64;
     let relations = if named { RELATION_TYPES } else { 0 };
     let keys: &[&str] = if named { &PROPERTY_KEYS } else { &[] };
-    let mut put = |family: &str, key: Vec<u8>, value: Vec<u8>| {
-        store
-            .get_mut(family)
-            .expect("a listed family")
-            .insert(key, value);
-    };
     for (key, value) in [
         ("commit_seq", commits),
         ("next_edge_id", edges),
@@ -150,7 +181,7 @@ pub(super) fn derived(stream: &Stream, edges: u64, commits: u64, named: bool) ->
         ("next_node_id", stream.nodes()),
         ("next_propkey_id", keys.len() as u64),
         ("next_reltype_id", relations),
-        ("stat_edge_count", edges),
+        ("stat_edge_count", survivors),
         ("stat_node_count", stream.nodes()),
     ] {
         put("meta", key.into(), big(value));
@@ -173,7 +204,7 @@ pub(super) fn derived(stream: &Stream, edges: u64, commits: u64, named: bool) ->
     let mut degrees: BTreeMap<(u64, u8, u32), u64> = BTreeMap::new();
     let mut loops: BTreeMap<(u64, u32), u64> = BTreeMap::new();
     let mut types: BTreeMap<u32, u64> = BTreeMap::new();
-    for id in 0..edges {
+    for id in (0..edges).filter(kept) {
         let edge = stream.edge(id).ok_or("more edges than the stream has")?;
         let (src, dst) = (edge.src, edge.dst);
         let ty: u32 = edge.relation.try_into()?;
@@ -210,7 +241,150 @@ pub(super) fn derived(stream: &Stream, edges: u64, commits: u64, named: bool) ->
     for (ty, count) in types {
         put("stat_reltype_count", small(ty), big(count));
     }
-    Ok(store)
+    Ok(())
+}
+
+/// The families whose rows are all held, so that a refusal names the row.
+const SMALL: [&str; 8] = [
+    "meta",
+    "label_fwd",
+    "label_rev",
+    "reltype_fwd",
+    "reltype_rev",
+    "propkey_fwd",
+    "propkey_rev",
+    "stat_reltype_count",
+];
+
+/// What the rows of one family come to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Tally {
+    pub(super) rows: u64,
+    pub(super) key_bytes: u64,
+    pub(super) value_bytes: u64,
+    /// The SHA-256 of each row, added up in four words that each wrap: the order of the rows does
+    /// not change it.
+    sum: [u64; 4],
+}
+
+impl Tally {
+    fn add(&mut self, key: &[u8], value: &[u8]) {
+        let mut sha = Sha256::new();
+        hash_row(&mut sha, key, value);
+        for (sum, word) in self.sum.iter_mut().zip(sha.finish().as_chunks::<8>().0) {
+            *sum = sum.wrapping_add(u64::from_be_bytes(*word));
+        }
+        self.rows += 1;
+        self.key_bytes += key.len() as u64;
+        self.value_bytes += value.len() as u64;
+    }
+}
+
+impl std::fmt::Display for Tally {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Tally {
+            rows,
+            key_bytes,
+            value_bytes,
+            sum,
+        } = self;
+        let sum: String = sum.iter().map(|word| format!("{word:016x}")).collect();
+        write!(
+            f,
+            "{rows} rows of {key_bytes} key and {value_bytes} value bytes, digest {sum}"
+        )
+    }
+}
+
+/// A row as a digest takes it: each of its two fields after its length.
+fn hash_row(sha: &mut Sha256, key: &[u8], value: &[u8]) {
+    for field in [key, value] {
+        sha.update(&(field.len() as u64).to_be_bytes());
+        sha.update(field);
+    }
+}
+
+/// One store: the rows of the [`SMALL`] families, and a tally of each other one.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Held {
+    small: Store,
+    large: BTreeMap<&'static str, Tally>,
+    /// The length of the longest line a dump writes one of these rows in.
+    longest: usize,
+}
+
+impl Held {
+    /// A store of those families, with no row.
+    fn of(families: &[&'static str]) -> Self {
+        let (small, large): (Vec<_>, Vec<_>) =
+            families.iter().partition(|name| SMALL.contains(name));
+        Held {
+            small: small.into_iter().map(|&name| (name, Rows::new())).collect(),
+            large: large
+                .into_iter()
+                .map(|&name| (name, Tally::default()))
+                .collect(),
+            longest: 0,
+        }
+    }
+
+    fn put(&mut self, family: &'static str, key: Vec<u8>, value: Vec<u8>) {
+        self.longest = self.longest.max(2 * (key.len() + value.len()) + 1);
+        match self.small.get_mut(family) {
+            Some(rows) => {
+                rows.insert(key, value);
+            }
+            None => self
+                .large
+                .get_mut(family)
+                .expect("a listed family")
+                .add(&key, &value),
+        }
+    }
+
+    fn rows(&self) -> u64 {
+        let small: usize = self.small.values().map(Rows::len).sum();
+        small as u64 + self.large.values().map(|tally| tally.rows).sum::<u64>()
+    }
+
+    /// The longest line read of a dump held against this: twice the longest row's, so that a row
+    /// somewhat too long is still told of as a row, and no less than the longest end line needs.
+    fn line_bound(&self) -> usize {
+        (2 * self.longest).max(256)
+    }
+
+    /// [`for_arm`] of these rows.
+    pub(super) fn for_arm(&self, arm: &str, edges: u64) -> Held {
+        let mut large = self.large.clone();
+        if arm == "redb" {
+            large.remove("stat_index_value_count");
+        }
+        Held {
+            small: for_arm(&self.small, arm, edges),
+            large,
+            longest: self.longest,
+        }
+    }
+}
+
+/// [`derived`], held, with the edges that `gone` selects deleted again.
+pub(super) fn derived_held(
+    stream: &Stream,
+    edges: u64,
+    gone: Option<&Selection>,
+    commits: u64,
+    named: bool,
+) -> Outcome<Held> {
+    let mut held = Held::of(&FAMILIES);
+    rows_of(
+        stream,
+        edges,
+        gone,
+        commits,
+        named,
+        &mut |family, key, value| held.put(family, key, value),
+    )?;
+    Ok(held)
 }
 
 fn unhex(text: &str) -> Option<Vec<u8>> {
@@ -232,60 +406,118 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// A read-back program's text, whole and unaltered, of a store of `arm`: its families in order,
-/// each with the count and digest the rows give.
-pub(super) fn read(text: &str, arm: &str) -> Outcome<Store> {
-    named(arm)?;
-    let families = &FAMILIES[..FAMILIES.len() - usize::from(arm == "redb")];
-    let mut lines = text
-        .strip_suffix('\n')
-        .ok_or("a dump that is cut off")?
-        .split('\n');
-    let mut next = || lines.next().ok_or("a dump that is cut off");
-    if next()? != "grax-store-rows 1" || next()? != format!("storage_engine {arm}") {
+/// The next line of a dump, without its end. No more than `bound` bytes of one are read.
+fn line<'a>(dump: &mut impl BufRead, into: &'a mut String, bound: usize) -> Outcome<&'a str> {
+    into.clear();
+    Read::take(dump, (bound as u64).saturating_add(1)).read_line(into)?;
+    match into.strip_suffix('\n') {
+        Some(line) => Ok(line),
+        None if into.len() > bound => Err("a line is longer than any row of the input".into()),
+        None => Err("a dump that is cut off".into()),
+    }
+}
+
+/// Gives `row` every row of a read-back program's text, whole and unaltered, of a store of `arm`:
+/// its families in order, each with the count and digest the rows give. A row is given before its
+/// family's end is reached, so nothing given counts unless this returns, and `row` refuses one by
+/// its key.
+fn read_rows(
+    mut dump: impl BufRead,
+    arm: &str,
+    bound: usize,
+    row: &mut dyn FnMut(&'static str, Vec<u8>, Vec<u8>) -> Outcome<()>,
+) -> Outcome<()> {
+    let families = families_of(arm)?;
+    let mut text = String::new();
+    if line(&mut dump, &mut text, bound)? != "grax-store-rows 1"
+        || line(&mut dump, &mut text, bound)? != format!("storage_engine {arm}")
+    {
         return Err(format!("not a dump of a {arm} store").into());
     }
-    let mut store = Store::new();
     for &name in families {
-        if next()? != format!("family {name}") {
+        if line(&mut dump, &mut text, bound)? != format!("family {name}") {
             return Err(format!("the dump does not list {name} where it belongs").into());
         }
-        let (mut rows, mut preimage) = (Rows::new(), Vec::new());
-        let end = loop {
-            let line = next()?;
-            if line.starts_with("end ") {
-                break line;
+        let (mut digest, mut rows) = (Sha256::new(), 0u64);
+        loop {
+            let next = line(&mut dump, &mut text, bound)?;
+            if next.starts_with("end ") {
+                break;
             }
-            let row = line
+            let found = next
                 .split_once(' ')
                 .and_then(|(key, value)| Some((unhex(key)?, unhex(value)?)));
-            let (key, value) = row.ok_or_else(|| format!("an unreadable row of {name}"))?;
-            for field in [&key, &value] {
-                preimage.extend((field.len() as u64).to_be_bytes());
-                preimage.extend_from_slice(field);
-            }
-            if rows.insert(key, value).is_some() {
-                return Err(format!("a key of {name} is there twice").into());
-            }
-        };
-        if end != format!("end {name} {} {}", rows.len(), sha256_hex(&preimage)) {
+            let (key, value) = found.ok_or_else(|| format!("an unreadable row of {name}"))?;
+            hash_row(&mut digest, &key, &value);
+            rows += 1;
+            row(name, key, value)?;
+        }
+        // The end line is what the loop read last.
+        if text.trim_end_matches('\n') != format!("end {name} {rows} {}", hex(&digest.finish())) {
             return Err(format!("the rows of {name} are not those its end line tells of").into());
         }
-        store.insert(name, rows);
     }
-    if next()? != format!("complete {}", families.len()) || lines.next().is_some() {
+    if line(&mut dump, &mut text, bound)? != format!("complete {}", families.len())
+        || !dump.fill_buf()?.is_empty()
+    {
         return Err("the dump does not end where its families do".into());
     }
+    Ok(())
+}
+
+/// The families the store of an arm has.
+fn families_of(arm: &str) -> Outcome<&'static [&'static str]> {
+    named(arm)?;
+    Ok(&FAMILIES[..FAMILIES.len() - usize::from(arm == "redb")])
+}
+
+/// The rows of a dump [`read_rows`] takes, none of them there twice, in whatever order.
+pub(super) fn read(text: &str, arm: &str) -> Outcome<Store> {
+    let mut store: Store = families_of(arm)?
+        .iter()
+        .map(|&name| (name, Rows::new()))
+        .collect();
+    read_rows(text.as_bytes(), arm, usize::MAX, &mut |name, key, value| {
+        let rows = store.get_mut(name).expect("a listed family");
+        match rows.insert(key, value) {
+            Some(_) => Err(format!("a key of {name} is there twice").into()),
+            None => Ok(()),
+        }
+    })?;
     Ok(store)
+}
+
+/// A dump's file, held, as it is compared with `expected`. Its keys must ascend strictly, as both
+/// programs write them, and a small family is refused at the first row that is not an expected one,
+/// so that no more rows are held than are expected.
+fn read_held(dump: &Path, arm: &str, expected: &Held) -> Outcome<Held> {
+    let mut held = Held::of(families_of(arm)?);
+    let mut last: Option<(&str, Vec<u8>)> = None;
+    let dump = BufReader::new(File::open(dump)?);
+    read_rows(dump, arm, expected.line_bound(), &mut |name, key, value| {
+        match last.as_ref().filter(|(family, _)| *family == name) {
+            Some((_, last)) if key == *last => {
+                return Err(format!("a key of {name} is there twice").into())
+            }
+            Some((_, last)) if key < *last => {
+                return Err(format!("the keys of {name} do not ascend").into())
+            }
+            _ => {}
+        }
+        if let Some(rows) = expected.small.get(name) {
+            if !rows.contains_key(&key) {
+                return Err(format!("{name} has a row too many: {}", hex(&key)).into());
+            }
+        }
+        last = Some((name, key.clone()));
+        held.put(name, key, value);
+        Ok(())
+    })?;
+    Ok(held)
 }
 
 /// Refuses a store that holds another row than the expected ones, or lacks one.
 pub(super) fn hold(found: &Store, expected: &Store) -> Result<(), String> {
-    let hex = |key: &[u8]| {
-        key.iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    };
     for (name, rows) in expected {
         let found = found
             .get(name)
@@ -305,6 +537,24 @@ pub(super) fn hold(found: &Store, expected: &Store) -> Result<(), String> {
         }
         if let Some(key) = found.keys().find(|key| !rows.contains_key(*key)) {
             return Err(format!("{name} has a row too many: {}", hex(key)));
+        }
+    }
+    Ok(())
+}
+
+/// [`hold`] of two stores as held: a refusal of a small family names the row, that of another what
+/// each side's rows come to.
+pub(super) fn hold_held(found: &Held, expected: &Held) -> Result<(), String> {
+    hold(&found.small, &expected.small)?;
+    for (name, expected) in &expected.large {
+        let found = found
+            .large
+            .get(name)
+            .ok_or_else(|| format!("{name} is missing"))?;
+        if found != expected {
+            return Err(format!(
+                "{name} holds other rows than expected: {found}, not {expected}"
+            ));
         }
     }
     Ok(())
@@ -357,11 +607,11 @@ pub(super) fn hold_record(text: &str, arm: &str, run: &Run, expected: &Expected)
     Ok(())
 }
 
-/// The files of one comparison, each pair in the order of the arms: the dumps of the base stores,
-/// the dumps of the stores the run left, and the records of the run.
+/// The files of one comparison, each pair in the order of the arms: where the dumps of the base
+/// stores are, where those of the stores the run left are, and the records of the run.
 pub struct Files<'a> {
-    pub base: [&'a str; 2],
-    pub end: [&'a str; 2],
+    pub base: [&'a Path; 2],
+    pub end: [&'a Path; 2],
     pub records: [&'a str; 2],
 }
 
@@ -393,14 +643,14 @@ pub fn parity(run: &Run, files: &Files<'_>) -> Outcome<String> {
         ("base", files.base, input.loaded, commits(expected.base()?)),
         ("end", files.end, held_edges(input, phases), commits(last)),
     ] {
-        let common = derived(&stream, edges, commits, interns_names(input))?;
+        let common = derived_held(&stream, edges, None, commits, interns_names(input))?;
         for (arm, dump) in ARMS.into_iter().zip(dumps) {
-            let found = read(dump, arm).map_err(|why| format!("{arm} {point}: {why}"))?;
-            hold(&found, &for_arm(&common, arm, edges))
-                .map_err(|why| format!("{arm} {point}: {why}"))?;
-            uuids.push(found["meta"][UUID].clone());
-            let rows: usize = found.values().map(Rows::len).sum();
-            report += &format!("{arm} {point} rows {rows} edges {edges}\n");
+            let expected = common.for_arm(arm, edges);
+            let found =
+                read_held(dump, arm, &expected).map_err(|why| format!("{arm} {point}: {why}"))?;
+            hold_held(&found, &expected).map_err(|why| format!("{arm} {point}: {why}"))?;
+            uuids.push(found.small["meta"][UUID].clone());
+            report += &format!("{arm} {point} rows {} edges {edges}\n", found.rows());
         }
     }
     // In the order read: both arms at the base, then both at the end.
@@ -422,10 +672,13 @@ mod tests {
 
     use crate::arm;
 
+    use super::super::identity::sha256_hex;
+
     use super::super::record::StoreSeen;
     use super::super::{
         drive::{tests::recorded, WritePath},
         second::Payload,
+        tests::Scratch,
     };
     use super::*;
 
@@ -454,6 +707,26 @@ mod tests {
             out += &format!("end {name} {} {}\n", rows.len(), sha256_hex(&preimage));
         }
         out + &format!("complete {families}\n")
+    }
+
+    /// [`parity`] of these dumps, each written to a file first: the bases, then the ends.
+    fn compared(
+        run: &Run,
+        scratch: &Scratch,
+        dumps: [&str; 4],
+        records: [&str; 2],
+    ) -> Result<String, String> {
+        let kept: [_; 4] = std::array::from_fn(|at| scratch.0.join(at.to_string()));
+        for (path, dump) in kept.iter().zip(dumps) {
+            std::fs::write(path, dump).unwrap();
+        }
+        let [b0, b1, e0, e1] = &kept;
+        let files = Files {
+            base: [b0, b1],
+            end: [e0, e1],
+            records,
+        };
+        parity(run, &files).map_err(|why| why.to_string())
     }
 
     fn stream(profile: &str, payload: Payload, edges: u64) -> Stream {
@@ -639,6 +912,222 @@ mod tests {
         assert!(hold(&found, &expected).is_err());
     }
 
+    /// Every planted fault against both ways of holding the same dump: the rows themselves, and
+    /// [`Held`]. A small family's refusal is the same text; a large one's names the family.
+    #[test]
+    fn holding_tallies_gives_the_verdict_that_holding_rows_gives() {
+        let scratch = Scratch::new("parity-ways");
+        let path = scratch.0.join("dump");
+        let tuning = stream("tuning", Payload::ThreeProperty, 9);
+        for arm in ARMS {
+            let right = some_arm(arm);
+            let held = derived_held(&tuning, 9, None, 7, true).unwrap();
+            let held = held.for_arm(arm, 9);
+            let both = |found: &Store| {
+                let text = render(found, arm);
+                std::fs::write(&path, &text).unwrap();
+                let rows = hold(&read(&text, arm).unwrap(), &right);
+                let tallies = read_held(&path, arm, &held)
+                    .map_err(|why| why.to_string())
+                    .and_then(|found| hold_held(&found, &held));
+                (rows, tallies)
+            };
+            assert_eq!(both(&right), (Ok(()), Ok(())), "{arm}");
+            let mut faults = Vec::new();
+            for (&name, rows) in &right {
+                // A row no input has, in each family, the empty ones too.
+                let mut extra = right.clone();
+                extra.get_mut(name).unwrap().insert(vec![0xee; 21], vec![1]);
+                faults.push((name, extra));
+                let Some((key, value)) = rows.iter().next() else {
+                    continue;
+                };
+                let mut missing = right.clone();
+                missing.get_mut(name).unwrap().remove(key);
+                faults.push((name, missing));
+                let mut changed = right.clone();
+                let mut other = value.clone();
+                other.push(1);
+                changed.get_mut(name).unwrap().insert(key.clone(), other);
+                faults.push((name, changed));
+            }
+            // A dictionary entry that names another id.
+            let mut wrong = right.clone();
+            let names = wrong.get_mut("reltype_rev").unwrap();
+            *names.get_mut(&small(0)).unwrap() = b"relation-1".to_vec();
+            faults.push(("reltype_rev", wrong));
+            // The arriving row of an edge that is not there, as a delete might leave one.
+            let mut stale = right.clone();
+            let key = [big(0), small(0), big(9)].concat();
+            stale.get_mut("in_adj").unwrap().insert(key, big(1));
+            faults.push(("in_adj", stale));
+            assert!(faults.len() > 40);
+            for (name, found) in faults {
+                let (rows, tallies) = both(&found);
+                let (rows, tallies) = (rows.unwrap_err(), tallies.unwrap_err());
+                if SMALL.contains(&name) {
+                    assert_eq!(tallies, rows);
+                } else {
+                    let told = format!("{name} holds other rows than expected: ");
+                    assert!(tallies.starts_with(&told), "{tallies}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tally_is_of_the_rows_and_not_of_their_order() {
+        let rows: [(&[u8], &[u8]); 3] = [(b"a", b"1"), (b"b", b""), (b"c", b"33")];
+        let tally = |order: &[usize]| {
+            let mut tally = Tally::default();
+            for &at in order {
+                tally.add(rows[at].0, rows[at].1);
+            }
+            tally
+        };
+        let right = tally(&[0, 1, 2]);
+        assert_eq!(tally(&[2, 0, 1]), right);
+        assert_eq!((right.rows, right.key_bytes, right.value_bytes), (3, 3, 3));
+        // As many rows of as many bytes.
+        assert_ne!(tally(&[0, 0, 2]).sum, right.sum);
+        assert!(right
+            .to_string()
+            .starts_with("3 rows of 3 key and 3 value bytes, digest "));
+    }
+
+    /// The survivors' rows, against the whole input's with the deleted edges' rows taken out by
+    /// hand and the counts made again from what is left.
+    #[test]
+    fn the_rows_of_survivors_are_the_input_s_without_the_deleted_edges_rows() {
+        let stream = stream("tuning", Payload::OneProperty, 60);
+        let gone = Selection::half(11, 60).unwrap();
+        let mut left = derived(&stream, 60, 7, true).unwrap();
+        for name in ["degree", "self_loop_degree", "stat_reltype_count"] {
+            left.get_mut(name).unwrap().clear();
+        }
+        let count = |rows: &mut Rows, key: Vec<u8>| {
+            let held = rows.entry(key).or_insert_with(|| big(0));
+            *held = big(u64::from_be_bytes(held.as_slice().try_into().unwrap()) + 1);
+        };
+        for id in 0..60 {
+            let edge = stream.edge(id).unwrap();
+            let ty = small(edge.relation.try_into().unwrap());
+            let (src, dst) = (big(edge.src), big(edge.dst));
+            if gone.is_deleted(id) {
+                let end = |node: &[u8]| [node, &ty, &big(id)].concat();
+                assert!(left.get_mut("edges").unwrap().remove(&big(id)).is_some());
+                assert!(left
+                    .get_mut("out_adj")
+                    .unwrap()
+                    .remove(&end(&src))
+                    .is_some());
+                assert!(left.get_mut("in_adj").unwrap().remove(&end(&dst)).is_some());
+                let pair = [&src[..], &dst, &ty, &big(id)].concat();
+                assert!(left.get_mut("out_pair").unwrap().remove(&pair).is_some());
+                continue;
+            }
+            let degree = left.get_mut("degree").unwrap();
+            count(degree, [&src[..], &[0], &ty].concat());
+            count(degree, [&dst[..], &[1], &ty].concat());
+            if edge.src == edge.dst {
+                count(
+                    left.get_mut("self_loop_degree").unwrap(),
+                    [&src[..], &ty].concat(),
+                );
+            }
+            count(left.get_mut("stat_reltype_count").unwrap(), ty);
+        }
+        let meta = left.get_mut("meta").unwrap();
+        meta.insert("stat_edge_count".into(), big(30));
+        let mut wanted = Held::of(&FAMILIES);
+        for (&name, rows) in &left {
+            for (key, value) in rows {
+                wanted.put(name, key.clone(), value.clone());
+            }
+        }
+        let found = derived_held(&stream, 60, Some(&gone), 7, true).unwrap();
+        assert_eq!(found, wanted);
+        assert_eq!(found.small["meta"][b"next_edge_id".as_slice()], big(60));
+    }
+
+    #[test]
+    fn a_dump_whose_keys_do_not_ascend_is_refused() {
+        let text = render(&some_arm("rocksdb"), "rocksdb");
+        let start = text.find("family in_adj\n").unwrap() + "family in_adj\n".len();
+        let stop = start + text[start..].find("end in_adj").unwrap();
+        let mut rows: Vec<_> = text[start..stop].lines().collect();
+        rows.swap(0, 1);
+        // The end line's count and digest are of the lines as they now are.
+        let mut digest = Sha256::new();
+        for row in &rows {
+            let (key, value) = row.split_once(' ').unwrap();
+            hash_row(&mut digest, &unhex(key).unwrap(), &unhex(value).unwrap());
+        }
+        let after = stop + text[stop..].find('\n').unwrap() + 1;
+        let altered = format!(
+            "{}{}\nend in_adj {} {}\n{}",
+            &text[..start],
+            rows.join("\n"),
+            rows.len(),
+            hex(&digest.finish()),
+            &text[after..]
+        );
+        let scratch = Scratch::new("parity-order");
+        let path = scratch.0.join("dump");
+        std::fs::write(&path, &altered).unwrap();
+        let why = read_held(&path, "rocksdb", &some_held("rocksdb"));
+        assert_eq!(
+            why.unwrap_err().to_string(),
+            "the keys of in_adj do not ascend"
+        );
+        // Where the rows are all held, as for the denominators, their order is not asked.
+        assert_eq!(
+            read(&altered, "rocksdb").unwrap(),
+            read(&text, "rocksdb").unwrap()
+        );
+    }
+
+    /// The rows of [`some_arm`], as expected.
+    fn some_held(arm: &str) -> Held {
+        let mut held = Held::of(families_of(arm).unwrap());
+        for (name, rows) in some_arm(arm) {
+            for (key, value) in rows {
+                held.put(name, key, value);
+            }
+        }
+        held
+    }
+
+    #[test]
+    fn a_small_family_is_refused_at_the_first_row_it_cannot_hold_and_a_line_past_the_bound() {
+        let scratch = Scratch::new("parity-bounds");
+        let path = scratch.0.join("dump");
+        let held = some_held("rocksdb");
+        let why = |dump: String| {
+            std::fs::write(&path, dump).unwrap();
+            let why = read_held(&path, "rocksdb", &held).unwrap_err();
+            why.to_string()
+        };
+        let text = render(&some_arm("rocksdb"), "rocksdb");
+        // Many rows of a family that is to be empty, and nothing after them: refused at the first,
+        // before the dump is found cut off.
+        let start = text.find("family label_fwd\n").unwrap() + "family label_fwd\n".len();
+        let many: String = (0..1000).map(|at| format!("{at:08x} -\n")).collect();
+        assert_eq!(
+            why(format!("{}{many}", &text[..start])),
+            "label_fwd has a row too many: 00000000"
+        );
+        let long = "00".repeat(held.line_bound());
+        assert_eq!(
+            why(format!("{}{long}", &text[..start])),
+            "a line is longer than any row of the input"
+        );
+        // Nor is the rest of such a line read.
+        let mut dump = std::io::Cursor::new([b'0'; 100]);
+        assert!(line(&mut dump, &mut String::new(), 10).is_err());
+        assert_eq!(dump.position(), 11);
+    }
+
     #[test]
     fn the_two_arms_differ_only_as_stated() {
         let (redb, rocks) = (some_arm("redb"), some_arm("rocksdb"));
@@ -765,6 +1254,7 @@ mod tests {
 
     #[test]
     fn both_arms_of_the_prefix_are_held_to_it_and_planted_drift_is_refused() {
+        let scratch = Scratch::new("parity-prefix");
         for payload in PREFIX_PAYLOADS {
             let (run, expected, record) = a_prefix_run(payload);
             let stream = run.cell.input.of_stream().unwrap().stream().unwrap();
@@ -800,13 +1290,8 @@ mod tests {
                 serde_json::to_string(&record).unwrap()
             });
             let compare = |end: [&str; 2], records: [&str; 2]| {
-                let [redb, rocksdb] = &bases;
-                let files = Files {
-                    base: [redb, rocksdb],
-                    end,
-                    records,
-                };
-                parity(&run, &files).map_err(|why| why.to_string())
+                let [b0, b1] = &bases;
+                compared(&run, &scratch, [b0, b1, end[0], end[1]], records)
             };
             let held = [records[0].as_str(), records[1].as_str()];
             let [redb, rocksdb] = [ends[0].as_str(), ends[1].as_str()];
@@ -826,7 +1311,7 @@ mod tests {
                     let row = store.get_mut("edges").unwrap().get_mut(&big(edge)).unwrap();
                     *row.last_mut().unwrap() ^= 1;
                     let why = refused(render(&store, arm));
-                    assert!(why.contains("end: edges holds another value"), "{why}");
+                    assert!(why.contains("end: edges holds other rows"), "{why}");
                     // An arriving row that names the edge's ends the wrong way round.
                     let held = stream.edge(edge).unwrap();
                     let key = |node: u64| {
@@ -969,14 +1454,11 @@ mod tests {
             crate::paired::record::tests::as_engine(&mut record, arm);
             serde_json::to_string(&record).unwrap()
         });
+        let scratch = Scratch::new("parity-points");
         let ends = |end: [&str; 2], base: [&str; 2]| {
             let [redb, rocksdb] = &records;
-            let files = Files {
-                base,
-                end,
-                records: [redb, rocksdb],
-            };
-            parity(&run, &files).map_err(|why| why.to_string())
+            let dumps = [base[0], base[1], end[0], end[1]];
+            compared(&run, &scratch, dumps, [redb, rocksdb])
         };
         let [b0, b1] = &base;
         let [e0, e1] = &end;

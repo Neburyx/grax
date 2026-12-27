@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     latency,
     observe::WARM_UP_SEED,
-    second::{mix::mix, Stream},
+    second::{each_list, mix::mix, Stream, HELD},
     Outcome,
 };
 
@@ -121,19 +121,32 @@ fn distinct_nodes(seed: u64, count: u64, nodes: u64) -> u64 {
 
 /// What the sample must find in a store holding the first `edges` edges of `stream`.
 pub fn expected_answers(stream: &Stream, edges: u64, seed: u64, count: u64) -> Answers {
-    let sampled: BTreeSet<_> = sample_nodes(seed, count, stream.nodes()).collect();
-    let mut out: BTreeMap<u64, Vec<_>> = BTreeMap::new();
-    for edge in (0..edges).filter_map(|id| stream.edge(id)) {
-        if sampled.contains(&edge.src) {
-            out.entry(edge.src)
-                .or_default()
-                .push((edge.id, edge.relation, edge.dst));
+    answers_within(stream, edges, seed, count, HELD)
+}
+
+/// [`expected_answers`], with [`each_list`] holding at most `limit` entries.
+fn answers_within(stream: &Stream, edges: u64, seed: u64, count: u64, limit: u64) -> Answers {
+    let held = || (0..edges).filter_map(|id| stream.edge(id));
+    let mut leaving: BTreeMap<u64, u64> = sample_nodes(seed, count, stream.nodes())
+        .map(|node| (node, 0))
+        .collect();
+    for edge in held() {
+        if let Some(leaving) = leaving.get_mut(&edge.src) {
+            *leaving += 1;
         }
     }
     let mut found = Found::default();
-    for node in sample_nodes(seed, count, stream.nodes()) {
-        found.add(node, out.get(&node).map_or(&[], Vec::as_slice));
-    }
+    each_list(
+        sample_nodes(seed, count, stream.nodes()),
+        |node| leaving[&node],
+        held,
+        limit,
+        |node, out| {
+            found.add(node, out);
+            Ok(())
+        },
+    )
+    .expect("nothing is refused");
     Answers {
         found,
         distinct: distinct_nodes(seed, count, stream.nodes()),
@@ -239,6 +252,11 @@ mod tests {
         let sampled: BTreeSet<_> = sample_nodes(7, 6, stream.nodes()).collect();
         assert_eq!(expected.distinct, sampled.len() as u64);
         assert!(by_hand.edges > 0);
+        // A block at a time, with repeats of a node in and across blocks.
+        for limit in [1, 9] {
+            let long = answers_within(&stream, 20, 7, 60, limit);
+            assert_eq!(long, expected_answers(&stream, 20, 7, 60));
+        }
         // Another prefix, another seed and another count each answer otherwise.
         assert_ne!(expected_answers(&stream, 30, 7, 6).found, by_hand);
         assert_ne!(expected_answers(&stream, 20, 8, 6).found, by_hand);

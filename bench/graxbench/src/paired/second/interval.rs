@@ -105,18 +105,19 @@ impl Interval {
             return Err(Invalid("not an interval of the stream"));
         }
         let mut graph = Accumulator::new(stream.nodes())?;
-        for edge in (0..edges.start).filter_map(|id| stream.edge(id)) {
+        let to = |end| (0..end).filter_map(|id| stream.edge(id));
+        for edge in to(edges.start) {
             graph.add(&edge)?;
         }
         let base = Base {
-            state: graph.state()?,
+            state: graph.state(|| to(edges.start))?,
             commits: from.commits,
         };
         for edge in edges.clone().filter_map(|id| stream.edge(id)) {
             graph.add(&edge)?;
         }
         let end = Base {
-            state: graph.state()?,
+            state: graph.state(|| to(edges.end))?,
             commits: base.commits + (edges.end - edges.start).div_ceil(edges_per_commit),
         };
         Ok(Interval {

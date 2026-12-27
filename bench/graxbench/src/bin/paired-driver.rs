@@ -137,11 +137,9 @@ fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
         ) => {
             let run = run_file(first)?;
             let text = |path: &OsString| fs::read_to_string(path);
-            let dumps = [redb_base, rocks_base, redb_end, rocks_end];
-            let [redb_base, rocks_base, redb_end, rocks_end] = dumps.map(text);
             let files = paired::Files {
-                base: [&redb_base?, &rocks_base?],
-                end: [&redb_end?, &rocks_end?],
+                base: [Path::new(redb_base), Path::new(rocks_base)],
+                end: [Path::new(redb_end), Path::new(rocks_end)],
                 records: [&text(redb_record)?, &text(rocks_record)?],
             };
             print(&paired::parity(&run, &files)?)

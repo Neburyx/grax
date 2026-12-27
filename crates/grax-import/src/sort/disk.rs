@@ -87,7 +87,6 @@ impl Drop for Run {
 }
 
 impl Run {
-    #[cfg(test)]
     pub fn path(&self) -> &Path {
         &self.path
     }

@@ -2,6 +2,7 @@
 //! each thread works on one piece at a time.
 
 use std::io::Read;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use grax_core::CancellationToken;
@@ -19,6 +20,8 @@ pub struct Work<S> {
     pub sinks: Vec<S>,
     /// Looked at before each piece is cut and before it is worked on.
     pub cancel: CancellationToken,
+    /// Raised by the rows of each piece that is done.
+    pub rows: Arc<AtomicU64>,
 }
 
 /// What one thread does with the pieces.
@@ -50,6 +53,7 @@ pub(super) fn run<R: Read, W: Worker>(
     sources: Vec<Source<R>>,
     pieces: usize,
     cancel: &CancellationToken,
+    rows: &Arc<AtomicU64>,
     workers: Vec<W>,
     shared: W::Shared,
 ) -> Result<Ran<W>, LoadError> {
@@ -58,9 +62,10 @@ pub(super) fn run<R: Read, W: Worker>(
     let mut unstarted = None;
     for worker in workers {
         let (flow, cancel) = (Arc::clone(&flow), cancel.clone());
+        let rows = Arc::clone(rows);
         let spawned = std::thread::Builder::new()
             .name("grax-import-worker".to_owned())
-            .spawn(move || work(&flow, &cancel, worker));
+            .spawn(move || work(&flow, &cancel, &rows, worker));
         match spawned {
             Ok(thread) => team.add(thread),
             Err(error) => {
@@ -127,15 +132,23 @@ fn cut<R: Read, S>(flow: &Flow<S>, cancel: &CancellationToken, sources: Vec<Sour
 }
 
 /// A thread: piece after piece until none is left.
-fn work<W: Worker>(flow: &Flow<W::Shared>, cancel: &CancellationToken, mut worker: W) -> W::Sink {
+fn work<W: Worker>(
+    flow: &Flow<W::Shared>,
+    cancel: &CancellationToken,
+    rows: &AtomicU64,
+    mut worker: W,
+) -> W::Sink {
     while let Some(job) = flow.next_job() {
         let _in_flight = InFlight::new(flow, job.number);
         let done = match cancel.is_cancelled() {
             true => Err(LoadError::Cancelled),
             false => worker.piece(flow, &job),
         };
-        if let Err(error) = done {
-            flow.fail(job.number, error);
+        match done {
+            Ok(()) => {
+                rows.fetch_add(job.piece.rows(), Ordering::Relaxed);
+            }
+            Err(error) => flow.fail(job.number, error),
         }
         flow.give_back(job.piece);
     }

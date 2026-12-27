@@ -18,7 +18,7 @@ use std::path::PathBuf;
 pub use budget::{Budget, Grant};
 pub use disk::{Lent, Run, SortFolder};
 pub use merge::Merge;
-pub use run::{RunWriter, SortPlan, Sorter, BLOCK_BYTES};
+pub use run::{RunWriter, SortPlan, Sorter, BLOCK_BYTES, MAX_FAN_IN};
 pub use sorted::Sorted;
 
 /// Calls `work` on at most `count` threads at once and returns when they have. This crate

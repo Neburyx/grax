@@ -33,6 +33,8 @@ pub trait NodeSink: Send + 'static {
 pub struct Nodes<S> {
     /// In the order of the node ids.
     pub stretches: Vec<Stretch>,
+    /// What the records of all nodes take, before they are compressed.
+    pub(crate) record_bytes: u64,
     pub labels: Names,
     pub prop_keys: Names,
     pub sinks: Vec<S>,
@@ -48,6 +50,7 @@ struct Settled {
     prop_keys: Names,
     name_room: usize,
     stretches: Vec<(u64, Stretch)>,
+    record_bytes: u64,
 }
 
 /// Reads the node files of `sources`, in that order, and writes their records into `load`.
@@ -87,14 +90,22 @@ pub(super) fn load_within<R: Read, S: NodeSink>(
         prop_keys: Names::default(),
         name_room: limits.names,
         stretches: Vec::new(),
+        record_bytes: 0,
     };
-    let (mut settled, sinks, places) =
-        stage::run(sources, work.pieces, &work.cancel, workers?, shared)?;
+    let (mut settled, sinks, places) = stage::run(
+        sources,
+        work.pieces,
+        &work.cancel,
+        &work.rows,
+        workers?,
+        shared,
+    )?;
     settled
         .stretches
         .sort_unstable_by_key(|(number, _)| *number);
     Ok(Nodes {
         stretches: settled.stretches.into_iter().map(|(_, s)| s).collect(),
+        record_bytes: settled.record_bytes,
         labels: settled.labels,
         prop_keys: settled.prop_keys,
         sinks,
@@ -347,6 +358,7 @@ impl Parsed {
         let mut props = self.props.drain(..);
         let mut labels = Vec::new();
         let rows_with_names = self.rows.iter().take_while(|row| ids.fits(row.line));
+        let mut record_bytes = 0;
         for (id, row) in (job.first_id..).zip(rows_with_names) {
             labels.clear();
             let own = &self.labels[row.labels.clone()];
@@ -381,6 +393,7 @@ impl Parsed {
             if writer.record_bytes() > record {
                 return Err(refusal(&job.piece, row.line, Reason::NodeTooLarge));
             }
+            record_bytes += writer.record_bytes() as u64;
             if let Some((space, text)) = &row.id {
                 let text = &self.ids[text.clone()];
                 sink.id(*space, text, NodeId(id)).map_err(LoadError::Sink)?;
@@ -395,6 +408,7 @@ impl Parsed {
         }
         let mut stretch = writer.finish()?;
         flow.keep(|settled| {
+            settled.record_bytes += record_bytes;
             if let Some((_, first)) = settled.stretches.first_mut() {
                 first.absorb_counts(&mut stretch);
             }
@@ -449,6 +463,7 @@ mod tests {
             prop_keys: Names::default(),
             name_room: usize::MAX,
             stretches: Vec::new(),
+            record_bytes: 0,
         };
         worker.piece(&Flow::new(1, shared), &job).unwrap();
         assert_eq!(worker.parsed.held(), 0);

@@ -5,8 +5,10 @@
 mod tests;
 
 use std::cell::RefCell;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use grax_core::CancellationToken;
@@ -16,8 +18,9 @@ use grax_storage::{BulkLoad, DictKind, StorageError, Stretch};
 use crate::join::EDGE_RANGE;
 use crate::load::{name_indexes, IndexName, LoadError, Nodes, Relationships};
 use crate::resolve::{resolve, Resolved, Settings};
+use crate::space::{table_percent, Room};
 use crate::write::{self, Step};
-use crate::{Source, Spaces};
+use crate::{Source, Spaces, StepRoom};
 
 pub struct ImportSettings<'a> {
     /// What the import's sorts, stages and steps may hold in memory, in bytes.
@@ -27,6 +30,24 @@ pub struct ImportSettings<'a> {
     pub cancel: &'a CancellationToken,
     /// Told when each step begins, on the calling thread.
     pub progress: &'a dyn Fn(ImportStep),
+    /// Rows read so far, for whoever watches from another thread.
+    pub counts: &'a ImportCounts,
+    /// A folder, on any volume, that the sort files are put below; else they go to the work
+    /// folder. What an import makes there is `<database name>.import-sorts`.
+    pub temp: Option<&'a Path>,
+    /// The free bytes of the volume of a folder, asked before the steps that write much.
+    pub free: &'a dyn Fn(&Path) -> io::Result<u64>,
+    /// Told what a step is expected to need, before it begins.
+    pub room: &'a dyn Fn(&StepRoom),
+    /// Whether a step that is expected not to fit is refused.
+    pub require_room: bool,
+}
+
+/// The rows of the files that have been read and written so far.
+#[derive(Debug, Default)]
+pub struct ImportCounts {
+    pub nodes: Arc<AtomicU64>,
+    pub relationships: Arc<AtomicU64>,
 }
 
 /// The steps of an import, in their order.
@@ -42,6 +63,21 @@ pub enum ImportStep {
     Pairs,
     /// The names are written, and the database is verified and published.
     Publish,
+}
+
+impl std::fmt::Display for ImportStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.pad(match self {
+            Self::Nodes => "nodes",
+            Self::Relationships => "relationships",
+            Self::Joins => "joins",
+            Self::Indexes => "indexes",
+            Self::Edges => "edges",
+            Self::Adjacencies => "adjacencies",
+            Self::Pairs => "pairs",
+            Self::Publish => "publish",
+        })
+    }
 }
 
 /// What a finished import made.
@@ -61,6 +97,8 @@ pub struct ImportReport {
     pub times: Vec<(ImportStep, Duration)>,
     /// The work folder, if it could not be removed from beside the finished database.
     pub work_folder_left: Option<PathBuf>,
+    /// The folder of the sorts below `temp`, if it could not be removed.
+    pub sort_folder_left: Option<PathBuf>,
 }
 
 /// Loads the files into a new database at `database`, with the indexes asked for. The sources
@@ -92,12 +130,32 @@ fn import_within<R: Read>(
         begun.borrow_mut().push((step, Instant::now()));
         (settings.progress)(step);
     };
+    let elsewhere = settings.temp.map(|temp| sorts_below(temp, database));
+    let elsewhere = elsewhere.transpose()?;
     let load = BulkLoad::begin(database)?;
     // Everything that reads or writes the load is gone when this returns.
-    let written = write_all(&load, sources, indexes, settings, edge_range, &begins);
+    let sorts = match &elsewhere {
+        Some(sorts) => Ok(sorts.clone()),
+        None => load.work_path().map(|work| work.join("sorts")),
+    };
+    let written = sorts.map_err(LoadError::from).and_then(|sorts| {
+        write_all(
+            &load, &sorts, sources, indexes, settings, edge_range, &begins,
+        )
+    });
+    // Below `temp`, only once a step began is the folder this import's.
+    let sorts_left = || {
+        let made = !begun.borrow().is_empty();
+        elsewhere.clone().filter(|sorts| made && sorts.exists())
+    };
     let written = match written {
         Ok(written) => written,
-        Err(error) => return Err(left(error, load.give_up())),
+        Err(error) => {
+            let mut stays = load.give_up();
+            let said = |sorts: PathBuf| format!("left in place: {}", sorts.display());
+            stays.extend(sorts_left().map(said));
+            return Err(left(error, stays));
+        }
     };
     let published = load.finish_rows(written.stretches, &written.named, settings.cancel);
     let published = published.map_err(|failure| {
@@ -108,6 +166,7 @@ fn import_within<R: Read>(
         left(error, failure.left)
     })?;
 
+    let sort_folder_left = sorts_left();
     let begun = begun.into_inner();
     let ends = begun.iter().skip(1).map(|&(_, at)| at);
     let ends = ends.chain([Instant::now()]);
@@ -116,6 +175,7 @@ fn import_within<R: Read>(
     Ok(ImportReport {
         times,
         work_folder_left: published.work_folder_left,
+        sort_folder_left,
         ..written.report
     })
 }
@@ -131,6 +191,25 @@ fn left(error: LoadError, left: Vec<String>) -> LoadError {
     }
 }
 
+/// The folder the sorts of an import into `database` take below `temp`.
+fn sorts_below(temp: &Path, database: &Path) -> Result<PathBuf, LoadError> {
+    let refused = |what: String| LoadError::Sink(what.into());
+    if !temp.is_dir() {
+        let what = format!("{} is not a folder", temp.display());
+        return Err(refused(what));
+    }
+    let mut name = database.file_name().unwrap_or_default().to_owned();
+    name.push(".import-sorts");
+    let sorts = temp.join(name);
+    match sorts.symlink_metadata() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(sorts),
+        _ => Err(refused(format!(
+            "{} is already there: delete it if no import uses it",
+            sorts.display()
+        ))),
+    }
+}
+
 /// What is to be published.
 struct Written {
     stretches: Vec<Stretch>,
@@ -142,6 +221,7 @@ struct Written {
 /// Every step up to the publishing.
 fn write_all<R: Read>(
     load: &BulkLoad,
+    sorts: &Path,
     (nodes, relationships, spaces): Sources<'_, R>,
     indexes: &[IndexName],
     settings: &ImportSettings<'_>,
@@ -149,14 +229,28 @@ fn write_all<R: Read>(
     begins: &dyn Fn(ImportStep),
 ) -> Result<Written, LoadError> {
     let cancel = settings.cancel;
-    let sorts = load.work_path()?.join("sorts");
+    let work = load.work_path()?;
+    let beside = match work.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let room = Room {
+        tables: beside,
+        // The folder of the sorts is made later, and may be gone before the end.
+        sorts: sorts.parent().unwrap_or(work),
+        free: settings.free,
+        tell: settings.room,
+        required: settings.require_room,
+    };
     let resolving = Settings {
         memory: settings.memory,
         threads: settings.threads,
-        folder: &sorts,
+        folder: sorts,
         cancel,
         edge_range,
         begins,
+        counts: settings.counts,
+        before_joins: &|edges, writer| room.joins(edges, writer),
         #[cfg(test)]
         at_join: None,
     };
@@ -176,6 +270,7 @@ fn write_all<R: Read>(
         memory,
         ..
     } = resolve(load, nodes, relationships, spaces, indexes, &resolving)?;
+    let percent = table_percent(nodes.record_bytes, table_bytes(work));
     let named = name_indexes(&mut nodes, &mut relationships)?;
     // Only the counts, the stretches and the names are wanted from here on: where each row
     // stood, and the nodes' own copy of the property keys, are let go.
@@ -196,6 +291,7 @@ fn write_all<R: Read>(
     let (node_count, edge_count) = (node_places.count(), edge_places.count());
     drop((node_places, node_keys, edge_places));
 
+    room.indexes(percent, labels.bytes(), index.bytes())?;
     begins(ImportStep::Indexes);
     let index_entries = index.records();
     stretches.extend(write::indexes(load, labels, index, threads, cancel)?);
@@ -209,19 +305,27 @@ fn write_all<R: Read>(
         budget: &budget,
         cancel,
     };
+    let writer = writers.starts.min(writers.ends);
+    room.edges(percent, edge_count, segments.bytes(), writer)?;
     begins(ImportStep::Edges);
     let edges = write::edges(&step, memory, segments, ends)?;
     stretches.extend(edges.stretches);
     passes.extend(edges.passes);
+    let adjacency = edges.out.bytes() + edges.into.bytes();
+    // A node has at most a degree row for each type and way.
+    let degrees = node_count.saturating_mul(2 * types.iter().count() as u64);
+    room.adjacencies(percent, edge_count, adjacency, degrees, writers.segments)?;
     begins(ImportStep::Adjacencies);
     let adjacencies = write::adjacency(&step, edges.out, edges.into)?;
     stretches.extend(adjacencies.stretches);
     passes.extend(adjacencies.passes);
+    room.pairs(percent, adjacencies.pairs.bytes())?;
     begins(ImportStep::Pairs);
     stretches.extend(write::pairs(&step, adjacencies.pairs)?);
     // The last sort is gone, and with this their folder.
     drop(folder);
 
+    room.publish()?;
     begins(ImportStep::Publish);
     let names = [
         (DictKind::Label, &label_names),
@@ -240,12 +344,27 @@ fn write_all<R: Read>(
         sorts_merged_first: passes,
         times: Vec::new(),
         work_folder_left: None,
+        sort_folder_left: None,
     };
     Ok(Written {
         stretches,
         named,
         report,
     })
+}
+
+/// The bytes of the table files in the work folder.
+fn table_bytes(work: &Path) -> u64 {
+    let Ok(files) = std::fs::read_dir(work) else {
+        return 0;
+    };
+    let tables = files.flatten().filter(|file| {
+        let path = file.path();
+        path.extension().is_some_and(|kind| kind == "sst")
+    });
+    tables
+        .filter_map(|file| Some(file.metadata().ok()?.len()))
+        .sum()
 }
 
 fn name_stretches(

@@ -17,7 +17,7 @@ const MAX_WRITER_BYTES: usize = 512 << 20;
 /// The block size to plan with: larger ones gain little and cost memory.
 pub const BLOCK_BYTES: usize = 128 << 10;
 /// The most runs one merge reads.
-const MAX_FAN_IN: usize = 512;
+pub const MAX_FAN_IN: usize = 512;
 /// Keeps the runs, and so what is held for each outside the budget, few.
 const MIN_WRITER_BYTES: usize = if cfg!(test) { 1 } else { 1 << 20 };
 

@@ -57,6 +57,8 @@ fn resolved_nodes(
         cancel,
         edge_range: 1 << 10,
         begins: &|_| {},
+        counts: &Default::default(),
+        before_joins: &|_, _| Ok(()),
         at_join: None,
     };
     let none = Vec::new();
@@ -199,6 +201,8 @@ fn resolved_from(
         cancel,
         edge_range: EDGE_RANGE,
         begins: &|_| {},
+        counts: &Default::default(),
+        before_joins: &|_, _| Ok(()),
         at_join: None,
     };
     resolve(load, vec![nodes], vec![edges], &spaces, &[], &settings)

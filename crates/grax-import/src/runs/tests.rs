@@ -135,6 +135,7 @@ fn the_stages_fill_the_sorts_and_the_ends_resolve() {
         pieces: 4,
         sinks: node_sorts.sinks(&making).unwrap(),
         cancel: Default::default(),
+        rows: Default::default(),
     };
     let index = [IndexName {
         label: "L1".into(),
@@ -146,6 +147,7 @@ fn the_stages_fill_the_sorts_and_the_ends_resolve() {
         pieces: 4,
         sinks: edge_sorts.sinks(&making).unwrap(),
         cancel: Default::default(),
+        rows: Default::default(),
     };
     let relationships = load_relationships(&nodes, vec![source(kind, &edge_text())], work).unwrap();
     let node_runs = node_sorts.finish(nodes.sinks).unwrap();

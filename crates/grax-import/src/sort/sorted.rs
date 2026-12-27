@@ -38,6 +38,12 @@ impl Sorted {
         self.runs.iter().map(Run::records).sum()
     }
 
+    /// The bytes of the files that hold the sort, as far as they can be read.
+    pub fn bytes(&self) -> u64 {
+        let length = |run: &Run| std::fs::metadata(run.path()).map_or(0, |file| file.len());
+        self.runs.iter().map(length).sum()
+    }
+
     /// At most `ranges - 1` rising keys that cut the records into ranges of like size, as
     /// far as the sizes can be told: they are estimates by block. The ranges between the cuts,
     /// and before the first and after the last, hold every record once, and all records of

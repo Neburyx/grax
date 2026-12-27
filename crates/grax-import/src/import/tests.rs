@@ -1,6 +1,7 @@
 //! An import is compared with the same graph written the ordinary way, through what a database
 //! answers.
 
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
@@ -14,7 +15,7 @@ use grax_storage::{
 };
 
 use super::*;
-use crate::{GroupKind, Options};
+use crate::{GroupKind, Options, VolumeRoom};
 
 const COLUMNS: [(&str, &str); 18] = [
     ("k", "int"),
@@ -243,6 +244,11 @@ fn settings<'a>(
         threads,
         cancel,
         progress,
+        counts: Box::leak(Box::default()),
+        temp: None,
+        free: &|_| Ok(u64::MAX),
+        room: &|_| {},
+        require_room: true,
     }
 }
 
@@ -616,4 +622,102 @@ fn more_indexes_than_an_import_builds_are_refused() {
     scratch
         .import(&graph, "many", &indexes[..1000], &settings)
         .unwrap();
+}
+
+/// The files an import of `graph` with indexes is run on, with the room on disk as `free` says.
+fn run_room(
+    scratch: &Scratch,
+    name: &str,
+    temp: Option<&Path>,
+    free: &dyn Fn(&Path) -> io::Result<u64>,
+    require_room: bool,
+) -> (Result<ImportReport, LoadError>, Vec<StepRoom>, ImportCounts) {
+    let graph = graph(300, 3000, true);
+    let told = RefCell::new(Vec::new());
+    let room = |step: &StepRoom| told.borrow_mut().push(step.clone());
+    let counts = ImportCounts::default();
+    let cancel = CancellationToken::new();
+    let done = {
+        let settings = ImportSettings {
+            temp,
+            free,
+            room: &room,
+            require_room,
+            counts: &counts,
+            ..settings(1600 << 20, 2, &cancel, &|_| {})
+        };
+        scratch.import(&graph, name, &INDEXES, &settings)
+    };
+    (done, told.into_inner(), counts)
+}
+
+#[test]
+fn a_step_that_has_no_room_is_refused_before_it_writes() {
+    let scratch = Scratch::new();
+    let (done, told, _) = run_room(&scratch, "full", None, &|_| Ok(1), true);
+    let error = done.unwrap_err();
+    let LoadError::NoRoom { step, free: 1, .. } = error else {
+        panic!("{error}");
+    };
+    assert_eq!(step, ImportStep::Joins);
+    assert_eq!(told.len(), 1);
+    assert!(scratch.gone("full"));
+
+    // Unless it is only to be told; and nothing is refused that cannot be found out.
+    let full: &dyn Fn(&Path) -> io::Result<u64> = &|_| Ok(1);
+    let unknown: &dyn Fn(&Path) -> io::Result<u64> = &|_| Err(io::ErrorKind::Unsupported.into());
+    for (name, free, required) in [("told", full, false), ("unknown", unknown, true)] {
+        let (done, told, counts) = run_room(&scratch, name, None, free, required);
+        let report = done.unwrap();
+        assert_eq!(counts.nodes.load(Ordering::Relaxed), report.nodes);
+        let relationships = counts.relationships.load(Ordering::Relaxed);
+        assert_eq!(relationships, report.relationships);
+        let steps: Vec<_> = told.iter().map(|room| room.step).collect();
+        assert_eq!(
+            steps,
+            [
+                ImportStep::Joins,
+                ImportStep::Indexes,
+                ImportStep::Edges,
+                ImportStep::Adjacencies,
+                ImportStep::Pairs,
+                ImportStep::Publish,
+            ]
+        );
+        let folder = scratch.0.canonicalize().unwrap();
+        let beside = |v: &VolumeRoom| v.need > 0 && v.folder == folder;
+        assert!(told.iter().all(|room| room.volumes.iter().all(beside)));
+    }
+}
+
+#[test]
+fn the_sorts_go_below_a_folder_that_is_given_and_leave_nothing_there() {
+    let scratch = Scratch::new();
+    let temp = scratch.0.join("elsewhere");
+    fs::create_dir(&temp).unwrap();
+    let seen = Cell::new(false);
+    let free = |_: &Path| {
+        seen.set(seen.get() || temp.join("made.import-sorts").exists());
+        Ok(u64::MAX)
+    };
+    let (done, _, _) = run_room(&scratch, "made", Some(&temp), &free, true);
+    assert!(done.unwrap().sort_folder_left.is_none());
+    assert!(seen.get());
+    assert_eq!(fs::read_dir(&temp).unwrap().count(), 0);
+
+    // A folder of that name is somebody else's: it is refused and left.
+    let taken = temp.join("taken.import-sorts");
+    fs::create_dir(&taken).unwrap();
+    fs::write(taken.join("kept"), "x").unwrap();
+    let (done, _, _) = run_room(&scratch, "taken", Some(&temp), &free, true);
+    let error = done.unwrap_err().to_string();
+    assert!(
+        error.contains("taken.import-sorts is already there"),
+        "{error}"
+    );
+    assert!(taken.join("kept").exists() && scratch.gone("taken"));
+    let missing = scratch.0.join("absent");
+    let (done, _, _) = run_room(&scratch, "nowhere", Some(&missing), &free, true);
+    assert!(done.unwrap_err().to_string().ends_with("is not a folder"));
+    assert!(scratch.gone("nowhere"));
 }

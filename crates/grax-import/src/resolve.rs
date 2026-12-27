@@ -22,7 +22,7 @@ use crate::sort::{Budget, Grant, SortError, SortFolder, Sorted};
 use crate::source::{parsed_bytes, HEAD_BYTES};
 use crate::write::edge_thread_bytes;
 use crate::ImportStep;
-use crate::{Source, Spaces};
+use crate::{ImportCounts, Source, Spaces};
 
 /// What a thread of a stage holds beside the text and parsed rows of its pieces: its table.
 const THREAD_BYTES: usize = 48 << 20;
@@ -138,6 +138,11 @@ pub(crate) struct Settings<'a> {
     pub(crate) edge_range: u64,
     /// Told when the node files, the relationship files and the joins begin.
     pub(crate) begins: &'a dyn Fn(ImportStep),
+    /// Where each stage counts its rows as it goes.
+    pub(crate) counts: &'a ImportCounts,
+    /// Asked before the joins, with the relationships there are and the bytes of a writer of
+    /// what they resolve to.
+    pub(crate) before_joins: &'a dyn Fn(u64, usize) -> Result<(), LoadError>,
     /// Run when a join begins.
     #[cfg(test)]
     pub(crate) at_join: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -228,6 +233,7 @@ fn stages<R: Read>(
         pieces: PIECES * plan.threads,
         sinks: node_sorts.sinks(&making).map_err(sort_error)?,
         cancel: settings.cancel.clone(),
+        rows: Arc::clone(&settings.counts.nodes),
     };
     (settings.begins)(ImportStep::Nodes);
     let mut nodes = load_nodes(load, nodes, indexes, work)?;
@@ -236,6 +242,7 @@ fn stages<R: Read>(
         pieces: PIECES * plan.threads,
         sinks: edge_sorts.sinks(&making).map_err(sort_error)?,
         cancel: settings.cancel.clone(),
+        rows: Arc::clone(&settings.counts.relationships),
     };
     (settings.begins)(ImportStep::Relationships);
     let mut relationships = load_relationships(&nodes, relationships, work)?;
@@ -246,6 +253,7 @@ fn stages<R: Read>(
     (settings.begins)(ImportStep::Joins);
     let edges = relationships.places.count();
     join_room(&plan, edges, settings)?;
+    (settings.before_joins)(edges, plan.writers.resolved)?;
     let cut = Cut::plan(edges, settings.edge_range, plan.threads, plan.join_bytes)?;
     let sorts = [&node_runs.ids, &edge_runs.starts, &edge_runs.ends];
     let cuts = cuts(sorts, RANGES * plan.threads);

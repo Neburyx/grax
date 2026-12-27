@@ -37,6 +37,9 @@ const SEGMENT_RECORD: usize = SEGMENT_KEY + SEGMENT_HEADER + SEGMENT_BYTES;
 const RESOLVED_RECORD: usize = CHUNK_KEY + MAX_CHUNK;
 /// A node, a type and an edge.
 const ADJACENCY_KEY: usize = 20;
+/// What a record takes in a run of either adjacency sort, and of the pair sort.
+pub(crate) const ADJACENCY_RECORD_ON_DISK: u64 = 4 + ADJACENCY_KEY as u64 + 8;
+pub(crate) const PAIR_RECORD_ON_DISK: u64 = 4 + 28;
 const ADJACENCY_RECORD: usize = ADJACENCY_KEY + 8;
 /// Source, destination, type and edge.
 const PAIR_KEY: usize = 28;

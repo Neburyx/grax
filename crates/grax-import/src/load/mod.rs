@@ -12,6 +12,8 @@ mod stage;
 #[cfg(test)]
 mod tests;
 
+use std::path::PathBuf;
+
 use grax_storage::StorageError;
 
 pub use indexes::{name_indexes, IndexName};
@@ -20,7 +22,7 @@ pub use nodes::{load_nodes, NodeSink, Nodes};
 pub use relationships::{load_relationships, RelationshipSink, Relationships};
 pub use stage::Work;
 
-use crate::{Error, Reason};
+use crate::{Error, ImportStep, Reason};
 
 pub type SinkError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -47,6 +49,17 @@ pub enum LoadError {
     Ids { first: Box<Error>, total: u64 },
     #[error("cancelled")]
     Cancelled,
+    /// A step has no room on disk.
+    #[error(
+        "the {step} step needs about {need} bytes on the volume of {}, which has {free} free",
+        folder.display()
+    )]
+    NoRoom {
+        step: ImportStep,
+        folder: PathBuf,
+        need: u64,
+        free: u64,
+    },
     /// The import was given up, and these of its folders could not be removed.
     #[error("{error}; {}", left.join("; "))]
     Left {

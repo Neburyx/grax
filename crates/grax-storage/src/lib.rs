@@ -1027,9 +1027,11 @@ impl TopologyReadProduct for SnapshotRead {
     ) -> Result<AdjCursor, StorageError> {
         // For the iterator kept between sources, which the second source opens; each cursor
         // charges itself besides.
-        if share.charge.is_none() && share.iterator.used() {
-            share.charge = reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?;
-        }
+        let kept = if share.charge.is_none() && share.iterator.used() {
+            reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?
+        } else {
+            None
+        };
         let charge = reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?;
         let family = if outgoing { CfId::OutAdj } else { CfId::InAdj };
         let lo = tables::k_out(node, ty.unwrap_or(0), 0);
@@ -1037,6 +1039,7 @@ impl TopologyReadProduct for SnapshotRead {
         let cursor = self
             .lease()
             .traverse_shared(&share.iterator, family, &lo, &hi)?;
+        share.charge = share.charge.take().or(kept);
         Ok(AdjCursor::stream(cursor, charge, decode_adj_entry))
     }
 

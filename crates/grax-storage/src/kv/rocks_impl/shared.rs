@@ -3,9 +3,9 @@
 //!
 //! It has no upper bound, so the engine could walk any distance over removed records to find
 //! what follows a source's last row. [`SKIPPED`] bounds that: past it the engine gives up, and
-//! the source is read on through a bounded iterator of its own. The limit counts removed and
-//! overwritten keys only, not the work behind a range deletion or a merge chain; the adjacency
-//! families have neither.
+//! the source is read on through a bounded iterator of its own. The limit counts the internal
+//! entries the engine examines, so removed, overwritten and newer versions, but not the work
+//! behind a range deletion or a merge chain; the adjacency families have neither.
 
 use std::any::Any;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use super::lease::{LeasedIter, RocksSnapshotHandle};
 use crate::kv::family::CfId;
 
-/// Removed records one move of the shared iterator passes over before the engine gives up.
+/// The engine's skip threshold: a move of the shared iterator that has examined more internal
+/// entries than this gives up at the next one it would skip. One that has passed this many can
+/// still return the next.
 pub(super) const SKIPPED: u64 = 128;
 /// Entries stepped over towards a source's first key before seeking to it.
 const STEPS: u32 = 4;

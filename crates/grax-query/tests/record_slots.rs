@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 
-use grax_core::{CancellationToken, MemoryGovernor, PropMap, RowBatch, Value};
+use grax_core::{CancellationToken, MemoryGovernor, PropMap, ResultCell, RowBatch, Value};
 use grax_query::{execute_chunked_into_sink, parse_statement, prepare_statement, Caps, ChunkSink};
 use grax_storage::{Database, RefCatalog};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
@@ -12,13 +12,13 @@ use grax_topology::StoreProductTopology;
 use grax_traverse::NoProfile;
 
 /// Calls the closure on each batch, while the statement is running.
-struct During<F: FnMut()>(F);
+struct During<F: FnMut(RowBatch)>(F);
 
-impl<F: FnMut()> ChunkSink for During<F> {
+impl<F: FnMut(RowBatch)> ChunkSink for During<F> {
     fn columns(&mut self, _: Vec<String>) {}
 
-    fn batch(&mut self, _: RowBatch) {
-        (self.0)();
+    fn batch(&mut self, batch: RowBatch) {
+        (self.0)(batch);
     }
 }
 
@@ -54,7 +54,7 @@ fn no_record_is_held_after_a_statement_an_early_end_or_an_error() {
         let prepared = prepare_statement(&statement, &view).unwrap();
         let (mut most, mut open, mut rows) = (0, false, 0);
         let cancel = CancellationToken::new();
-        let mut sink = During(|| {
+        let mut sink = During(|_| {
             most = most.max(topology.read().records_held_for_test());
             open |= topology.read().record_iterator_open_for_test();
             rows += 1;
@@ -154,11 +154,16 @@ fn a_node_reached_over_a_relationship_is_read_once_for_its_label_and_property() 
              RETURN person, count(*) AS movies ORDER BY movies DESC, person LIMIT 20",
             10,
         ),
+        // A label tested in `WHERE` keeps the record too.
+        (
+            "MATCH (p)-[:ACTED_IN]->(t:Title) WHERE p:Person RETURN count(p.nconst)",
+            0,
+        ),
     ] {
         let topology = StoreProductTopology::new(db.snapshot_read().unwrap());
         let statement = parse_statement(src).unwrap();
         let prepared = prepare_statement(&statement, &view).unwrap();
-        let mut rows = 0;
+        let mut rows = Vec::new();
         let before = topology.read().node_reads_for_test();
         execute_chunked_into_sink(
             &prepared.physical,
@@ -172,10 +177,18 @@ fn a_node_reached_over_a_relationship_is_read_once_for_its_label_and_property() 
             None,
             NonZeroUsize::MIN,
             &NoProfile,
-            &mut During(|| rows += 1),
+            &mut During(|batch| rows.extend(batch.rows().to_vec())),
         )
         .unwrap();
-        assert!(rows > 0, "{src}");
+        assert!(!rows.is_empty(), "{src}");
+        // A label test that matched nothing would still give one row, of zero.
+        if src.contains("WHERE p:Person") {
+            let count = &rows[0][0];
+            assert!(
+                matches!(count, ResultCell::Value(Value::Int(n)) if *n == edges),
+                "{src}: {count:?}"
+            );
+        }
         let reads = topology.read().node_reads_for_test() - before;
         assert_eq!(reads, edges as u64 + titles_read, "{src}");
     }

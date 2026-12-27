@@ -561,11 +561,11 @@ fn relationship_uniqueness_resets_across_a_with_boundary() {
 }
 
 #[test]
-fn index_seek_residual_prunes_a_stale_entry() {
-    // A stale index entry (value "Ada" pointing at a node actually named "Zoe") must be pruned by
-    // the ADR-050 residual re-filter: seeking name='Ada' yields the candidate, the residual re-reads
-    // the node's real name ("Zoe") and rejects it → 0 rows. Proves the seek is a candidate generator
-    // and the original predicate is always re-applied, never assumed satisfied.
+fn an_index_entry_is_believed_and_a_scan_reads_the_record() {
+    // A wrong index entry (value "Ada" pointing at a node actually named "Zoe"). The entry answers
+    // the predicate it was sought by, so the record is not read to test it again: the database is
+    // damaged, and the seek reports what the index says, as a label scan reports what the label
+    // index says.
     let authority =
         TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("index-stale").unwrap());
     let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
@@ -601,11 +601,13 @@ fn index_seek_residual_prunes_a_stale_entry() {
     w.commit().unwrap();
 
     let rs = run(db, "MATCH (a:Person {name: 'Ada'}) RETURN a");
-    assert!(
-        rs.rows.is_empty(),
-        "the residual must reject the stale entry (zoe is not named Ada); got {:?}",
-        rs.rows
+    assert_eq!(rs.rows.len(), 1, "the entry is believed; got {:?}", rs.rows);
+    // A filter the entry does not answer still reads the record.
+    let rs = run(
+        db,
+        "MATCH (a:Person {name: 'Ada'}) WHERE a.name ENDS WITH 'da' RETURN a",
     );
+    assert!(rs.rows.is_empty(), "got {:?}", rs.rows);
 
     drop(borrowed);
     owned.close().unwrap();

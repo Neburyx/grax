@@ -408,10 +408,34 @@ impl OwnedFolder {
         Ok(())
     }
 
-    /// Removes the directory and what it holds, only while it can be verified.
+    /// What the path holds now.
+    pub(crate) fn now(&self) -> FolderNow {
+        match std::fs::symlink_metadata(&self.path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => FolderNow::Replaced,
+            Ok(metadata) if !metadata.is_dir() => FolderNow::Replaced,
+            Err(_) => FolderNow::Unknown,
+            Ok(_) => match opened_directory_identity(&self.path) {
+                Ok(identity) if identity == self.identity => FolderNow::Ours,
+                Ok(_) => FolderNow::Replaced,
+                Err(_) => FolderNow::Unknown,
+            },
+        }
+    }
+
+    /// Removes the directory and its files, only while it can be verified. A directory that holds
+    /// anything but plain files is left as it is.
     pub(crate) fn remove(&self) -> Result<(), StorageError> {
         self.verify()?;
-        remove_owned_directory_in_place(&self.path, self.identity, &mut |_| Ok(()))
+        let io = |error: std::io::Error| StorageError::Io(error.to_string());
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(&self.path).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            if !entry.file_type().map_err(io)?.is_file() {
+                return Err(StorageError::Io("not only files".to_owned()));
+            }
+            files.push(entry.path());
+        }
+        self.remove_with(&files)
     }
 
     /// Removes `files`, then the directory if that leaves it empty, only while it can be verified.
@@ -428,6 +452,13 @@ impl OwnedFolder {
         }
         std::fs::remove_dir(&self.path).map_err(io)
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FolderNow {
+    Ours,
+    Replaced,
+    Unknown,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

@@ -8,7 +8,9 @@ use grax_core::DatabaseId;
 use crate::db::{random_u128, resolve_for_create, store_options, write_fresh_meta};
 use crate::kv::{
     family::CfId,
-    lifecycle::{flush_parent, DatabaseLifecycle, OwnedFolder, SelectedDatabaseLifecycle},
+    lifecycle::{
+        flush_parent, DatabaseLifecycle, FolderNow, OwnedFolder, SelectedDatabaseLifecycle,
+    },
     owner::{InitializationSession, SelectedInitializationSession},
     FamilyPart, FamilyWriter, SelectedBulkStore,
 };
@@ -259,14 +261,21 @@ impl BulkLoad {
     fn failed(&mut self, error: StorageError) -> StorageError {
         if self.publishing {
             let path = self.path.display();
-            return StorageError::Io(match self.verify_folder() {
-                Ok(()) => format!(
+            let now = self
+                .folder
+                .as_ref()
+                .map_or(FolderNow::Ours, OwnedFolder::now);
+            return StorageError::Io(match now {
+                FolderNow::Ours => format!(
                     "the load failed while publishing {path}: open it; if it opens, it is complete: \
                      {error}"
                 ),
-                Err(gone) => format!(
-                    "the load failed while publishing: {path} no longer holds what was loaded \
-                     ({gone}): {error}"
+                FolderNow::Replaced => format!(
+                    "the load failed while publishing: {path} no longer holds what was loaded: \
+                     {error}"
+                ),
+                FolderNow::Unknown => format!(
+                    "the load failed while publishing: {path} could not be checked: {error}"
                 ),
             });
         }
@@ -274,7 +283,7 @@ impl BulkLoad {
         if left.is_empty() {
             error
         } else {
-            StorageError::Io(format!("{error}; left in place: {}", left.join(", ")))
+            StorageError::Io(format!("{error}; {}", left.join("; ")))
         }
     }
 
@@ -289,7 +298,14 @@ impl BulkLoad {
         [work, folder]
             .into_iter()
             .flatten()
-            .map(|folder| folder.path().display().to_string())
+            .map(|folder| {
+                let says = match folder.now() {
+                    FolderNow::Ours => "left in place",
+                    FolderNow::Replaced => "no longer ours",
+                    FolderNow::Unknown => "could not be checked",
+                };
+                format!("{says}: {}", folder.path().display())
+            })
             .collect()
     }
 

@@ -346,8 +346,16 @@ impl RocksBulkStore {
         work.verify()?;
         owner
             .inner
-            .ingest_external_file_cf_opts(&bound_family(&owner.inner, family)?, &options, files)
-            .map_err(|error| owner.latch.engine_status(&error, Site::Write))
+            .ingest_external_file_cf_opts(
+                &bound_family(&owner.inner, family)?,
+                &options,
+                files.clone(),
+            )
+            .map_err(|error| owner.latch.engine_status(&error, Site::Write))?;
+        // The engine took the files: what later has one of these names is not the load's.
+        let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
+        made.retain(|path| !files.contains(&path));
+        Ok(())
     }
 
     /// The count and digest of every row of `family` as the engine reads it now.

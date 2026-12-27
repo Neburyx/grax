@@ -497,7 +497,7 @@ fn a_folder_that_replaced_the_loads_own_is_left_alone() {
         });
         let error = run(&database, &source, hook, small_files()).unwrap_err();
         let published = matches!(step, BeforeFinalClose | AfterFinalClose);
-        let expected = ["left in place", "no longer holds"][usize::from(published)];
+        let expected = ["no longer ours", "no longer holds"][usize::from(published)];
         assert!(error.to_string().contains(expected), "{error}");
         assert!(!error.to_string().contains("open it"), "{error}");
         assert_eq!(std::fs::read(database.join("theirs")).unwrap(), b"theirs");
@@ -633,4 +633,58 @@ fn a_replaced_work_folder_is_neither_written_nor_taken_from() {
         .unwrap_err();
     assert_eq!(std::fs::read(work.join("00000000.sst")).unwrap(), b"theirs");
     assert!(moved.join("00000000.sst").exists() && !database.exists());
+}
+
+#[test]
+fn a_failed_load_removes_no_folder_inside_the_database_and_no_reused_file_name() {
+    let reference = Scratch::new();
+    let source = source(&reference);
+    let scratch = Scratch::new();
+
+    // Another database made inside the target while the load runs.
+    let database = scratch.path("loaded");
+    let hook: BulkHook = Box::new(|step, path| {
+        if step != BulkStep::BeforeMeta {
+            return Ok(());
+        }
+        let child = Database::create(path.join("child")).unwrap();
+        child.create_node(Vec::new(), PropMap::new()).unwrap();
+        Err(StorageError::Io("injected".to_owned()))
+    });
+    let error = run(&database, &source, hook, small_files()).unwrap_err();
+    assert!(error.to_string().contains("left in place"), "{error}");
+    assert!(database.join("CURRENT").exists());
+    drop(Database::open(database.join("child")).unwrap());
+
+    // A file at the name of a table file the engine has taken.
+    let database = scratch.path("reused");
+    let name = work_folder(&database).join("00000000.sst");
+    let planted = name.clone();
+    let hook: BulkHook = Box::new(move |step, _| {
+        if step != BulkStep::FamilyIngested {
+            return Ok(());
+        }
+        std::fs::write(&planted, b"theirs").unwrap();
+        Err(StorageError::Io("injected".to_owned()))
+    });
+    run(&database, &source, hook, small_files()).unwrap_err();
+    assert_eq!(std::fs::read(&name).unwrap(), b"theirs");
+    assert!(!database.exists());
+}
+
+#[test]
+fn a_folder_that_cannot_be_checked_is_named_as_such() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new();
+    let database = scratch.path("loaded");
+    let mode = |mode| std::fs::Permissions::from_mode(mode);
+    let load = BulkLoad::begin(&database).unwrap();
+    std::fs::set_permissions(&database, mode(0o000)).unwrap();
+    // The superuser reads it all the same.
+    if std::fs::read_dir(&database).is_err() {
+        let error = load.finish(Vec::new(), BulkCounters::default());
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("could not be checked"), "{error}");
+    }
+    std::fs::set_permissions(&database, mode(0o700)).unwrap();
 }

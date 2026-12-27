@@ -32,6 +32,11 @@
 mod error;
 mod fields;
 mod header;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the sorts are not wired in yet")
+)]
+mod join;
 pub mod load;
 #[cfg_attr(
     not(test),

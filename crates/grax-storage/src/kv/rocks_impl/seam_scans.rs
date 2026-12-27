@@ -1306,7 +1306,8 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
                 *file == "checks.rs" && name == "write_opt" && before.ends_with("self.inner.");
             check_writes += usize::from(checked);
             // A row put into a table file, which only an ingest brings into a store.
-            let table_write = *file == "bulk.rs" && name == "put" && before.ends_with("writer.");
+            let table_write =
+                *file == "bulk.rs" && name == "put" && ends_with_token(&before, "writer.");
             table_writes += usize::from(table_write);
             let fixture = *file == "rejection_fixtures.rs";
             let fixture_write = fixture
@@ -1355,7 +1356,19 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
         && unfinished.contains("letmutdescriptors=column_family_descriptors(resources);")
         && unfinished.contains("open_cf_descriptors(&options,path,descriptors)"),
     "`fn open_unfinished(` does not open with recovery_options and the normal families" }
-    check! { findings, packed_body("bulk.rs", "fn adjust(") == "{}",
+    // The one table write and the one ingest, each where it belongs.
+    check! { findings, packed_body("bulk.rs", "fn put(").matches("writer.put(key,value)").count() == 1
+        && packed_body("bulk.rs", "fn ingest(").matches(".ingest_external_file_cf_opts(").count() == 1,
+    "the table write or the ingest has moved" }
+    // Only a test build may change the options of the store being loaded.
+    let bulk = files
+        .iter()
+        .find(|(n, _)| *n == "bulk.rs")
+        .map(|(_, s)| compact(s));
+    let bulk = bulk.unwrap_or_default();
+    check! { findings,
+    bulk.contains("#[cfg(not(any(test,feature=\"fault-injection\")))]fnadjust(&self,_options:&mutOptions){}")
+        && bulk.contains("#[cfg(any(test,feature=\"fault-injection\"))]fnadjust(&self,options:&mutOptions){"),
     "a product build changes the options of the store being loaded" }
     check! { findings,
     count("Cache::new_lru_cache(") == 1 && count("new_write_buffer_manager_with_cache(") == 1
@@ -1642,6 +1655,8 @@ fn commit_path_guard_rejects_each_mutation() {
         ("definitions.rs", "    Ok(options)\n}", "    options.set_manual_wal_flush(true);\n    Ok(options)\n}", "set_manual_wal_flush"),
         ("definitions.rs", "let mut options = recovery_options(wal_flush_trigger_bytes, resources)\n        .map_err(|error| engine_status(&error, Site::OpenReplay(path)))?;", "let mut options = Options::default();", "fn open_native("),
         ("definitions.rs", "open_cf_descriptors(&options, path, column_family_descriptors(resources))\n        .map_err", "open_cf_descriptors(&Options::default(), path, column_family_descriptors(resources))\n        .map_err", "fn open_native("),
+        ("bulk.rs", "writer\n            .put(key, value)", "db_writer\n            .put(key, value)", "table file"),
+        ("bulk.rs", "#[cfg(not(any(test, feature = \"fault-injection\")))]\n    fn adjust", "#[cfg(any(test, feature = \"fault-injection\"))]\n    fn adjust", "a product build changes"),
         ("definitions.rs", "open_cf_descriptors(&options, path, descriptors)", "open_cf_descriptors(&Options::default(), path, descriptors)", "fn open_unfinished("),
         ("write.rs", ".delete_cf(&handle", ".delete_range_cf(&handle", "delete_range"),
         ("maintenance.rs", "self.inner\n            .property_int_value_cf(&handle, engine.as_c_str())", "self.inner\n            .delete_cf(&handle, engine.as_c_str())", "maintenance.rs: native `delete_cf`"),

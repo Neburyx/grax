@@ -94,6 +94,9 @@ pub struct BulkLoad {
     hook: Option<BulkHook>,
     /// Set once the marker may be gone: from then on the database folder is never removed.
     publishing: bool,
+    /// Set while the engine is released and may not be opened again: the database folder is then
+    /// left where it is.
+    unheld: bool,
     /// Held to the end, after the engine is released.
     _path_lock: PathLock,
 }
@@ -138,6 +141,7 @@ impl BulkLoad {
             path,
             hook,
             publishing: false,
+            unheld: false,
             _path_lock: admission.into_path_lock(),
         };
         match load.prepare_folders() {
@@ -149,6 +153,7 @@ impl BulkLoad {
     fn prepare_folders(&mut self) -> Result<(), StorageError> {
         flush_parent(&self.path)?;
         self.at(BulkStep::Reserved)?;
+        self.verify_folder()?;
         self.store.create()?;
         self.at(BulkStep::Created)?;
         let mut work = self.path.clone().into_os_string();
@@ -168,9 +173,12 @@ impl BulkLoad {
                 reason: "meta is written from the counters",
             });
         }
-        let work = self.work.as_ref().map(OwnedFolder::path);
-        let work = work.ok_or_else(|| StorageError::Io("no work folder".to_owned()))?;
-        self.store.writer(family, self.id, work)
+        self.store.writer(family, self.id, self.work_folder()?)
+    }
+
+    fn work_folder(&self) -> Result<&OwnedFolder, StorageError> {
+        let work = self.work.as_ref();
+        work.ok_or_else(|| StorageError::Io("no work folder".to_owned()))
     }
 
     #[cfg(any(test, feature = "fault-injection"))]
@@ -206,7 +214,7 @@ impl BulkLoad {
         self.at(BulkStep::BeforeIngest)?;
         for family in CfId::ALL {
             if parts.iter().any(|part| part.family == family) {
-                self.store.ingest(family, parts)?;
+                self.store.ingest(family, parts, self.work_folder()?)?;
                 self.at(BulkStep::FamilyIngested)?;
             }
         }
@@ -218,9 +226,11 @@ impl BulkLoad {
         self.at(BulkStep::AfterMeta)?;
         self.at(BulkStep::BeforeClose)?;
         self.store.close()?;
+        self.unheld = true;
         self.at(BulkStep::AfterClose)?;
         self.verify_folder()?;
         self.store.reopen()?;
+        self.unheld = false;
         self.at(BulkStep::BeforeVerify)?;
         self.store.verify(parts, meta)?;
         self.at(BulkStep::AfterVerify)?;
@@ -232,10 +242,12 @@ impl BulkLoad {
         self.at(BulkStep::BeforeFinalClose)?;
         self.store.close()?;
         self.at(BulkStep::AfterFinalClose)?;
+        self.verify_folder()?;
         let work_folder_left = self
             .work
             .take()
-            .and_then(|work| work.remove().err().map(|_| work.path().to_path_buf()));
+            .filter(|work| work.remove_with(&self.store.made_files()).is_err())
+            .map(|work| work.path().to_path_buf());
         Ok(BulkReport { work_folder_left })
     }
 
@@ -246,10 +258,17 @@ impl BulkLoad {
     /// Gives the load up: says what is left, and before publication removes what it owns.
     fn failed(&mut self, error: StorageError) -> StorageError {
         if self.publishing {
-            return StorageError::Io(format!(
-                "the load failed while publishing {}: open it; if it opens, it is complete: {error}",
-                self.path.display()
-            ));
+            let path = self.path.display();
+            return StorageError::Io(match self.verify_folder() {
+                Ok(()) => format!(
+                    "the load failed while publishing {path}: open it; if it opens, it is complete: \
+                     {error}"
+                ),
+                Err(gone) => format!(
+                    "the load failed while publishing: {path} no longer holds what was loaded \
+                     ({gone}): {error}"
+                ),
+            });
         }
         let left = self.abandon();
         if left.is_empty() {
@@ -259,13 +278,17 @@ impl BulkLoad {
         }
     }
 
-    /// Releases the engine and removes the folders that can still be verified.
+    /// Releases the engine, removes the work folder's table files, and removes the folders that can
+    /// still be verified; returns those left.
     fn abandon(&mut self) -> Vec<String> {
         self.store.release();
-        [self.work.take(), self.folder.take()]
+        let work = self.work.take();
+        let work = work.filter(|work| work.remove_with(&self.store.made_files()).is_err());
+        let folder = self.folder.take();
+        let folder = folder.filter(|folder| self.unheld || folder.remove().is_err());
+        [work, folder]
             .into_iter()
             .flatten()
-            .filter(|folder| folder.remove().is_err())
             .map(|folder| folder.path().display().to_string())
             .collect()
     }

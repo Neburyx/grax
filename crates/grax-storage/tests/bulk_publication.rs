@@ -354,7 +354,17 @@ fn a_failure_before_publication_removes_both_folders_and_one_after_it_removes_ne
         let database = scratch.path("loaded");
         let error = run(&database, &source, failing_at(step), small_files()).unwrap_err();
         let published = matches!(step, AfterDrop | BeforeFinalClose | AfterFinalClose);
-        assert_eq!(database.exists(), published, "{step:?}");
+        // Between the close and the reopen the folder is not held open, so it stays.
+        let left = step == AfterClose;
+        assert_eq!(database.exists(), published || left, "{step:?}");
+        assert_eq!(
+            error.to_string().contains("left in place"),
+            left,
+            "{step:?}"
+        );
+        if left {
+            assert!(Database::open(&database).is_err());
+        }
         assert_eq!(work_folder(&database).exists(), published, "{step:?}");
         assert_eq!(
             error.to_string().contains("if it opens, it is complete"),
@@ -368,7 +378,7 @@ fn a_failure_before_publication_removes_both_folders_and_one_after_it_removes_ne
 }
 
 /// Opens the closed, marked store with the engine alone and changes one row of `nodes`.
-fn change_nodes(path: &Path, value: Option<&[u8]>) {
+fn change_nodes(path: &Path, value: Option<&[u8]>, to_bottom: bool) {
     let options = rocksdb::Options::default();
     let families = rocksdb::DB::list_cf(&options, path).unwrap();
     let db = rocksdb::DB::open_cf(&options, path, families).unwrap();
@@ -383,15 +393,22 @@ fn change_nodes(path: &Path, value: Option<&[u8]>) {
         None => db.delete_cf(&nodes, &key).unwrap(),
     }
     db.flush_cf(&nodes).unwrap();
+    if to_bottom {
+        let mut compaction = rocksdb::CompactOptions::default();
+        compaction.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::Force);
+        db.compact_range_cf_opt(&nodes, None::<&[u8]>, None::<&[u8]>, &compaction);
+    }
 }
 
 #[test]
 fn what_differs_from_what_was_written_stops_the_load() {
     let reference = Scratch::new();
     let source = source(&reference);
-    let changes: [fn(&Path); 3] = [
-        |path| change_nodes(path, Some(b"other")),
-        |path| change_nodes(path, None),
+    let changes: [fn(&Path); 4] = [
+        |path| change_nodes(path, Some(b"other"), false),
+        |path| change_nodes(path, None, false),
+        // As many rows as written, all in the bottom level.
+        |path| change_nodes(path, Some(b"other"), true),
         |path| {
             for entry in std::fs::read_dir(path).unwrap() {
                 let file = entry.unwrap().path();
@@ -410,6 +427,9 @@ fn what_differs_from_what_was_written_stops_the_load() {
         let error = run(&database, &source, hook, BulkEngineSettings::default()).unwrap_err();
         println!("change {number}: {error}");
         assert!(matches!(error, StorageError::Corrupt(_)), "{error:?}");
+        // The changed rows are told by their family's digest; a wrong byte by the engine.
+        let expected = ["nodes: not what", "engine-reported"][usize::from(number == 3)];
+        assert!(error.to_string().contains(expected), "{error}");
         assert!(!database.exists() && !work_folder(&database).exists());
     }
 }
@@ -458,7 +478,14 @@ fn whoever_holds_the_path_first_keeps_it() {
 fn a_folder_that_replaced_the_loads_own_is_left_alone() {
     let reference = Scratch::new();
     let source = source(&reference);
-    for step in [BulkStep::AfterClose, BulkStep::BeforeDrop] {
+    use BulkStep::*;
+    for step in [
+        Reserved,
+        AfterClose,
+        BeforeDrop,
+        BeforeFinalClose,
+        AfterFinalClose,
+    ] {
         let scratch = Scratch::new();
         let database = scratch.path("loaded");
         let moved = scratch.path("moved");
@@ -469,10 +496,19 @@ fn a_folder_that_replaced_the_loads_own_is_left_alone() {
             std::fs::write(path.join("theirs"), b"theirs").unwrap();
         });
         let error = run(&database, &source, hook, small_files()).unwrap_err();
-        assert!(error.to_string().contains("left in place"), "{error}");
+        let published = matches!(step, BeforeFinalClose | AfterFinalClose);
+        let expected = ["left in place", "no longer holds"][usize::from(published)];
+        assert!(error.to_string().contains(expected), "{error}");
+        assert!(!error.to_string().contains("open it"), "{error}");
         assert_eq!(std::fs::read(database.join("theirs")).unwrap(), b"theirs");
-        assert!(moved.join("CURRENT").exists());
-        assert!(!work_folder(&database).exists());
+        let names: Vec<_> = std::fs::read_dir(&database)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        println!("{step:?}: {names:?}");
+        assert_eq!(moved.join("CURRENT").exists(), step != Reserved);
+        // From publication on nothing is removed; before it the empty work folder is.
+        assert_eq!(work_folder(&database).exists(), published, "{step:?}");
     }
 }
 
@@ -527,4 +563,74 @@ fn rows_out_of_order_and_parts_that_do_not_fit_are_refused() {
         );
         assert!(!database.exists() && !work_folder(&database).exists());
     }
+}
+
+#[test]
+fn only_the_loads_own_table_files_leave_the_work_folder() {
+    let reference = Scratch::new();
+    let source = source(&reference);
+    let scratch = Scratch::new();
+    let database = scratch.path("loaded");
+    let theirs = work_folder(&database).join("theirs");
+
+    // What someone else puts there stays, and so does the folder, which the report names.
+    let planted = theirs.clone();
+    let hook = hook_at(BulkStep::BeforeMeta, move |_| {
+        std::fs::create_dir(&planted).unwrap();
+        std::fs::write(planted.join("kept"), b"kept").unwrap();
+    });
+    let load = BulkLoad::begin_for_test(&database, hook, small_files()).unwrap();
+    let written = parts(&load, &source.0);
+    let report = load.finish(written, source.1).unwrap();
+    assert_eq!(report.work_folder_left, Some(work_folder(&database)));
+    assert_eq!(std::fs::read(theirs.join("kept")).unwrap(), b"kept");
+    assert_loaded(&database, &source.0);
+
+    // A file with the next table file's name is refused, and left as it was.
+    let database = scratch.path("taken");
+    let load = BulkLoad::begin(&database).unwrap();
+    let name = work_folder(&database).join("00000000.sst");
+    std::fs::write(&name, b"theirs").unwrap();
+    let mut writer = load.writer_for_test("nodes").unwrap();
+    let error = writer.put(b"a", b"v").unwrap_err();
+    assert!(error.to_string().contains("name is taken"), "{error}");
+    drop(writer);
+    drop(load);
+    assert_eq!(std::fs::read(&name).unwrap(), b"theirs");
+    assert!(!database.exists());
+}
+
+#[test]
+fn a_replaced_work_folder_is_neither_written_nor_taken_from() {
+    let scratch = Scratch::new();
+    let database = scratch.path("loaded");
+    let (work, moved) = (work_folder(&database), scratch.path("moved"));
+    let replace = || {
+        std::fs::rename(&work, &moved).unwrap();
+        std::fs::create_dir(&work).unwrap();
+    };
+
+    // Before a new table file.
+    let load = BulkLoad::begin(&database).unwrap();
+    let mut writer = load.writer_for_test("nodes").unwrap();
+    replace();
+    assert!(writer.put(b"a", b"v").is_err());
+    assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0);
+    drop(writer);
+    drop(load);
+    assert!(work.exists() && !database.exists());
+
+    // Before an ingest.
+    std::fs::remove_dir(&work).unwrap();
+    std::fs::remove_dir(&moved).unwrap();
+    let load = BulkLoad::begin(&database).unwrap();
+    let mut writer = load.writer_for_test("nodes").unwrap();
+    writer.put(b"a", b"v").unwrap();
+    let part = writer.finish().unwrap();
+    replace();
+    std::fs::write(work.join("00000000.sst"), b"theirs").unwrap();
+    load.finish(vec![part], BulkCounters::default())
+        .unwrap_err();
+    assert_eq!(std::fs::read(work.join("00000000.sst")).unwrap(), b"theirs");
+    assert!(moved.join("00000000.sst").exists() && !database.exists());
 }

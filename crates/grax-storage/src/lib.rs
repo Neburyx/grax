@@ -6,6 +6,10 @@
 #![forbid(unsafe_code)]
 
 mod backup;
+#[cfg_attr(
+    not(any(test, feature = "fault-injection")),
+    expect(dead_code, reason = "the row builders are not written yet")
+)]
 mod bulk;
 mod catalog;
 mod commit_mark;
@@ -32,6 +36,7 @@ pub mod tables;
 
 pub use backup::{BackupCost, BackupLimits, BackupReport};
 #[doc(hidden)]
+#[cfg(any(test, feature = "fault-injection"))]
 pub use bulk::{BulkCounters, BulkLoad, BulkReport};
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
@@ -99,6 +104,7 @@ pub use kv::{
     StoreEdit, StoreFingerprint,
 };
 #[doc(hidden)]
+#[cfg(any(test, feature = "fault-injection"))]
 pub use kv::{FamilyPart, FamilyWriter};
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]

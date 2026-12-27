@@ -4,6 +4,7 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use rocksdb::{IngestExternalFileOptions, IteratorMode, Options, SstFileWriter};
 
@@ -19,6 +20,7 @@ use crate::kv::latch::WriteLatch;
 use crate::{
     kv::{
         family::CfId,
+        lifecycle::OwnedFolder,
         owner::{DatabaseOwner, StoreOptions, WaitFailure},
     },
     StorageError,
@@ -64,8 +66,9 @@ pub struct FamilyWriter<'a> {
     digest: DefaultHasher,
     open: Option<SstFileWriter<'a>>,
     options: &'a Options,
-    work: PathBuf,
+    work: &'a OwnedFolder,
     next_file: &'a AtomicU64,
+    made: &'a Mutex<Vec<PathBuf>>,
     file_bytes: u64,
     latch: &'a WriteLatch,
 }
@@ -82,7 +85,21 @@ impl FamilyWriter<'_> {
             Some(writer) => writer,
             None => {
                 let number = self.next_file.fetch_add(1, Ordering::Relaxed);
-                let path = self.work.join(format!("{number:08}.sst"));
+                self.work.verify()?;
+                let path = self.work.path().join(format!("{number:08}.sst"));
+                // The engine would overwrite what is there.
+                match std::fs::symlink_metadata(&path) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => {
+                        return Err(StorageError::Io(format!(
+                            "table file name is taken: {}",
+                            path.display()
+                        )))
+                    }
+                }
+                let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
+                made.push(path.clone());
+                drop(made);
                 let writer = SstFileWriter::create(self.options);
                 writer
                     .open(&path)
@@ -160,6 +177,8 @@ pub(crate) struct RocksBulkStore {
     options: Vec<Options>,
     owner: Option<RocksDatabaseOwner>,
     next_file: AtomicU64,
+    /// Every table file a writer of this load has started.
+    made: Mutex<Vec<PathBuf>>,
     #[cfg(any(test, feature = "fault-injection"))]
     settings: BulkEngineSettings,
 }
@@ -177,6 +196,7 @@ impl RocksBulkStore {
             wal_flush_trigger_bytes: options.wal_flush_trigger_bytes,
             owner: None,
             next_file: AtomicU64::new(0),
+            made: Mutex::default(),
             #[cfg(any(test, feature = "fault-injection"))]
             settings: BulkEngineSettings::default(),
         }
@@ -242,12 +262,12 @@ impl RocksBulkStore {
             .ok_or_else(|| StorageError::Io("the loaded store is not open".to_owned()))
     }
 
-    pub(crate) fn writer(
-        &self,
+    pub(crate) fn writer<'a>(
+        &'a self,
         family: CfId,
         load: u128,
-        work: &Path,
-    ) -> Result<FamilyWriter<'_>, StorageError> {
+        work: &'a OwnedFolder,
+    ) -> Result<FamilyWriter<'a>, StorageError> {
         let latch = &self.owner()?.latch;
         #[cfg(not(any(test, feature = "fault-injection")))]
         let file_bytes = TABLE_FILE_BYTES;
@@ -266,8 +286,9 @@ impl RocksBulkStore {
             digest: DefaultHasher::new(),
             open: None,
             options: &self.options[family as usize],
-            work: work.to_path_buf(),
+            work,
             next_file: &self.next_file,
+            made: &self.made,
             file_bytes,
             latch,
         })
@@ -296,8 +317,19 @@ impl RocksBulkStore {
         Ok(())
     }
 
+    /// The table files the writers have started, to remove what is left of them.
+    pub(crate) fn made_files(&self) -> Vec<PathBuf> {
+        let made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
+        made.clone()
+    }
+
     /// Moves every table file of `family` into the store, in one ingest.
-    pub(crate) fn ingest(&self, family: CfId, parts: &[FamilyPart]) -> Result<(), StorageError> {
+    pub(crate) fn ingest(
+        &self,
+        family: CfId,
+        parts: &[FamilyPart],
+        work: &OwnedFolder,
+    ) -> Result<(), StorageError> {
         let files: Vec<&PathBuf> = parts
             .iter()
             .filter(|part| part.family == family)
@@ -311,6 +343,7 @@ impl RocksBulkStore {
         options.set_move_files(true);
         options.set_allow_global_seqno(false);
         options.set_allow_blocking_flush(false);
+        work.verify()?;
         owner
             .inner
             .ingest_external_file_cf_opts(&bound_family(&owner.inner, family)?, &options, files)
@@ -386,7 +419,8 @@ impl RocksBulkStore {
             .map_err(|error| owner.latch.engine_status(&error, Site::Write))
     }
 
-    /// Syncs the log, flushes, waits, and releases the engine. A store that is not open stays so.
+    /// Syncs the log, flushes, waits, and releases the engine, which stays held after an error or
+    /// a failed background job. A store that is not open stays so.
     pub(crate) fn close(&mut self) -> Result<(), StorageError> {
         let owner = self.owner()?;
         owner.sync_log()?;
@@ -399,6 +433,12 @@ impl RocksBulkStore {
                 }
                 WaitFailure::Other(error) => error,
             })?;
+        // A job that failed and recovered is counted only until the engine is released.
+        if owner.storage_health().background_errors != Some(0) {
+            return Err(StorageError::Io(
+                "a background job of the engine failed, or their count cannot be read".to_owned(),
+            ));
+        }
         self.owner = None;
         Ok(())
     }

@@ -158,6 +158,7 @@ Type names are as written in the source; a generic argument list is ignored when
 | `SelectedBulkStore::owner` | inherent | `RocksBulkStore` |
 | `SelectedBulkStore::writer` | inherent | `RocksBulkStore` |
 | `SelectedBulkStore::check_parts` | inherent | `RocksBulkStore` |
+| `SelectedBulkStore::made_files` | inherent | `RocksBulkStore` |
 | `SelectedBulkStore::ingest` | inherent | `RocksBulkStore` |
 | `SelectedBulkStore::family_digest` | inherent | `RocksBulkStore` |
 | `SelectedBulkStore::verify` | inherent | `RocksBulkStore` |

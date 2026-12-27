@@ -371,12 +371,20 @@ pub(crate) struct OwnedFolder {
 }
 
 impl OwnedFolder {
-    /// Fails if anything is at `path`. A directory that cannot be pinned is left in place.
+    /// Fails if anything is at `path`. A directory that cannot be pinned, or that is not empty once
+    /// pinned, is left in place.
     pub(crate) fn create(path: &Path) -> Result<Self, StorageError> {
         std::fs::create_dir(path).map_err(|error| {
             StorageError::Io(format!("cannot create {}: {error}", path.display()))
         })?;
         let (pin, identity) = open_directory_pin(path)?;
+        let io = |error| StorageError::Io(format!("cannot list {}: {error}", path.display()));
+        if std::fs::read_dir(path).map_err(io)?.next().is_some() {
+            return Err(StorageError::Io(format!(
+                "new directory is not empty, left in place: {}",
+                path.display()
+            )));
+        }
         Ok(Self {
             path: path.to_path_buf(),
             identity,
@@ -404,6 +412,21 @@ impl OwnedFolder {
     pub(crate) fn remove(&self) -> Result<(), StorageError> {
         self.verify()?;
         remove_owned_directory_in_place(&self.path, self.identity, &mut |_| Ok(()))
+    }
+
+    /// Removes `files`, then the directory if that leaves it empty, only while it can be verified.
+    pub(crate) fn remove_with(&self, files: &[PathBuf]) -> Result<(), StorageError> {
+        self.verify()?;
+        let io = |error: std::io::Error| StorageError::Io(error.to_string());
+        for file in files {
+            match std::fs::remove_file(file) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(io(error))
+                }
+                _ => {}
+            }
+        }
+        std::fs::remove_dir(&self.path).map_err(io)
     }
 }
 

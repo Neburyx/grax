@@ -874,7 +874,8 @@ fn adapter_sources() -> Vec<(&'static str, String)> {
         "checkpoint.rs",
         "maintenance.rs",
         "shutdown.rs",
-        "rejection_fixtures.rs"
+        "rejection_fixtures.rs",
+        "bulk.rs"
     )
 }
 
@@ -1229,7 +1230,14 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
             .iter()
             .position(|(n, _)| *n == "checks.rs")
             .map_or(0, |at| packed[at].matches(needle).count());
-        check! { findings, in_check == allowed && count(needle) == allowed,
+        // A bulk load brings its table files in by one ingest.
+        let ingests = usize::from(needle == "ingest_external");
+        let in_bulk = files
+            .iter()
+            .position(|(n, _)| *n == "bulk.rs")
+            .map_or(0, |at| packed[at].matches(needle).count());
+        check! { findings, in_check == allowed && count(needle) == allowed + ingests
+            && (ingests == 0 || in_bulk == ingests),
         "production code contains `{needle}`" }
     }
     let mut check_writes = 0;
@@ -1271,6 +1279,7 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
     edits.matches("db.put_cf(").count() == 1 && edits.matches("db.delete_cf(").count() == 2 && edits.matches("db.put(").count() == 1,
     "the fixture edit does not hold exactly its writes" }
     let (mut fixture_writes, mut fixture_opens) = (0, 0);
+    let mut table_writes = 0;
     let mut helper_commits = 0;
     for (file, source) in &prod {
         for (name, before) in native_calls(source) {
@@ -1296,6 +1305,9 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
             let checked =
                 *file == "checks.rs" && name == "write_opt" && before.ends_with("self.inner.");
             check_writes += usize::from(checked);
+            // A row put into a table file, which only an ingest brings into a store.
+            let table_write = *file == "bulk.rs" && name == "put" && before.ends_with("writer.");
+            table_writes += usize::from(table_write);
             let fixture = *file == "rejection_fixtures.rs";
             let fixture_write = fixture
                 && matches!(name, "put" | "put_cf" | "delete_cf")
@@ -1304,11 +1316,12 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
                 fixture && name == "open_cf_descriptors" && before.ends_with("NativeDb::");
             fixture_writes += usize::from(fixture_write);
             fixture_opens += usize::from(fixture_open);
-            check! { findings, txn || wrapper || open || ctor || checked || fixture_write || fixture_open, "{file}: native `{name}` outside the allowed forms" }
+            check! { findings, txn || wrapper || open || ctor || checked || fixture_write || fixture_open || table_write, "{file}: native `{name}` outside the allowed forms" }
         }
     }
     check! { findings, check_writes == 1, "the write check is not one write" }
-    check! { findings, wrappers == 4 && opens == 2, "the batch wrappers or the two openers changed" }
+    check! { findings, wrappers == 4 && opens == 3, "the batch wrappers or the three openers changed" }
+    check! { findings, table_writes == 1, "a table file is written in more than one place" }
     check! { findings, fixture_writes == 4 && fixture_opens == 1, "the fixtures write or open beyond their forms" }
     check! { findings,
     count("transaction_opt(") == 1
@@ -1334,6 +1347,16 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
             && opened.contains("open_cf_descriptors(&options,") && !opened.contains("Options::default"),
         "`{opener}` does not open with recovery_options unchanged" }
     }
+    // The store being loaded: the same options and families, the unfinished family added.
+    let unfinished = packed_body("definitions.rs", "fn open_unfinished(");
+    check! { findings,
+    unfinished.contains("letmutoptions=recovery_options(wal_flush_trigger_bytes,resources)?;")
+        && unfinished.matches("options=").count() == 1 && !unfinished.contains("Options::default")
+        && unfinished.contains("letmutdescriptors=column_family_descriptors(resources);")
+        && unfinished.contains("open_cf_descriptors(&options,path,descriptors)"),
+    "`fn open_unfinished(` does not open with recovery_options and the normal families" }
+    check! { findings, packed_body("bulk.rs", "fn adjust(") == "{}",
+    "a product build changes the options of the store being loaded" }
     check! { findings,
     count("Cache::new_lru_cache(") == 1 && count("new_write_buffer_manager_with_cache(") == 1
         && count("new_write_buffer_manager(") == 0 && count("set_write_buffer_manager(") == 1 && count("set_block_cache(") == 1,
@@ -1619,6 +1642,7 @@ fn commit_path_guard_rejects_each_mutation() {
         ("definitions.rs", "    Ok(options)\n}", "    options.set_manual_wal_flush(true);\n    Ok(options)\n}", "set_manual_wal_flush"),
         ("definitions.rs", "let mut options = recovery_options(wal_flush_trigger_bytes, resources)\n        .map_err(|error| engine_status(&error, Site::OpenReplay(path)))?;", "let mut options = Options::default();", "fn open_native("),
         ("definitions.rs", "open_cf_descriptors(&options, path, column_family_descriptors(resources))\n        .map_err", "open_cf_descriptors(&Options::default(), path, column_family_descriptors(resources))\n        .map_err", "fn open_native("),
+        ("definitions.rs", "open_cf_descriptors(&options, path, descriptors)", "open_cf_descriptors(&Options::default(), path, descriptors)", "fn open_unfinished("),
         ("write.rs", ".delete_cf(&handle", ".delete_range_cf(&handle", "delete_range"),
         ("maintenance.rs", "self.inner\n            .property_int_value_cf(&handle, engine.as_c_str())", "self.inner\n            .delete_cf(&handle, engine.as_c_str())", "maintenance.rs: native `delete_cf`"),
         ("write.rs", ".delete_cf(&handle", ".merge_cf(&handle", "merge"),
@@ -1869,7 +1893,9 @@ fn production_text_refuses_a_test_only_field_it_cannot_delimit() {
 
 /// The only functions that may classify an engine status without recording it on a latch: they
 /// run where no open store is kept. Each entry is the file, the function and how many uses it has.
-const UNRECORDED_STATUSES: [(&str, &str, usize); 6] = [
+const UNRECORDED_STATUSES: [(&str, &str, usize); 8] = [
+    ("bulk.rs", "fn create(", 1),
+    ("bulk.rs", "fn reopen(", 1),
     ("checks.rs", "fn refusal_of(", 1),
     ("definitions.rs", "fn create_reserved_around(", 1),
     ("definitions.rs", "fn open_native(", 2),

@@ -145,12 +145,25 @@ Type names are as written in the source; a generic argument list is ignored when
 | `SelectedLocalRead` | alias | `RocksLocalRead` |
 | `SelectedLocalTraversal` | alias | `RocksBorrowingTraversal` |
 | `SelectedOwnedTraversal` | alias | `RocksTraversal` |
+| `SelectedBulkStore` | alias | `RocksBulkStore` |
 | `SelectedInitializationSession::begin` | inherent | `RocksInitializationSession` |
 | `SelectedSnapshot::validate_family` | inherent | `RocksSnapshot` |
 | `SelectedSnapshot::into_txn` | inherent | `RocksSnapshot` |
 | `SelectedSnapshot::new` | inherent | `RocksSnapshot` |
 | `SelectedLocalRead::borrowing_traversal` | inherent | `RocksLocalRead` |
 | `SelectedLocalTraversal::next_decoded` | inherent | `RocksBorrowingTraversal` |
+| `SelectedBulkStore::new` | inherent | `RocksBulkStore` |
+| `SelectedBulkStore::create` | inherent | `RocksBulkStore` |
+| `SelectedBulkStore::reopen` | inherent | `RocksBulkStore` |
+| `SelectedBulkStore::owner` | inherent | `RocksBulkStore` |
+| `SelectedBulkStore::writer` | inherent | `RocksBulkStore` |
+| `SelectedBulkStore::check_parts` | inherent | `RocksBulkStore` |
+| `SelectedBulkStore::ingest` | inherent | `RocksBulkStore` |
+| `SelectedBulkStore::family_digest` | inherent | `RocksBulkStore` |
+| `SelectedBulkStore::verify` | inherent | `RocksBulkStore` |
+| `SelectedBulkStore::drop_marker` | inherent | `RocksBulkStore` |
+| `SelectedBulkStore::close` | inherent | `RocksBulkStore` |
+| `SelectedBulkStore::release` | inherent | `RocksBulkStore` |
 
 The inherent rows are the duck-typed surface: ordinary code calls these methods on a `Selected*`
 type without a trait naming them, so the compiler would only report a change once a backend stopped

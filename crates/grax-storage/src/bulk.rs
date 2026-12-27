@@ -1,0 +1,288 @@
+//! A bulk load into a new database. Rows go into sorted table files which the engine takes over
+//! whole; until the last step the store carries a marker that keeps every open from accepting it.
+
+use std::path::{Path, PathBuf};
+
+use grax_core::DatabaseId;
+
+use crate::db::{random_u128, resolve_for_create, store_options, write_fresh_meta};
+use crate::kv::{
+    family::CfId,
+    lifecycle::{flush_parent, DatabaseLifecycle, OwnedFolder, SelectedDatabaseLifecycle},
+    owner::{InitializationSession, SelectedInitializationSession},
+    FamilyPart, FamilyWriter, SelectedBulkStore,
+};
+use crate::lock::{DatabaseAdmission, PathLock};
+use crate::{MemoryConfig, RecoveryConfig, StorageError};
+
+/// The `meta` counters of the loaded database.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BulkCounters {
+    pub next_node: u64,
+    pub next_edge: u64,
+    pub next_label: u64,
+    pub next_reltype: u64,
+    pub next_propkey: u64,
+    pub next_index: u64,
+    pub next_index_job: u64,
+    pub node_count: u64,
+    pub edge_count: u64,
+    pub edges_created: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct BulkReport {
+    /// The work folder, if it could not be removed after the database was complete.
+    pub work_folder_left: Option<PathBuf>,
+}
+
+/// The places of a load where a test may act, or fail the load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BulkStep {
+    BeforeReserve,
+    Reserved,
+    Created,
+    WorkFolderMade,
+    BeforeIngest,
+    FamilyIngested,
+    BeforeMeta,
+    AfterMeta,
+    BeforeClose,
+    AfterClose,
+    BeforeVerify,
+    AfterVerify,
+    BeforeDrop,
+    AfterDrop,
+    BeforeFinalClose,
+    AfterFinalClose,
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+impl BulkStep {
+    /// Every step, in the order a load reaches them.
+    pub const ALL: [Self; 16] = [
+        Self::BeforeReserve,
+        Self::Reserved,
+        Self::Created,
+        Self::WorkFolderMade,
+        Self::BeforeIngest,
+        Self::FamilyIngested,
+        Self::BeforeMeta,
+        Self::AfterMeta,
+        Self::BeforeClose,
+        Self::AfterClose,
+        Self::BeforeVerify,
+        Self::AfterVerify,
+        Self::BeforeDrop,
+        Self::AfterDrop,
+        Self::BeforeFinalClose,
+        Self::AfterFinalClose,
+    ];
+}
+
+/// Called with each step and the database folder.
+pub type BulkHook = Box<dyn FnMut(BulkStep, &Path) -> Result<(), StorageError>>;
+
+/// A load into a database that does not exist yet. Dropped before [`BulkLoad::finish`] reaches
+/// the removal of the marker, it removes the folders it made, as long as they are still those.
+pub struct BulkLoad {
+    store: SelectedBulkStore,
+    id: u128,
+    folder: Option<OwnedFolder>,
+    work: Option<OwnedFolder>,
+    path: PathBuf,
+    hook: Option<BulkHook>,
+    /// Set once the marker may be gone: from then on the database folder is never removed.
+    publishing: bool,
+    /// Held to the end, after the engine is released.
+    _path_lock: PathLock,
+}
+
+impl BulkLoad {
+    /// Claims `path`, which must not exist, and makes the marked store and the work folder
+    /// `<path>.import-tmp`.
+    pub fn begin(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        Self::begin_hooked(path.as_ref(), None, |_| {})
+    }
+
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn begin_for_test(
+        path: impl AsRef<Path>,
+        hook: BulkHook,
+        settings: crate::kv::BulkEngineSettings,
+    ) -> Result<Self, StorageError> {
+        Self::begin_hooked(path.as_ref(), Some(hook), |store| {
+            store.set_test_settings(settings)
+        })
+    }
+
+    fn begin_hooked(
+        path: &Path,
+        mut hook: Option<BulkHook>,
+        prepare: impl FnOnce(&mut SelectedBulkStore),
+    ) -> Result<Self, StorageError> {
+        let options = store_options(&MemoryConfig::default(), &RecoveryConfig::default())?;
+        let admission = DatabaseAdmission::acquire(resolve_for_create(path)?)?;
+        SelectedDatabaseLifecycle::validate_create(admission.target())?;
+        let path = admission.target().lock_identity().to_path_buf();
+        let id = random_u128()?;
+        at(&mut hook, BulkStep::BeforeReserve, &path)?;
+        let folder = OwnedFolder::create(&path)?;
+        let mut store = SelectedBulkStore::new(folder.path(), &options);
+        prepare(&mut store);
+        let mut load = Self {
+            store,
+            id,
+            folder: Some(folder),
+            work: None,
+            path,
+            hook,
+            publishing: false,
+            _path_lock: admission.into_path_lock(),
+        };
+        match load.prepare_folders() {
+            Ok(()) => Ok(load),
+            Err(error) => Err(load.failed(error)),
+        }
+    }
+
+    fn prepare_folders(&mut self) -> Result<(), StorageError> {
+        flush_parent(&self.path)?;
+        self.at(BulkStep::Reserved)?;
+        self.store.create()?;
+        self.at(BulkStep::Created)?;
+        let mut work = self.path.clone().into_os_string();
+        work.push(".import-tmp");
+        self.work = Some(OwnedFolder::create(Path::new(&work))?);
+        self.at(BulkStep::WorkFolderMade)
+    }
+
+    /// A writer for one stretch of `family`'s keys. Writers may run on different threads.
+    #[cfg_attr(
+        not(any(test, feature = "fault-injection")),
+        expect(dead_code, reason = "the row builders are not written yet")
+    )]
+    pub(crate) fn writer(&self, family: CfId) -> Result<FamilyWriter<'_>, StorageError> {
+        if family == CfId::Meta {
+            return Err(StorageError::InvalidArgument {
+                reason: "meta is written from the counters",
+            });
+        }
+        let work = self.work.as_ref().map(OwnedFolder::path);
+        let work = work.ok_or_else(|| StorageError::Io("no work folder".to_owned()))?;
+        self.store.writer(family, self.id, work)
+    }
+
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn writer_for_test(&self, family: &str) -> Result<FamilyWriter<'_>, StorageError> {
+        let found = CfId::ALL
+            .into_iter()
+            .find(|id| id.descriptor().name == family)
+            .ok_or(StorageError::InvalidArgument {
+                reason: "no such family",
+            })?;
+        self.writer(found)
+    }
+
+    /// Takes the parts into the store, writes `meta`, verifies everything after a reopen and
+    /// removes the marker. The parts of one family must be given in key order.
+    pub fn finish(
+        mut self,
+        parts: Vec<FamilyPart>,
+        counters: BulkCounters,
+    ) -> Result<BulkReport, StorageError> {
+        match self.publish(&parts, &counters) {
+            Ok(report) => Ok(report),
+            Err(error) => Err(self.failed(error)),
+        }
+    }
+
+    fn publish(
+        &mut self,
+        parts: &[FamilyPart],
+        counters: &BulkCounters,
+    ) -> Result<BulkReport, StorageError> {
+        SelectedBulkStore::check_parts(self.id, parts)?;
+        self.at(BulkStep::BeforeIngest)?;
+        for family in CfId::ALL {
+            if parts.iter().any(|part| part.family == family) {
+                self.store.ingest(family, parts)?;
+                self.at(BulkStep::FamilyIngested)?;
+            }
+        }
+        self.at(BulkStep::BeforeMeta)?;
+        let session = SelectedInitializationSession::begin(self.store.owner()?)?;
+        write_fresh_meta(&session, DatabaseId(random_u128()?), 1, counters)?;
+        session.commit()?;
+        let meta = self.store.family_digest(CfId::Meta)?;
+        self.at(BulkStep::AfterMeta)?;
+        self.at(BulkStep::BeforeClose)?;
+        self.store.close()?;
+        self.at(BulkStep::AfterClose)?;
+        self.verify_folder()?;
+        self.store.reopen()?;
+        self.at(BulkStep::BeforeVerify)?;
+        self.store.verify(parts, meta)?;
+        self.at(BulkStep::AfterVerify)?;
+        self.at(BulkStep::BeforeDrop)?;
+        self.verify_folder()?;
+        self.publishing = true;
+        self.store.drop_marker()?;
+        self.at(BulkStep::AfterDrop)?;
+        self.at(BulkStep::BeforeFinalClose)?;
+        self.store.close()?;
+        self.at(BulkStep::AfterFinalClose)?;
+        let work_folder_left = self
+            .work
+            .take()
+            .and_then(|work| work.remove().err().map(|_| work.path().to_path_buf()));
+        Ok(BulkReport { work_folder_left })
+    }
+
+    fn verify_folder(&self) -> Result<(), StorageError> {
+        self.folder.as_ref().map_or(Ok(()), OwnedFolder::verify)
+    }
+
+    /// Gives the load up: says what is left, and before publication removes what it owns.
+    fn failed(&mut self, error: StorageError) -> StorageError {
+        if self.publishing {
+            return StorageError::Io(format!(
+                "the load failed while publishing {}: open it; if it opens, it is complete: {error}",
+                self.path.display()
+            ));
+        }
+        let left = self.abandon();
+        if left.is_empty() {
+            error
+        } else {
+            StorageError::Io(format!("{error}; left in place: {}", left.join(", ")))
+        }
+    }
+
+    /// Releases the engine and removes the folders that can still be verified.
+    fn abandon(&mut self) -> Vec<String> {
+        self.store.release();
+        [self.work.take(), self.folder.take()]
+            .into_iter()
+            .flatten()
+            .filter(|folder| folder.remove().is_err())
+            .map(|folder| folder.path().display().to_string())
+            .collect()
+    }
+
+    fn at(&mut self, step: BulkStep) -> Result<(), StorageError> {
+        at(&mut self.hook, step, &self.path)
+    }
+}
+
+fn at(hook: &mut Option<BulkHook>, step: BulkStep, path: &Path) -> Result<(), StorageError> {
+    hook.as_mut().map_or(Ok(()), |hook| hook(step, path))
+}
+
+impl Drop for BulkLoad {
+    fn drop(&mut self) {
+        if !self.publishing {
+            self.abandon();
+        }
+    }
+}

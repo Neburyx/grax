@@ -411,6 +411,30 @@ fn limit_compaction(options: &mut Options, resources: &StoreResources) {
     }
 }
 
+/// The extra family a store holds while it is being filled. A normal open takes only the exact
+/// family set, so it refuses the store until this family is dropped.
+pub(super) const UNFINISHED_FAMILY: &str = "import_unfinished";
+
+/// Opens a store that holds [`UNFINISHED_FAMILY`], or with `create` makes one in an empty
+/// directory, the marker before the Grax families. Every other option is that of a normal open.
+pub(super) fn open_unfinished(
+    path: &Path,
+    wal_flush_trigger_bytes: u64,
+    resources: &StoreResources,
+    create: bool,
+    adjust: impl FnOnce(&mut Options),
+) -> Result<NativeDb, rocksdb::Error> {
+    let mut options = recovery_options(wal_flush_trigger_bytes, resources)?;
+    options.create_if_missing(create);
+    options.create_missing_column_families(create);
+    options.set_error_if_exists(create);
+    adjust(&mut options);
+    let mut descriptors = column_family_descriptors(resources);
+    let marker = resources.family_options(None);
+    descriptors.insert(1, ColumnFamilyDescriptor::new(UNFINISHED_FAMILY, marker));
+    NativeDb::open_cf_descriptors(&options, path, descriptors)
+}
+
 /// Creating open for a path that must not hold a store: the engine itself refuses an existing one.
 pub(super) fn create_native(
     path: &Path,

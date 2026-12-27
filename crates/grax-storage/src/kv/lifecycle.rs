@@ -362,6 +362,51 @@ pub struct OwnedDirectoryTarget {
     registration: Option<PathLock>,
 }
 
+/// A directory made by an exclusive create and pinned, so that a later removal takes only that
+/// directory and never one that replaced it.
+pub(crate) struct OwnedFolder {
+    path: PathBuf,
+    identity: DirectoryIdentity,
+    pin: DirectoryPin,
+}
+
+impl OwnedFolder {
+    /// Fails if anything is at `path`. A directory that cannot be pinned is left in place.
+    pub(crate) fn create(path: &Path) -> Result<Self, StorageError> {
+        std::fs::create_dir(path).map_err(|error| {
+            StorageError::Io(format!("cannot create {}: {error}", path.display()))
+        })?;
+        let (pin, identity) = open_directory_pin(path)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            identity,
+            pin,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether the path still names the directory that was made.
+    pub(crate) fn verify(&self) -> Result<(), StorageError> {
+        self.pin.verify(self.identity)?;
+        if opened_directory_identity(&self.path)? != self.identity {
+            return Err(StorageError::Io(format!(
+                "directory was replaced: {}",
+                self.path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Removes the directory and what it holds, only while it can be verified.
+    pub(crate) fn remove(&self) -> Result<(), StorageError> {
+        self.verify()?;
+        remove_owned_directory_in_place(&self.path, self.identity, &mut |_| Ok(()))
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct DirectoryIdentity {
     volume: u64,

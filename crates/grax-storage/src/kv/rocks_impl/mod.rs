@@ -5,6 +5,7 @@
 #[cfg(test)]
 mod auto_traits;
 mod batch;
+mod bulk;
 mod checkpoint;
 mod checks;
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
@@ -61,6 +62,10 @@ use super::{
     owner::InitializationSession,
 };
 pub(crate) use batch::RocksMutationBatch;
+#[cfg(any(test, feature = "fault-injection"))]
+pub use bulk::BulkEngineSettings;
+pub(crate) use bulk::RocksBulkStore;
+pub use bulk::{FamilyPart, FamilyWriter};
 use definitions::{column_family_name, NativeDb, NativeTxn};
 use lease::LeaseRegistry;
 pub(crate) use lifecycle::RocksDatabaseLifecycle;

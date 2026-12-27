@@ -283,12 +283,12 @@ fn an_import_cancelled_at_work_says_so_and_leaves_no_folder() {
 fn the_memory_is_planned_within_what_there_is() {
     let piece = 4 << 20;
     for (memory, threads) in [
-        (96 << 20, 12),
+        (128 << 20, 12),
         (1 << 30, 12),
         (6 << 30, 12),
         (512_usize << 30, 64),
     ] {
-        let plan = Plan::new(memory, threads, piece).unwrap();
+        let plan = Plan::new(memory, threads, piece, 3).unwrap();
         assert!(plan.bytes() <= memory, "{plan:?}");
         assert!((1..=threads).contains(&plan.threads));
         assert!(plan.writers.all().iter().all(|w| WRITER.contains(w)));
@@ -296,7 +296,57 @@ fn the_memory_is_planned_within_what_there_is() {
         let sorts: usize = plan.writers.all().iter().sum();
         assert!(plan.threads == 1 || sorts >= 7 * WANTED_WRITER, "{plan:?}");
     }
-    assert_eq!(Plan::new(6 << 30, 12, piece).unwrap().threads, 12);
-    let error = Plan::new(64 << 20, 1, piece).unwrap_err().to_string();
+    assert_eq!(Plan::new(6 << 30, 12, piece, 3).unwrap().threads, 12);
+    let error = Plan::new(64 << 20, 1, piece, 3).unwrap_err().to_string();
     assert!(error.contains("has 67108864"), "{error}");
+}
+
+/// The first long number of a refusal.
+fn named(error: LoadError) -> usize {
+    let error = error.to_string();
+    let number = error.split(' ').find_map(|word| {
+        let number: usize = word.parse().ok()?;
+        (number > 10_000_000).then_some(number)
+    });
+    number.unwrap_or_else(|| panic!("{error}"))
+}
+
+#[test]
+fn the_memory_a_refusal_names_is_enough() {
+    for (piece, sources) in [(4 << 20, 0), (4 << 20, 40), (16 << 20, 3), (200 << 20, 1)] {
+        for had in [0, 64 << 20] {
+            let least = named(Plan::new(had, 8, piece, sources).unwrap_err());
+            let plan = Plan::new(least, 8, piece, sources).unwrap();
+            assert!(plan.bytes() <= least, "{plan:?}");
+            assert!(Plan::new(least - (1 << 20), 8, piece, sources).is_err());
+        }
+    }
+    let plan = Plan::new(usize::MAX, usize::MAX, 4 << 20, 1).unwrap();
+    assert_eq!(plan.threads, MAX_THREADS);
+    assert!(Plan::new(usize::MAX, 1, usize::MAX, 1).is_err());
+    assert_eq!(
+        Plan::new(1 << 30, usize::MAX, 4 << 20, 1).unwrap().threads,
+        3
+    );
+}
+
+#[test]
+fn too_many_relationships_for_the_joins_say_what_memory_would_do() {
+    let cancel = CancellationToken::new();
+    let settings = Settings {
+        memory: 128 << 20,
+        threads: 8,
+        folder: std::path::Path::new("unused"),
+        cancel: &cancel,
+        at_join: None,
+    };
+    let plan = Plan::new(settings.memory, settings.threads, 4 << 20, 1).unwrap();
+    let edges = 10_000_000_000;
+    assert!(join_room(&plan, 4_000_000_000, &settings).is_ok());
+    let memory = named(join_room(&plan, edges, &settings).unwrap_err());
+    let more = Plan::new(memory, settings.threads, 4 << 20, 1).unwrap();
+    let settings = Settings { memory, ..settings };
+    join_room(&more, edges, &settings).unwrap();
+    let error = join_room(&more, 100_000_000_000, &settings).unwrap_err();
+    assert!(error.to_string().contains("more than the"), "{error}");
 }

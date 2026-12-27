@@ -9,7 +9,12 @@ use grax_wire::{convert_value, EntityNameResolver, WireCell, WireError, MAX_VALU
 
 use super::names::MAX_NAME_BYTES;
 use super::{LoadError, Names};
+use crate::source::{CELL_BYTES, ROW_BYTES};
 use crate::{Error, Piece, Reason};
+
+// What a piece is cut by covers what is kept for each of its lines and cells.
+const _: () = assert!(size_of::<(usize, Value)>() + size_of::<usize>() <= CELL_BYTES);
+const _: () = assert!(size_of::<(usize, Value)>() + size_of::<usize>() + 88 <= ROW_BYTES);
 
 /// What an import refuses to go over.
 #[derive(Clone, Copy)]
@@ -29,13 +34,10 @@ impl Default for Limits {
     }
 }
 
-/// The multiple of a piece's size that the buffers for its rows may stay at.
-const KEPT: usize = 16;
-
-/// Whether buffers holding `held` bytes are far larger than a piece of `piece_bytes` usually
-/// makes them.
-pub(super) fn oversized(held: usize, piece_bytes: usize) -> bool {
-    held > KEPT * piece_bytes.max(1 << 16)
+/// Gives `buffer`, which is empty, room for `wanted` items and no more.
+pub(super) fn sized<T>(buffer: &mut Vec<T>, wanted: usize) {
+    buffer.shrink_to(wanted);
+    buffer.reserve_exact(wanted);
 }
 
 /// The ids of a piece's names.

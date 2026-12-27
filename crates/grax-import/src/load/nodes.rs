@@ -11,12 +11,11 @@ use grax_wire::{WireCell, WireNode};
 
 use super::flow::{Flow, Job};
 use super::indexes::{self, IndexName};
-use super::rows::{
-    may_be_too_large, oversized, refusal, refusal_in, wire_props, Limits, PieceNames,
-};
+use super::rows::{may_be_too_large, refusal, refusal_in, sized, wire_props, Limits, PieceNames};
 use super::stage::{self, Work, Worker};
 use super::{LoadError, Names, SinkError};
 use crate::places::Places;
+use crate::source::parsed_bytes;
 use crate::{Parser, Reason, Row, Source, SpaceId};
 
 /// Takes what a thread finds beside the node records. Each thread has its own.
@@ -136,7 +135,7 @@ impl<S: NodeSink> Worker for NodeWorker<S> {
             sink: &mut self.sink,
         };
         let written = self.parsed.write(flow, job, into);
-        if oversized(self.parsed.held(), job.options.piece_bytes) {
+        if self.parsed.held() > parsed_bytes(job.options.piece_bytes) {
             self.parsed = Parsed::default();
             self.parser = Parser::default();
         }
@@ -196,6 +195,12 @@ impl Parsed {
         self.props.clear();
         self.taken.clear();
         self.names.clear(job.header.properties().len());
+        let (lines, cells) = (job.piece.rows() as usize, job.piece.cells());
+        self.ids.shrink_to(job.piece.buf.len());
+        self.ids.reserve_exact(job.piece.buf.len());
+        sized(&mut self.rows, lines);
+        sized(&mut self.labels, lines + cells);
+        sized(&mut self.props, lines + cells);
         let group = job.header.group_labels();
         let mut group_bytes = 0;
         let mut rows = parser.rows(&job.header, job.options, &job.piece);
@@ -232,6 +237,10 @@ impl Parsed {
                 if self.taken[place] < number {
                     self.taken[place] = number;
                     self.labels.push(place);
+                }
+                // More than a node can hold, and held no further.
+                if self.labels.len() - first_label > record / 2 {
+                    return Some(refusal(&job.piece, line, Reason::NodeTooLarge));
                 }
             }
             let first_prop = self.props.len();
@@ -443,6 +452,65 @@ mod tests {
         worker.end(true);
         drop(load);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_row_of_more_list_elements_than_a_record_holds_is_refused_by_line_and_column() {
+        let most = grax_wire::MAX_VALUE_BYTES / 2;
+        for (elements, refused) in [(most / 2, false), (most / 2 + 1, true)] {
+            let list = vec!["1"; elements].join(";");
+            let text = format!("a:int[],b:int[]\n{list},{list}\n");
+            let files = vec![(Path::new("a").into(), Cursor::new(text.into_bytes()))];
+            let kind = GroupKind::Nodes { labels: Vec::new() };
+            let options = Options::default();
+            let mut source = Source::new(files, kind, options, &mut Spaces::default()).unwrap();
+            let mut piece = Piece::default();
+            assert!(source.next_piece(&mut piece).unwrap());
+            let mut parser = Parser::default();
+            let mut rows = parser.rows(source.header(), options, &piece);
+            let error = rows.next().unwrap().err();
+            assert_eq!(error.is_some(), refused);
+            if let Some(error) = error {
+                assert!(matches!(error.reason, Reason::ListsTooLong));
+                assert_eq!((error.line, error.column.as_deref()), (2, Some("b:int[]")));
+            }
+        }
+    }
+
+    #[test]
+    fn the_parsed_rows_of_short_lines_stay_within_their_bound() {
+        for (header, row) in [
+            ("n:int", "1"),
+            ("a:int[],:LABEL", "1;1,a;b"),
+            ("a,b,c,d", ",,,"),
+        ] {
+            let rows = 300_000;
+            let text = format!("{header}\n{}", format!("{row}\n").repeat(rows));
+            let files = vec![(Path::new("a").into(), Cursor::new(text.into_bytes()))];
+            let kind = GroupKind::Nodes { labels: Vec::new() };
+            let options = Options::default();
+            let mut source = Source::new(files, kind, options, &mut Spaces::default()).unwrap();
+            let (mut parser, mut parsed) = (Parser::default(), Parsed::default());
+            let (mut read, mut pieces) = (0, 0);
+            let mut piece = Piece::default();
+            while source.next_piece(&mut piece).unwrap() {
+                let job = Job {
+                    number: pieces,
+                    first_id: read,
+                    header: Arc::clone(source.header()),
+                    options,
+                    piece: std::mem::take(&mut piece),
+                };
+                assert!(parsed.read(&mut parser, &job, usize::MAX).is_none());
+                let (held, bound) = (parsed.held(), parsed_bytes(options.piece_bytes));
+                assert!(held <= bound, "{header}: {held} of {bound}");
+                assert_eq!(parsed.rows.len() as u64, job.piece.rows(), "{header}");
+                read += job.piece.rows();
+                pieces += 1;
+                piece = job.piece;
+            }
+            assert_eq!(read, rows as u64, "{header}");
+        }
     }
 
     struct Nothing;

@@ -19,15 +19,16 @@ use crate::lowest::REPORTED_JOIN_ERRORS;
 use crate::runs::{EdgeRuns, EdgeSorts, EndRuns, EndSorts, Making, NodeRuns, NodeSorts};
 use crate::runs::{SortedEnds, Writers};
 use crate::sort::{Budget, Grant, SortError, SortFolder, Sorted};
+use crate::source::{parsed_bytes, HEAD_BYTES};
 use crate::threads::each_on_a_thread_or_stop;
 use crate::{Source, Spaces};
 
-/// What a thread of a stage holds beside the text of its pieces: its table and parsed rows.
+/// What a thread of a stage holds beside the text and parsed rows of its pieces: its table.
 const THREAD_BYTES: usize = 48 << 20;
 /// The pieces in flight for each thread.
 const PIECES: usize = 2;
-/// A piece's text and what is parsed from it, as a multiple of its text.
-const PIECE_WEIGHT: usize = 4;
+/// No machine gets more, however many are asked for.
+const MAX_THREADS: usize = 1024;
 /// The least and most one writer of a sort holds.
 const WRITER: std::ops::RangeInclusive<usize> = 1 << 20..=512 << 20;
 /// The least and most the buffers of one join's ranges get.
@@ -63,33 +64,47 @@ struct Plan {
 }
 
 impl Plan {
-    /// As many threads as `memory` has room for, up to `threads`.
-    fn new(memory: usize, threads: usize, piece_bytes: usize) -> Result<Self, LoadError> {
+    /// As many threads as `memory` has room for, up to `threads`, beside what `sources` hold
+    /// before their turn.
+    fn new(
+        memory: usize,
+        threads: usize,
+        piece_bytes: usize,
+        sources: usize,
+    ) -> Result<Self, LoadError> {
         let sorts = SHARES.all().len();
         let thread = piece_bytes
-            .saturating_mul(PIECES * PIECE_WEIGHT)
-            .saturating_add(THREAD_BYTES);
+            .checked_mul(PIECES)
+            .and_then(|text| text.checked_add(parsed_bytes(piece_bytes)))
+            .and_then(|bytes| bytes.checked_add(THREAD_BYTES));
+        let heads = sources.checked_mul(HEAD_BYTES);
+        // The bytes of a stage, of the joins and of everything.
         let need = |threads: usize, writer: usize| {
-            let stage = thread.saturating_mul(threads);
-            let join = (memory / 16).clamp(
-                threads.saturating_mul(*JOIN_BYTES.start()),
-                threads.saturating_mul(*JOIN_BYTES.end()),
-            );
-            let writers = threads.saturating_mul(sorts * writer);
-            (
-                stage,
-                join,
-                stage.saturating_add(join).saturating_add(writers),
-            )
+            let stage = thread?.checked_mul(threads)?.checked_add(heads?)?;
+            let least = threads.checked_mul(*JOIN_BYTES.start())?;
+            let most = threads.checked_mul(*JOIN_BYTES.end())?;
+            let join = (memory / 16).clamp(least, most);
+            let writers = threads.checked_mul(sorts * writer)?;
+            Some((stage, join, stage.checked_add(join)?.checked_add(writers)?))
         };
-        let mut counts = (1..=threads.max(1)).rev();
-        let wanted = counts.find(|&n| need(n, WANTED_WRITER).2 <= memory);
-        let least = need(1, *WRITER.start()).2;
-        let Some(threads) = wanted.or((least <= memory).then_some(1)) else {
-            let what = format!("the import needs {least} bytes of memory and has {memory}");
+        let fits = |&(_, _, all): &(usize, usize, usize)| all <= memory;
+        let affordable = (memory / THREAD_BYTES).clamp(1, MAX_THREADS);
+        let mut counts = (1..=threads.clamp(1, affordable)).rev();
+        let wanted = counts.find(|&n| need(n, WANTED_WRITER).filter(fits).is_some());
+        let threads = wanted.unwrap_or(1);
+        let found = need(threads, *WRITER.start()).filter(fits);
+        let Some((stage_bytes, join_bytes, needed)) = found else {
+            // The joins' part grows with the memory, so the least is more than what one
+            // thread needs beside it.
+            let beside = need(1, *WRITER.start()).map(|(_, join, all)| all - join);
+            let least = beside.and_then(|beside| {
+                let join = beside.div_ceil(15);
+                beside.checked_add(join.clamp(*JOIN_BYTES.start(), *JOIN_BYTES.end()))
+            });
+            let least = least.map_or_else(|| "more".to_owned(), |least| format!("{least} bytes"));
+            let what = format!("the import needs {least} of memory and has {memory} bytes");
             return Err(LoadError::Sink(what.into()));
         };
-        let (stage_bytes, join_bytes, needed) = need(threads, *WRITER.start());
         // Beside the least, for each thread.
         let spare = (memory - needed) / threads;
         let total: usize = SHARES.all().iter().sum();
@@ -177,7 +192,12 @@ fn stages<R: Read>(
 ) -> Result<Resolved, LoadError> {
     let sources = nodes.iter().chain(&relationships);
     let piece_bytes = sources.map(|source| source.options().piece_bytes).max();
-    let plan = Plan::new(settings.memory, settings.threads, piece_bytes.unwrap_or(0))?;
+    let plan = Plan::new(
+        settings.memory,
+        settings.threads,
+        piece_bytes.unwrap_or(0),
+        nodes.len() + relationships.len(),
+    )?;
     let budget = Budget::new(settings.memory);
     let reserved = budget.reserve(plan.bytes(), settings.cancel);
     let mut grant = reserved.map_err(sort_error)?;
@@ -210,6 +230,7 @@ fn stages<R: Read>(
     let mut passes = node_runs.passes;
     passes.extend(edge_runs.passes);
     let edges = relationships.places.count();
+    join_room(&plan, edges, settings)?;
     let cut = Cut::plan(edges, EDGE_RANGE, plan.threads, plan.join_bytes)?;
     let sorts = [&node_runs.ids, &edge_runs.starts, &edge_runs.ends];
     let cuts = cuts(sorts, RANGES * plan.threads);
@@ -271,6 +292,30 @@ fn stages<R: Read>(
         ranges,
         memory: grant,
     })
+}
+
+/// Refuses more edges than the joins' buffers have room for, saying what would do.
+fn join_room(plan: &Plan, edges: u64, settings: &Settings<'_>) -> Result<(), LoadError> {
+    let least = Cut::least_bytes(edges, EDGE_RANGE, 1);
+    if least.saturating_mul(plan.threads as u128) <= plan.join_bytes as u128 {
+        return Ok(());
+    }
+    let most = *JOIN_BYTES.end() as u128;
+    let what = if least <= most {
+        // A sixteenth of the memory goes to the joins, however many threads it then has room for.
+        let threads = settings.threads.clamp(1, MAX_THREADS);
+        let memory = 16 * least * threads as u128;
+        format!(
+            "{edges} relationships need {memory} bytes of memory for {threads} threads, and \
+             there are {}",
+            settings.memory
+        )
+    } else {
+        let ranges = most / Cut::least_bytes(1, EDGE_RANGE, 1);
+        let possible = ranges * u128::from(EDGE_RANGE);
+        format!("{edges} relationships are more than the {possible} an import can join")
+    };
+    Err(LoadError::Sink(what.into()))
 }
 
 /// The keys that cut the node ids and both ends alike, so that a range of each is small.

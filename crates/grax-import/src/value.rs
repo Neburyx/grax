@@ -79,14 +79,36 @@ impl Scalar {
         }
     }
 
-    pub(crate) fn parse_array(self, text: &str, delimiter: u8) -> Result<Value, Reason> {
-        let elements = text.split(char::from(delimiter)).map(|element| {
-            if element.is_empty() {
+    /// Refused at the element after the first `room`.
+    pub(crate) fn parse_array(
+        self,
+        text: &str,
+        delimiter: u8,
+        room: usize,
+    ) -> Result<Value, Reason> {
+        let elements = text.split(char::from(delimiter)).enumerate();
+        let elements = elements.map(|(at, element)| {
+            if at == room {
+                Err(Reason::ListsTooLong)
+            } else if element.is_empty() {
                 Err(Reason::EmptyElement)
             } else {
                 self.parse(element)
             }
         });
         elements.collect::<Result<_, _>>().map(Value::List)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_list_is_refused_at_the_element_there_is_no_room_for() {
+        let list = Scalar::Int.parse_array("1;2;3", b';', 3).unwrap();
+        assert!(matches!(list, Value::List(items) if items.len() == 3));
+        let refused = Scalar::Int.parse_array("1;2;3;x", b';', 3);
+        assert!(matches!(refused, Err(Reason::ListsTooLong)));
     }
 }

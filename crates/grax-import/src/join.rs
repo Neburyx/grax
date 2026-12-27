@@ -85,6 +85,13 @@ impl Cut {
     /// The cut for `edges` edges when `joins` joins run at once and their buffers may take
     /// `bytes` together. A join holds, for each range of edge ids, a buffer and what says where
     /// it is.
+    /// The least `joins` joins of `edges` edges can have their buffers in.
+    pub(crate) fn least_bytes(edges: u64, edge_range: u64, joins: usize) -> u128 {
+        let ranges = edges.div_ceil(edge_range.max(1)).max(1);
+        let each = (MIN_CHUNK + size_of::<Vec<u8>>()) as u128;
+        u128::from(ranges) * joins.max(1) as u128 * each
+    }
+
     pub(crate) fn plan(
         edges: u64,
         edge_range: u64,
@@ -101,7 +108,7 @@ impl Cut {
         let each = (bytes as u128 / buffers).saturating_sub(held as u128);
         let each = each.min(MAX_CHUNK as u128) as usize;
         if each < MIN_CHUNK {
-            let needed = buffers * (MIN_CHUNK + held) as u128;
+            let needed = Self::least_bytes(edges, edge_range, joins);
             let what = format!("the joins need {needed} bytes of memory and have {bytes}");
             return Err(LoadError::Sink(what.into()));
         }

@@ -10,6 +10,10 @@ use crate::{
     Error, GroupKind, Header, Options, Piece, Reason, SpaceId, MAX_ID_BYTES, MAX_LINE_BYTES,
 };
 
+/// No node or relationship holds more list elements than this: each takes two bytes at least,
+/// stored or in an answer.
+const MAX_ELEMENTS: usize = grax_wire::MAX_VALUE_BYTES / 2;
+
 pub enum Row<'a> {
     Node(NodeRow<'a>),
     Relationship(RelationshipRow<'a>),
@@ -170,6 +174,7 @@ fn read<'a>(
     let mut start = None;
     let mut end = None;
     let mut rel_type = None;
+    let mut room = MAX_ELEMENTS;
     for (index, column) in header.columns.iter().enumerate() {
         let at = |reason| (Some(index), reason);
         let (cell, quoted) = parser.fields.get(text, index);
@@ -206,11 +211,15 @@ fn read<'a>(
                 array,
             } if present => {
                 let value = if array {
-                    scalar.parse_array(cell, options.array_delimiter)
+                    scalar.parse_array(cell, options.array_delimiter, room)
                 } else {
                     scalar.parse(cell)
                 };
-                parser.properties.push((property, value.map_err(at)?));
+                let value = value.map_err(at)?;
+                if let Value::List(items) = &value {
+                    room -= items.len();
+                }
+                parser.properties.push((property, value));
             }
             _ => {}
         }

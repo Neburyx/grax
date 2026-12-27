@@ -48,6 +48,8 @@ pub enum Reason {
     NoHeader,
     #[error("the line is longer than 8 MiB")]
     LineTooLong,
+    #[error("the row's lists have more elements than 1 MiB holds")]
+    ListsTooLong,
     #[error("the header line is longer than 1 MiB")]
     HeaderTooLong,
     #[error("the piece size is zero")]

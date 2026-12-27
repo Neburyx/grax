@@ -9,10 +9,11 @@ use grax_storage::largest_edge_record_bytes;
 use grax_wire::{WireCell, WireEdge};
 
 use super::flow::{Flow, Job};
-use super::rows::{may_be_too_large, oversized, refusal, wire_props, PieceNames};
+use super::rows::{may_be_too_large, refusal, sized, wire_props, PieceNames};
 use super::stage::{self, Work, Worker};
 use super::{LoadError, Names, Nodes, SinkError};
 use crate::places::Places;
+use crate::source::parsed_bytes;
 use crate::{Parser, Reason, Row, Source, SpaceId};
 
 /// Takes the relationships. Each thread has its own.
@@ -111,7 +112,7 @@ impl<S: RelationshipSink> Worker for RelationshipWorker<S> {
         let handed = self
             .parsed
             .hand_over(flow, job, self.record, &mut self.sink, whole);
-        if oversized(self.parsed.held(), job.options.piece_bytes) {
+        if self.parsed.held() > parsed_bytes(job.options.piece_bytes) {
             self.parsed = Parsed::default();
             self.parser = Parser::default();
         }
@@ -161,6 +162,11 @@ impl Parsed {
         self.props.clear();
         let header = job.header.properties();
         self.names.clear(header.len());
+        let (lines, cells) = (job.piece.rows() as usize, job.piece.cells());
+        self.ids.shrink_to(job.piece.buf.len());
+        self.ids.reserve_exact(job.piece.buf.len());
+        sized(&mut self.rows, lines);
+        sized(&mut self.props, lines + cells);
         let mut rows = parser.rows(&job.header, job.options, &job.piece);
         let mut id = job.first_id;
         while let Some(row) = rows.next() {

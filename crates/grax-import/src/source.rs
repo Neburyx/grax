@@ -9,6 +9,22 @@ use crate::{Error, GroupKind, Header, Options, Reason, Spaces, MAX_HEADER_BYTES,
 
 const BOM: &[u8] = b"\xef\xbb\xbf";
 
+/// The most a source reads, and then holds, before its first piece is asked for.
+pub(crate) const HEAD_BYTES: usize = 64 << 10;
+
+/// The bytes that the parsed rows of a piece may take, as a multiple of the piece size.
+const PARSED_WEIGHT: usize = 8;
+/// What parsing keeps, at most, for a line, a field and an array element, beside their text.
+pub(crate) const ROW_BYTES: usize = 144;
+pub(crate) const CELL_BYTES: usize = 64;
+const ELEMENT_BYTES: usize = 112;
+
+/// The most the parsed rows of one piece take, unless a single line takes more: a piece ends
+/// before its lines would. What one line can decode to is bounded by what a record may hold.
+pub(crate) fn parsed_bytes(piece_bytes: usize) -> usize {
+    PARSED_WEIGHT.saturating_mul(piece_bytes.max(1 << 16))
+}
+
 /// A file that is opened when first read.
 pub struct FileReader {
     path: Arc<Path>,
@@ -33,12 +49,18 @@ pub struct Piece {
     pub(crate) file_index: usize,
     pub(crate) first_line: u64,
     rows: u64,
+    /// No less than the fields and array elements after the first of each line.
+    cells: usize,
 }
 
 impl Piece {
     /// The number of rows, unless one of them is refused.
     pub fn rows(&self) -> u64 {
         self.rows
+    }
+
+    pub(crate) fn cells(&self) -> usize {
+        self.cells
     }
 
     /// The index in its group of the file the lines are from.
@@ -122,7 +144,8 @@ impl<R: Read> Source<R> {
             }
             read => read.map_err(|error| fail(None, error.into())),
         };
-        let mut at_end = read(&mut buf, options.piece_bytes.max(BOM.len()))?;
+        let want = options.piece_bytes.min(HEAD_BYTES).max(BOM.len());
+        let mut at_end = read(&mut buf, want)?;
         if buf.starts_with(BOM) {
             buf.drain(..BOM.len());
         }
@@ -133,7 +156,7 @@ impl<R: Read> Source<R> {
                 break newline.map(|n| searched + n);
             }
             searched = buf.len();
-            at_end = read(&mut buf, options.piece_bytes)?;
+            at_end = read(&mut buf, want)?;
         };
         let end = newline.unwrap_or(buf.len());
         let line = match newline {
@@ -147,6 +170,7 @@ impl<R: Read> Source<R> {
         let header = Header::parse(line, kind, &options, spaces)
             .map_err(|(column, reason)| fail(column, reason))?;
         buf.drain(..newline.map_or(end, |n| n + 1));
+        buf.shrink_to_fit();
 
         Ok(Self {
             files,
@@ -234,19 +258,21 @@ impl<R: Read> Source<R> {
                 };
             };
             // At the end of a file the last line may have no line ending.
-            if !self.at_end {
-                self.carry.extend_from_slice(&piece.buf[cut..]);
-                piece.buf.truncate(cut);
-            }
+            let whole = if self.at_end { piece.buf.len() } else { cut };
+            let (keep, cells) = within(&piece.buf[..whole], &self.options);
+            let ended = self.at_end && keep == whole;
+            self.carry.extend_from_slice(&piece.buf[keep..]);
+            piece.buf.truncate(keep);
 
             if !piece.buf.is_empty() {
                 let newlines = piece.buf.iter().filter(|&&b| b == b'\n').count() as u64;
                 piece.rows = newlines + u64::from(piece.buf.last() != Some(&b'\n'));
                 piece.file = Some(Arc::clone(path));
                 piece.file_index = self.file_index;
+                piece.cells = cells;
                 piece.first_line = self.line;
                 self.line += piece.rows;
-                if self.at_end {
+                if ended {
                     self.next_file();
                 }
                 return Ok(true);
@@ -276,6 +302,61 @@ impl<R: Read> Source<R> {
             reason,
         }
     }
+}
+
+/// How much of `text`, which is whole lines, one piece takes: the longest run of its first
+/// lines whose parsed rows fit, or the first line alone. With it, the cells of those lines.
+fn within(text: &[u8], options: &Options) -> (usize, usize) {
+    const STEP: usize = 4 << 10;
+    let limit = parsed_bytes(options.piece_bytes);
+    let count = |text: &[u8], byte: u8| text.iter().filter(|&&b| b == byte).count();
+    let (mut at, mut bytes, mut cells) = (0, 0, 0);
+    // Whole steps that fit are counted at once.
+    for step in text.chunks(STEP) {
+        let fields = count(step, options.delimiter);
+        let elements = count(step, options.array_delimiter);
+        let lines = count(step, b'\n');
+        let more = step.len() + lines * ROW_BYTES + fields * CELL_BYTES + elements * ELEMENT_BYTES;
+        if bytes + more > limit {
+            break;
+        }
+        (at, bytes, cells) = (at + step.len(), bytes + more, cells + fields + elements);
+    }
+    if at == text.len() {
+        return (at, cells);
+    }
+    let mut kept = text[..at]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |n| n + 1);
+    // The cells of the part of a line that the steps have counted and that is not kept.
+    let tail = &text[kept..at];
+    let mut kept_cells =
+        cells - count(tail, options.delimiter) - count(tail, options.array_delimiter);
+    for (index, &byte) in text.iter().enumerate().skip(at) {
+        bytes += 1;
+        if byte == options.delimiter {
+            (bytes, cells) = (bytes + CELL_BYTES, cells + 1);
+        } else if byte == options.array_delimiter {
+            (bytes, cells) = (bytes + ELEMENT_BYTES, cells + 1);
+        } else if byte == b'\n' {
+            bytes += ROW_BYTES;
+        }
+        if bytes > limit && kept > 0 {
+            break;
+        }
+        if byte == b'\n' {
+            (kept, kept_cells) = (index + 1, cells);
+            if bytes > limit {
+                break;
+            }
+        }
+    }
+    // Everything fits, or the only line does not.
+    if bytes <= limit || kept == 0 {
+        return (text.len(), cells);
+    }
+    (kept, kept_cells)
 }
 
 /// Appends up to `want` bytes; true at the end of the input.
@@ -363,5 +444,23 @@ mod tests {
         while source.next_piece(&mut piece).unwrap() {}
         assert!(piece.buf.capacity() <= 128);
         assert!(source.carry.capacity() <= 128);
+    }
+
+    #[test]
+    fn a_header_longer_than_what_is_read_ahead_is_read_on() {
+        let names: Vec<String> = (0..10_000).map(|n| format!("property{n}")).collect();
+        let header = names.join(",");
+        assert!(header.len() > HEAD_BYTES);
+        let text = format!("{header}\n{}\n", vec!["1"; names.len()].join(","));
+        let files = vec![(Path::new("f").into(), text.as_bytes())];
+        let kind = GroupKind::Nodes { labels: Vec::new() };
+        let options = Options::default();
+        let mut source = Source::new(files, kind, options, &mut Spaces::default()).unwrap();
+        assert_eq!(source.header().properties(), names);
+        assert!(source.carry.capacity() <= HEAD_BYTES);
+        let mut piece = Piece::default();
+        assert!(source.next_piece(&mut piece).unwrap());
+        assert_eq!((piece.rows(), piece.cells()), (1, names.len() - 1));
+        assert!(!source.next_piece(&mut piece).unwrap());
     }
 }

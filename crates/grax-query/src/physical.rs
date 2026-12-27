@@ -45,7 +45,9 @@ use crate::logical::{
     AggregateItem, LogicalParsedStatement, LogicalPlan, LogicalQuery, LogicalRelationship,
     LogicalStatement, PatternGraphPlan, PlanStep, SeedKind, SelectionState,
 };
-use crate::optimize::{index_seek_candidate, slot_known_labels, SeekAtom, SeekSource, ValueSource};
+use crate::optimize::{
+    index_seek_candidate, slot_known_labels, take_scanned_label, SeekAtom, SeekSource, ValueSource,
+};
 use crate::pattern::{Direction as PatternDirection, VarLength};
 use crate::span::Span;
 use crate::statement::{OrderItem, ReturnItem, StatementModifier};
@@ -826,8 +828,7 @@ fn lower_seed_scan(graph: &PatternGraphPlan, slot: Slot, index: &impl Index) -> 
     // only `Index::is_online` — see this module's top doc) — but every *other* known label lands
     // in `residual_labels` and is still checked, so this never affects correctness, only which of
     // several equally-valid label seeks gets used (ADR-068: suboptimal is only slower).
-    labels.sort();
-    let label = labels.remove(0);
+    let label = take_scanned_label(&mut labels).expect("a scan without labels returned above");
     PhysicalOp::LabelScan {
         label,
         residual_labels: labels,

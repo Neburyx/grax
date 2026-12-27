@@ -557,18 +557,19 @@ fn stops_early(plan: &LogicalPlan, from_above: bool) -> bool {
         LogicalPlan::OrderBy { input, .. } | LogicalPlan::Aggregate { input, .. } => {
             stops_early(input, false)
         }
-        LogicalPlan::Projection {
-            input, distinct, ..
-        } => stops_early(input, from_above && !distinct),
-        LogicalPlan::Selection { input, .. }
-        | LogicalPlan::Skip { input, .. }
-        | LogicalPlan::Create { input, .. }
+        // A write reads all its input before it changes anything.
+        LogicalPlan::Create { input, .. }
         | LogicalPlan::SetProp { input, .. }
         | LogicalPlan::Remove { input, .. }
-        | LogicalPlan::Delete { input, .. } => stops_early(input, from_above),
+        | LogicalPlan::Delete { input, .. } => stops_early(input, false),
+        // `DISTINCT` passes each new row on at once.
+        LogicalPlan::Projection { input, .. }
+        | LogicalPlan::Selection { input, .. }
+        | LogicalPlan::Skip { input, .. } => stops_early(input, from_above),
+        // Reads all its input first.
+        LogicalPlan::ApplySeek { .. } => false,
         LogicalPlan::PatternScan(_)
         | LogicalPlan::Unsupported { .. }
-        | LogicalPlan::ApplySeek { .. }
         | LogicalPlan::ApplyUnwind { .. } => from_above,
     }
 }
@@ -753,6 +754,11 @@ const FOLLOW_COST: f64 = 18.0;
 /// How many nodes of a label have their degrees read to count its relationships.
 const DEGREE_SAMPLE: usize = 1000;
 
+/// Today's start is sampled only if, counting every relationship of the type, it costs at least this
+/// much for each node the sample would read. Under it the query takes some milliseconds at most, and
+/// the sample would be a noticeable part of them.
+const SAMPLE_WORTH: f64 = 100.0;
+
 /// The share of rows a filter is taken to keep, there being no statistics on property values.
 /// `None` for any other expression: it might raise an error, so must not meet more rows.
 fn kept_share(expr: &Expr) -> Option<f64> {
@@ -807,7 +813,8 @@ fn other_start(
         .iter()
         .all(|(_, value)| value_source_candidate(value).is_some())
         && rel.pushed_where.iter().all(|e| kept_share(e).is_some());
-    if other == seed || rel.var_length.is_some() || !safe_relationship {
+    // A pattern with an unknown name matches nothing, and nothing is read for it.
+    if other == seed || rel.var_length.is_some() || !safe_relationship || graph.has_unknown_name() {
         return Ok(None);
     }
     let (Some((seed_share, seed_filtered)), Some((other_share, _))) =
@@ -837,17 +844,12 @@ fn other_start(
 
     // The label scanned for an end, with its size.
     let scanned = |slot| -> Result<(Option<LabelId>, u64), StorageError> {
-        let mut smallest = None;
-        for label in slot_known_labels(graph, slot) {
-            let nodes = stats.label_cardinality(label)?;
-            if smallest.is_none_or(|(_, best)| nodes < best) {
-                smallest = Some((Some(label), nodes));
-            }
-        }
-        Ok(match smallest {
-            Some(found) => found,
-            None => (None, stats.node_count()?),
-        })
+        Ok(
+            match take_scanned_label(&mut slot_known_labels(graph, slot)) {
+                Some(label) => (Some(label), stats.label_cardinality(label)?),
+                None => (None, stats.node_count()?),
+            },
+        )
     };
     let (seed_label, seed_nodes) = scanned(seed)?;
     let (_, other_nodes) = scanned(other)?;
@@ -870,6 +872,10 @@ fn other_start(
     // `all` is every relationship of the type. A small label may hold few of them, so count.
     let held = match seed_label {
         Some(label) => {
+            let reads = seed_nodes.min(DEGREE_SAMPLE as u64) as f64;
+            if cost(seed_nodes, seed_share, seed_filtered, most) < SAMPLE_WORTH * reads {
+                return Ok(None);
+            }
             let (found, looked) = stats.label_degrees(label, ty, dirs, DEGREE_SAMPLE)?;
             let scale = seed_nodes as f64 / looked.max(1) as f64;
             (found as f64 * scale).min(most)
@@ -1458,6 +1464,12 @@ fn select_multi_anchor_pair(ranked: &[(SeedRank, Slot)]) -> Option<(Slot, Slot)>
     }
     tier_zero.sort();
     Some((tier_zero[0].1, tier_zero[1].1))
+}
+
+/// Takes out of `labels` the one a label scan reads; the others are checked on each node.
+pub(crate) fn take_scanned_label(labels: &mut Vec<LabelId>) -> Option<LabelId> {
+    labels.sort();
+    (!labels.is_empty()).then(|| labels.remove(0))
 }
 
 /// Every `Known` label on any [`LogicalScan`] occurrence of `slot` (a repeated/cyclic pattern
@@ -2195,7 +2207,11 @@ mod index_seek_candidate_tests {
     /// The counts of the full film database: 7.3 million persons, 13.1 million titles and 59.6
     /// million `ACTED_IN`. `held` is what the sample of 1,000 persons finds.
     struct FilmStats {
-        held: u64,
+        persons: u64,
+        titles: u64,
+        acted: u64,
+        /// `None` where nothing may be sampled.
+        held: Option<u64>,
     }
 
     impl GraphStats for FilmStats {
@@ -2204,13 +2220,13 @@ mod index_seek_candidate_tests {
         }
         fn label_cardinality(&self, label: LabelId) -> Result<u64, StorageError> {
             Ok(if label == LabelId(1) {
-                7_300_000
+                self.persons
             } else {
-                13_100_000
+                self.titles
             })
         }
         fn reltype_count(&self, _ty: grax_core::RelTypeId) -> Result<u64, StorageError> {
-            Ok(59_600_000)
+            Ok(self.acted)
         }
         fn avg_degree(&self, _ty: Option<grax_core::RelTypeId>) -> Result<f64, StorageError> {
             Ok(2.9)
@@ -2225,15 +2241,36 @@ mod index_seek_candidate_tests {
             _dirs: &[u8],
             _limit: usize,
         ) -> Result<(u64, u64), StorageError> {
-            Ok((self.held, 1000))
+            Ok((self.held.expect("no sample"), 1000))
         }
+    }
+
+    #[test]
+    fn a_correlated_seek_reads_all_its_input_first() {
+        let seek = LogicalPlan::ApplySeek {
+            graph: graph(Vec::new()),
+            driving_slot: Slot(0),
+            applied_slot: Slot(1),
+            value_anchors: Vec::new(),
+            span: Span::new(0, 0),
+        };
+        assert!(!stops_early(&seek, true));
     }
 
     #[test]
     fn a_filtered_end_with_more_nodes_than_the_other_is_the_start_when_it_costs_far_less() {
         // Persons hold 8.2 relationships each on average; the start stays where the sample says
         // that they hold one.
-        for (held, start) in [(8_200, Slot(1)), (1_000, Slot(0))] {
+        let film = (7_300_000, 13_100_000, 59_600_000);
+        // Then a pattern naming a label that no node has, and two small graphs, one on each side of
+        // the cost under which nothing is sampled: 96,000 and 114,000 units for 1,000 reads.
+        for ((persons, titles, links), held, unknown, start) in [
+            (film, Some(8_200), false, Slot(1)),
+            (film, Some(1_000), false, Slot(0)),
+            (film, None, true, Slot(0)),
+            ((2_000, 2_100, 5_000), None, false, Slot(0)),
+            ((2_000, 2_100, 6_000), Some(6_000), false, Slot(1)),
+        ] {
             let range = Expr {
                 kind: ExprKind::Binary {
                     op: BinaryOp::Gte,
@@ -2262,12 +2299,22 @@ mod index_seek_candidate_tests {
                     rel_type: BoundRelType::Known(grax_core::RelTypeId(1)),
                     ..edge(0, 1)
                 });
+            if unknown {
+                acted.scans[1]
+                    .labels
+                    .push(BoundLabel::Unknown("Never".to_string()));
+            }
             compute_order(
                 &mut acted,
                 &BTreeSet::new(),
                 false,
                 false,
-                &FilmStats { held },
+                &FilmStats {
+                    persons,
+                    titles,
+                    acted: links,
+                    held,
+                },
                 &FakeCatalog::new(),
                 &FakeIndex::new(),
             )
@@ -2278,7 +2325,7 @@ mod index_seek_candidate_tests {
                     slot: start,
                     kind: SeedKind::Ranked
                 },
-                "{held}"
+                "{held:?}"
             );
         }
     }

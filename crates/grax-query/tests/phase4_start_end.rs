@@ -172,6 +172,8 @@ fn a_limit_that_ends_the_pattern_early_keeps_the_start() {
             "RETURN g.year SKIP 1 LIMIT 3",
             "WITH g LIMIT 3 RETURN count(*)",
             "WITH g RETURN g.year LIMIT 3",
+            "RETURN DISTINCT g.year LIMIT 1",
+            "WITH DISTINCT g RETURN g.year LIMIT 1",
         ] {
             let src = format!("{matched} {tail}");
             assert_eq!(start(&view, &src), "Genre", "{src}");
@@ -179,13 +181,43 @@ fn a_limit_that_ends_the_pattern_early_keeps_the_start() {
         for tail in [
             "RETURN g.year ORDER BY g.year LIMIT 3",
             "RETURN g.year, count(*) LIMIT 3",
-            "RETURN DISTINCT g.year LIMIT 3",
+            "SET t.year = t.year RETURN g.year LIMIT 1",
+            "REMOVE t.year RETURN g.year LIMIT 1",
+            "DETACH DELETE t RETURN g.year LIMIT 1",
             "WITH count(*) AS c RETURN c LIMIT 3",
             "RETURN g.year SKIP 3",
         ] {
             let src = format!("{matched} {tail}");
             assert_eq!(start(&view, &src), "Title", "{src}");
         }
+    });
+}
+
+#[test]
+fn of_several_labels_the_one_that_is_scanned_is_priced() {
+    let fill = |write: &WriteTxn<'_>| {
+        // `Common` is interned first, so it is the label a scan of both reads.
+        let common = write.intern_label("Common").unwrap();
+        let rare = write.intern_label("Rare").unwrap();
+        let ends = nodes(write, "Common", 2000);
+        let mut both = Vec::new();
+        for _ in 0..10 {
+            both.push(
+                write
+                    .create_node(vec![common, rare], PropMap::new())
+                    .unwrap(),
+            );
+        }
+        for (i, start) in nodes(write, "Item", 3).into_iter().enumerate() {
+            for end in ends.iter().chain(&both).skip(i).step_by(30) {
+                connect(write, start, *end);
+            }
+        }
+    };
+    with_graph("start-end-labels", fill, |db| {
+        let view = db.snapshot_read().unwrap();
+        let src = "MATCH (i:Item)-[:OF]->(c:Common:Rare) WHERE c.kind = 'movie' RETURN i.year";
+        assert_eq!(start(&view, src), "Item");
     });
 }
 
@@ -219,7 +251,7 @@ fn above_the_sample_the_count_is_scaled_and_read_from_places_over_the_label() {
         let fill = |write: &WriteTxn<'_>| {
             let groups = nodes(write, "Group", 2000);
             let items = nodes(write, "Item", 2100);
-            for i in 0..4000 {
+            for i in 0..6000 {
                 let group = linked.start + i % linked.len();
                 connect(write, items[i % 2100], groups[group]);
             }

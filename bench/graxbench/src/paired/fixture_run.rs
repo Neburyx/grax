@@ -2121,8 +2121,8 @@ mod tests {
             "a fixture's store is prepared, not loaded"
         );
         let files = Files {
-            base: ["", ""],
-            end: ["", ""],
+            base: [Path::new(""); 2],
+            end: [Path::new(""); 2],
             records: ["", ""],
         };
         let said = parity(&asked(&cell, &proof), &files).unwrap_err();

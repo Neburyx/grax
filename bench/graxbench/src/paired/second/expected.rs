@@ -1,6 +1,8 @@
 //! The logical state of a graph as counts and digests, built from rows given in one fixed order.
 //! The expected side is fed from the input stream; an observer feeds it from what a store returns.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use super::{mix, Edge, Invalid, Property, Stream, RELATION_TYPES};
@@ -187,10 +189,58 @@ impl StateBuilder {
     }
 }
 
-/// The graph as the input has built it so far.
+/// The most adjacency entries [`each_list`] holds, unless one node has more.
+pub const HELD: u64 = 1 << 21;
+
+/// Gives `take`, for each node of `asked` in turn, the edges of `edges` that leave it, as `(edge,
+/// relationship type, destination)` in the order given; `leaving` is how many those are. The lists
+/// are made for a block of nodes at a time, of at most `limit` entries or of one node with more, by
+/// going through `edges` once a block. Returns the most entries a block had.
+pub fn each_list<E: Iterator<Item = Edge>>(
+    asked: impl Iterator<Item = u64>,
+    leaving: impl Fn(u64) -> u64,
+    edges: impl Fn() -> E,
+    limit: u64,
+    mut take: impl FnMut(u64, &[(u64, u64, u64)]) -> Result<(), Invalid>,
+) -> Result<u64, Invalid> {
+    let mut asked = asked.peekable();
+    let mut most = 0;
+    while asked.peek().is_some() {
+        let (mut block, mut lists, mut held) = (Vec::new(), BTreeMap::new(), 0);
+        while let Some(&node) = asked.peek() {
+            let more = if lists.contains_key(&node) {
+                0
+            } else {
+                leaving(node)
+            };
+            // The block's nodes are bounded too, as those with no edge add nothing to `held`.
+            if !block.is_empty() && (held + more > limit || block.len() as u64 >= limit) {
+                break;
+            }
+            held += more;
+            lists.entry(node).or_insert_with(Vec::new);
+            block.push(node);
+            asked.next();
+        }
+        if held > 0 {
+            for edge in edges() {
+                if let Some(list) = lists.get_mut(&edge.src) {
+                    list.push((edge.id, edge.relation, edge.dst));
+                }
+            }
+        }
+        most = most.max(held);
+        for node in block {
+            take(node, &lists[&node])?;
+        }
+    }
+    Ok(most)
+}
+
+/// The graph as the input has built it so far: of each node only how many edges leave and arrive.
 pub(super) struct Accumulator {
     rows: StateBuilder,
-    out: Vec<Vec<(u64, u64, u64)>>,
+    out: Vec<u64>,
     into: Vec<u64>,
 }
 
@@ -199,7 +249,7 @@ impl Accumulator {
         let size = usize::try_from(nodes).map_err(|_| Invalid("too many nodes to index"))?;
         Ok(Accumulator {
             rows: StateBuilder::new(nodes),
-            out: vec![Vec::new(); size],
+            out: vec![0; size],
             into: vec![0; size],
         })
     }
@@ -207,13 +257,25 @@ impl Accumulator {
     pub(super) fn add(&mut self, edge: &Edge) -> Result<(), Invalid> {
         // Checks the endpoints before they are used as indexes.
         self.rows.edge(edge)?;
-        self.out[edge.src as usize].push((edge.id, edge.relation, edge.dst));
+        self.out[edge.src as usize] += 1;
         self.into[edge.dst as usize] += 1;
         Ok(())
     }
 
-    /// The state after the edges added so far; more may be added afterwards.
-    pub(super) fn state(&self) -> Result<State, Invalid> {
+    /// The state after the edges added so far, which `added` gives again, in the order they were
+    /// added; more may be added afterwards.
+    pub(super) fn state<E: Iterator<Item = Edge>>(
+        &self,
+        added: impl Fn() -> E,
+    ) -> Result<State, Invalid> {
+        self.state_within(added, HELD)
+    }
+
+    fn state_within<E: Iterator<Item = Edge>>(
+        &self,
+        added: impl Fn() -> E,
+        limit: u64,
+    ) -> Result<State, Invalid> {
         let mut builder = StateBuilder {
             nodes: self.rows.nodes,
             edges: self.rows.edges,
@@ -225,9 +287,13 @@ impl Accumulator {
             out_adjacency: Digest::default(),
             in_degrees: Digest::default(),
         };
-        for (node, out) in (0..).zip(&self.out) {
-            builder.out_adjacency(node, out)?;
-        }
+        each_list(
+            0..self.rows.nodes,
+            |node| self.out[node as usize],
+            added,
+            limit,
+            |node, out| builder.out_adjacency(node, out),
+        )?;
         for (node, &degree) in (0..).zip(&self.into) {
             builder.in_degree(node, degree)?;
         }
@@ -248,13 +314,15 @@ impl State {
         }
         let mut graph = Accumulator::new(stream.nodes())?;
         graph.rows = StateBuilder::with_gaps(stream.nodes());
-        for edge in (0..end)
-            .filter(|&id| !deleted(id))
-            .filter_map(|id| stream.edge(id))
-        {
+        let added = || {
+            (0..end)
+                .filter(|&id| !deleted(id))
+                .filter_map(|id| stream.edge(id))
+        };
+        for edge in added() {
             graph.add(&edge)?;
         }
-        graph.state()
+        graph.state(added)
     }
 }
 
@@ -265,10 +333,11 @@ pub fn expected_state(stream: &Stream, edges: u64) -> Result<State, Invalid> {
         return Err(Invalid("a prefix longer than the stream"));
     }
     let mut graph = Accumulator::new(stream.nodes())?;
-    for edge in (0..edges).filter_map(|id| stream.edge(id)) {
+    let added = || (0..edges).filter_map(|id| stream.edge(id));
+    for edge in added() {
         graph.add(&edge)?;
     }
-    graph.state()
+    graph.state(added)
 }
 
 #[cfg(test)]
@@ -314,7 +383,24 @@ mod tests {
             &[&[(0, 2, 1), (2, 2, 1)], &[(1, 2, 1)], &[]],
             &[0, 3, 0],
         );
-        assert_eq!(graph.state().unwrap(), by_hand);
+        assert_eq!(graph.state(|| edges.iter().cloned()).unwrap(), by_hand);
+    }
+
+    #[test]
+    fn a_state_is_the_same_with_a_bounded_part_of_the_adjacency_held() {
+        let stream = Stream::new(TUNING, 200, Payload::OneProperty).unwrap();
+        let added = || (0..200).filter_map(|id| stream.edge(id));
+        let mut graph = Accumulator::new(stream.nodes()).unwrap();
+        added().for_each(|edge| graph.add(&edge).unwrap());
+        let whole = graph.state_within(added, u64::MAX).unwrap();
+        let longest = *graph.out.iter().max().unwrap();
+        for limit in [1, 40] {
+            assert_eq!(graph.state_within(added, limit).unwrap(), whole);
+            let asked = 0..stream.nodes();
+            let leaving = |node| graph.out[node as usize];
+            let most = each_list(asked, leaving, added, limit, |_, _| Ok(())).unwrap();
+            assert!(most <= limit.max(longest), "{limit}: {most}");
+        }
     }
 
     #[test]

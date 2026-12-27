@@ -11,7 +11,7 @@ pub(super) mod mix;
 
 #[cfg(test)]
 pub use expected::expected_state;
-pub use expected::{State, StateBuilder};
+pub use expected::{each_list, State, StateBuilder, HELD};
 pub use interval::{Base, Grouping, Interval, Loaded};
 use mix::mix;
 

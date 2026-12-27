@@ -600,6 +600,27 @@ impl PairWriter<'_> {
     }
 }
 
+impl Stretch {
+    /// If both are stretches of nodes, moves what `other` counts by label into this one, so
+    /// that a load of many stretches holds those counts once. Both still go to the finish.
+    pub fn absorb_counts(&mut self, other: &mut Stretch) {
+        if let (
+            Content::Nodes {
+                labels, highest, ..
+            },
+            Content::Nodes {
+                labels: other_labels,
+                highest: other_highest,
+                ..
+            },
+        ) = (&mut self.0, &mut other.0)
+        {
+            add(labels, std::mem::take(other_labels));
+            raise(highest, std::mem::take(other_highest));
+        }
+    }
+}
+
 /// What the stretches of a load add up to.
 #[derive(Default)]
 struct Totals {
@@ -665,8 +686,7 @@ impl Totals {
             } => {
                 follow(&mut self.nodes, first, count)?;
                 add(&mut self.node_labels, labels);
-                // A later stretch has the higher ids.
-                self.highest.extend(highest);
+                raise(&mut self.highest, highest);
                 self.parts.push(part);
             }
             Content::IndexEntries {
@@ -954,6 +974,14 @@ impl BulkLoad {
         totals.parts.extend(derived);
         totals.parts.extend(catalog);
         Ok((totals.parts, counters, totals.indexes))
+    }
+}
+
+/// Keeps the higher id of each label.
+fn raise(total: &mut BTreeMap<u32, u64>, more: BTreeMap<u32, u64>) {
+    for (label, node) in more {
+        let highest = total.entry(label).or_default();
+        *highest = (*highest).max(node);
     }
 }
 

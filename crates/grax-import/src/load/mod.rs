@@ -16,7 +16,8 @@ use crate::Error;
 
 pub type SinkError = Box<dyn std::error::Error + Send + Sync>;
 
-/// Why an import stopped. After it the bulk load can only be given up.
+/// Why an import stopped. After it the bulk load can only be given up, unless what was asked
+/// for was refused as a whole, as an import without a thread: that leaves the load as it was.
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
     /// Something in the files is refused.

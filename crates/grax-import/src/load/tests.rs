@@ -1,4 +1,5 @@
 use std::io::{self, Read};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -58,18 +59,27 @@ impl NodeSink for Collect {
 /// The groups of an import, each with its labels and its files.
 type Groups = Vec<(Vec<String>, Vec<String>)>;
 
-struct Text(io::Cursor<Vec<u8>>, bool);
+/// What a reader does at the end of its text.
+#[derive(Clone, Copy, PartialEq)]
+enum End {
+    Stop,
+    Fail,
+    Panic,
+}
+
+struct Text(io::Cursor<Vec<u8>>, End);
 
 impl Read for Text {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self.0.read(buf)? {
-            0 if self.1 => Err(io::Error::other("the disk went away")),
+            0 if self.1 == End::Fail => Err(io::Error::other("the disk went away")),
+            0 if self.1 == End::Panic => panic!("a reader that panics"),
             read => Ok(read),
         }
     }
 }
 
-fn sources(groups: &Groups, piece_bytes: usize, breaks: bool) -> Vec<Source<Text>> {
+fn sources(groups: &Groups, piece_bytes: usize, end: End) -> Vec<Source<Text>> {
     let mut spaces = Spaces::default();
     let options = Options {
         piece_bytes,
@@ -79,7 +89,7 @@ fn sources(groups: &Groups, piece_bytes: usize, breaks: bool) -> Vec<Source<Text
         let files = files.iter().enumerate().map(|(file, text)| {
             let name: Arc<Path> = Path::new(&format!("g{at}f{file}")).into();
             let text = io::Cursor::new(text.clone().into_bytes());
-            (name, Text(text, breaks))
+            (name, Text(text, end))
         });
         let kind = GroupKind::Nodes {
             labels: labels.clone(),
@@ -119,17 +129,25 @@ fn graph() -> Groups {
     ]
 }
 
-/// Every node of the loaded database, and what the sinks took, in node order.
-type Loaded = (
-    Vec<(Vec<String>, Vec<(String, String)>)>,
-    Vec<(u32, String, u64)>,
-);
+/// A node's label ids and its values by property key id.
+type Record = (Vec<u32>, Vec<(u32, String)>);
+
+/// The loaded database and what the sinks took, with every id as it was given.
+#[derive(Debug, Clone, PartialEq)]
+struct Loaded {
+    label_names: Vec<String>,
+    prop_names: Vec<String>,
+    /// By node id; values are compared as they print.
+    nodes: Vec<Record>,
+    ids: Vec<(u32, String, u64)>,
+    labels: Vec<(u32, u64)>,
+}
 
 fn load(groups: &Groups, piece_bytes: usize, threads: usize, pieces: usize) -> Loaded {
     let scratch = Scratch::new();
     let path = scratch.0.join("db");
     let load = BulkLoad::begin(&path).unwrap();
-    let sources = sources(groups, piece_bytes, false);
+    let sources = sources(groups, piece_bytes, End::Stop);
     let nodes = load_nodes(&load, sources, work(threads, pieces)).unwrap();
     let mut ids: Vec<_> = nodes.sinks.iter().flat_map(|s| s.ids.clone()).collect();
     ids.sort_unstable_by_key(|id| id.2);
@@ -142,7 +160,7 @@ fn load(groups: &Groups, piece_bytes: usize, threads: usize, pieces: usize) -> L
     stretches.push(rows.names(DictKind::Label, &label_names).unwrap());
     stretches.push(rows.names(DictKind::PropKey, &prop_names).unwrap());
     let mut index = rows.label_index().unwrap();
-    for (label, node) in labels {
+    for &(label, node) in &labels {
         index.push(LabelId(label), NodeId(node)).unwrap();
     }
     stretches.push(index.finish().unwrap());
@@ -152,67 +170,79 @@ fn load(groups: &Groups, piece_bytes: usize, threads: usize, pieces: usize) -> L
     let database = Database::open(&path).unwrap();
     let read = |id| {
         let node = database.node(NodeId(id)).unwrap().unwrap();
-        let label = |l: &LabelId| label_names[l.get() as usize].to_owned();
-        // Values are compared as they print.
-        let prop = |(k, v): (&PropKeyId, &Value)| {
-            (prop_names[k.get() as usize].to_owned(), format!("{v:?}"))
-        };
+        let prop = |(k, v): (&PropKeyId, &Value)| (k.get(), format!("{v:?}"));
         (
-            node.labels.iter().map(label).collect(),
+            node.labels.iter().map(|l| l.get()).collect(),
             node.props.iter().map(prop).collect(),
         )
     };
     let found = (0..count).map(read).collect();
     assert!(database.node(NodeId(count)).unwrap().is_none());
-    (found, ids)
+    let owned = |names: Vec<&str>| names.into_iter().map(str::to_owned).collect();
+    Loaded {
+        label_names: owned(label_names),
+        prop_names: owned(prop_names),
+        nodes: found,
+        ids,
+        labels,
+    }
 }
 
 #[test]
 fn nodes_and_names_follow_the_files_whatever_the_threads() {
-    let (nodes, ids) = load(&graph(), 1 << 20, 1, 1);
-    assert_eq!(nodes.len(), 47);
+    let loaded = load(&graph(), 1 << 20, 1, 1);
+    assert_eq!(loaded.nodes.len(), 47);
+    // Names take their ids in the order of first use, the group's labels first.
+    assert_eq!(loaded.label_names, ["Person", "B", "A", "C"]);
+    assert_eq!(
+        loaded.prop_names,
+        ["name", "tags", "age", "key", "late", "plain"]
+    );
     let shown = |value: Value| format!("{value:?}");
     let text = |s: &str| Value::Str(s.to_owned());
-    // Names take their ids in the order of first use, so does the order within a node.
-    assert_eq!(nodes[2].0, ["Person", "B", "A"]);
+    assert_eq!(loaded.nodes[2].0, [0, 1, 2]);
+    let tags = Value::List(vec![text("t1"), text("u")]);
     assert_eq!(
-        nodes[1].1,
+        loaded.nodes[1].1,
         [
-            ("name".to_owned(), shown(text("n1"))),
-            (
-                "tags".to_owned(),
-                shown(Value::List(vec![text("t1"), text("u")]))
-            ),
-            ("age".to_owned(), shown(Value::Int(1))),
+            (0, shown(text("n1"))),
+            (1, shown(tags)),
+            (2, shown(Value::Int(1)))
         ]
     );
-    let plain = vec![("plain".to_owned(), shown(text("p")))];
-    assert_eq!(nodes[45], (vec!["A".to_owned()], plain));
-    assert_eq!(ids.len(), 45);
-    assert_eq!(ids[0], (0, "n0".to_owned(), 0));
-    assert_eq!(ids[42], (1, "n0".to_owned(), 42));
+    assert_eq!(loaded.nodes[45], (vec![2], vec![(5, shown(text("p")))]));
+    assert_eq!(loaded.ids.len(), 45);
+    assert_eq!(loaded.ids[0], (0, "n0".to_owned(), 0));
+    assert_eq!(loaded.ids[42], (1, "n0".to_owned(), 42));
     for (piece_bytes, threads, pieces) in [(1, 4, 6), (30, 3, 1), (100, 8, 2), (1, 2, 40)] {
         let again = load(&graph(), piece_bytes, threads, pieces);
-        assert_eq!(
-            again,
-            (nodes.clone(), ids.clone()),
-            "{piece_bytes} {threads} {pieces}"
-        );
+        assert_eq!(again, loaded, "{piece_bytes} {threads} {pieces}");
     }
+}
+
+/// A group's labels and those of a row, repeated in either, are each stored once.
+#[test]
+fn a_label_given_more_than_once_is_stored_once() {
+    let many: Vec<String> = (0..2_000).map(|n| format!("L{}", n % 500)).collect();
+    let file = format!("n:int,:LABEL\n1,B;A;B;C;A\n2,{}\n3,C\n", many.join(";"));
+    let loaded = load(&vec![group(&["A", "A"], &[&file])], 1 << 20, 2, 2);
+    assert_eq!(loaded.nodes[0].0, [0, 1, 2]);
+    assert_eq!(loaded.nodes[1].0.len(), 501);
+    assert_eq!(loaded.nodes[2].0, [0, 2]);
 }
 
 /// What the node stage refuses `groups` with; the load is then given up.
 fn refused(
     groups: &Groups,
     piece_bytes: usize,
-    breaks: bool,
+    end: End,
     work: Work<Collect>,
     name_room: usize,
 ) -> LoadError {
     let scratch = Scratch::new();
     let path = scratch.0.join("db");
     let load = BulkLoad::begin(&path).unwrap();
-    let sources = sources(groups, piece_bytes, breaks);
+    let sources = sources(groups, piece_bytes, end);
     let Err(error) = load_within(&load, sources, work, name_room) else {
         panic!("loaded");
     };
@@ -242,7 +272,7 @@ fn the_earliest_bad_row_is_reported_whatever_the_threads() {
         group(&[], &["m:int\ny\n"]),
     ];
     for round in 0..40 {
-        let error = refused(&groups, 1 + round % 7, false, work(4, 5), 100);
+        let error = refused(&groups, 1 + round % 7, End::Stop, work(4, 5), 100);
         let (file, line, reason) = refusal(error);
         assert_eq!((file.as_str(), line), ("g0f1", 24), "{round}");
         assert!(matches!(reason, Reason::Value { .. }), "{reason}");
@@ -254,7 +284,7 @@ fn names_beyond_their_room_are_refused_at_the_row_that_brings_them() {
     // `ab` and `cd` take four bytes; the label of the third row is one too many.
     let groups = vec![group(&[], &["ab:ID,:LABEL\n1,cd\n2,cd\n3,e\n"])];
     for piece_bytes in [1, 100] {
-        let (_, line, reason) = refusal(refused(&groups, piece_bytes, false, work(3, 3), 4));
+        let (_, line, reason) = refusal(refused(&groups, piece_bytes, End::Stop, work(3, 3), 4));
         assert_eq!(line, 4);
         assert!(matches!(reason, Reason::TooManyNames), "{reason}");
     }
@@ -271,11 +301,12 @@ fn a_node_over_one_mebibyte_is_refused_as_stored_or_as_answered() {
     let fits = format!("s\n{}\n", "y".repeat(400_000));
     for groups in [answered, stored] {
         let groups = vec![group(&[], &[&groups])];
-        let (_, line, reason) = refusal(refused(&groups, 4, false, work(2, 2), 100));
+        let (_, line, reason) = refusal(refused(&groups, 4, End::Stop, work(2, 2), 100));
         assert_eq!(line, 3);
         assert!(matches!(reason, Reason::NodeTooLarge), "{reason}");
     }
-    assert_eq!(load(&vec![group(&[], &[&fits])], 4, 2, 2).0.len(), 1);
+    let loaded = load(&vec![group(&[], &[&fits])], 4, 2, 2);
+    assert_eq!(loaded.nodes.len(), 1);
 }
 
 #[test]
@@ -291,7 +322,7 @@ fn a_sink_that_fails_or_panics_stops_the_import() {
             for sink in &mut work.sinks {
                 sink.fail_at = Some((37, panics));
             }
-            let error = refused(&groups, 8, false, work, 100);
+            let error = refused(&groups, 8, End::Stop, work, 100);
             match error {
                 LoadError::Panicked => assert!(panics),
                 LoadError::Sink(error) => {
@@ -306,7 +337,7 @@ fn a_sink_that_fails_or_panics_stops_the_import() {
 #[test]
 fn a_read_that_fails_stops_the_import() {
     let groups = vec![group(&[], &["a\n1\n2\n3\n"])];
-    let (_, _, reason) = refusal(refused(&groups, 2, true, work(2, 2), 100));
+    let (_, _, reason) = refusal(refused(&groups, 2, End::Fail, work(2, 2), 100));
     assert!(matches!(reason, Reason::Io(_)), "{reason}");
 }
 
@@ -315,7 +346,65 @@ fn an_import_without_a_thread_or_a_piece_is_refused() {
     let scratch = Scratch::new();
     let load = BulkLoad::begin(scratch.0.join("db")).unwrap();
     for work in [work(0, 1), work(1, 0)] {
-        let sources = sources(&graph(), 100, false);
+        let sources = sources(&graph(), 100, End::Stop);
         assert!(load_nodes(&load, sources, work).is_err());
+    }
+}
+
+#[test]
+fn the_first_refusal_in_a_file_wins_whatever_the_pieces() {
+    // Too large as stored, small as answered.
+    let large = vec!["1"; 130_000].join(";");
+    let answer = "\u{1}".repeat(200_000);
+    let header = "f:float[],s,:LABEL\n";
+    let fine = "1,,a\n";
+    let large = format!("{large},,a\n");
+    let answer = format!(",\"{answer}\",a\n");
+    let bad = "x,,a\n";
+    // Two bytes of names are used by `f` and `a`; `bbb` does not fit in three.
+    let unnamed = "1,,bbb\n";
+    let cases: [(&[&str], u64, &str); 8] = [
+        (&[fine, &large, bad], 3, "node"),
+        (&[fine, &answer, bad], 3, "node"),
+        (&[fine, unnamed, bad], 3, "names"),
+        (&[fine, &large, unnamed], 3, "node"),
+        (&[fine, unnamed, &large], 3, "names"),
+        (&[fine, bad, &large, unnamed], 3, "value"),
+        (&[&large, unnamed, bad], 2, "node"),
+        (&[unnamed, &large, bad], 2, "names"),
+    ];
+    for (rows, line, kind) in cases {
+        let text = format!("{header}{}", rows.concat());
+        let groups = vec![group(&[], &[&text])];
+        for piece_bytes in [1, 64, 1 << 19, 1 << 22] {
+            let error = refused(&groups, piece_bytes, End::Stop, work(3, 3), 3);
+            let (_, found, reason) = refusal(error);
+            let found_kind = match reason {
+                Reason::NodeTooLarge => "node",
+                Reason::TooManyNames => "names",
+                Reason::Value { .. } => "value",
+                _ => "other",
+            };
+            assert_eq!((found, found_kind), (line, kind), "{piece_bytes}: {reason}");
+        }
+    }
+}
+
+#[test]
+fn a_reader_that_panics_leaves_a_load_that_can_only_be_given_up() {
+    let mut rows = String::from("n:int\n");
+    rows.push_str(&"1\n".repeat(50));
+    for (threads, pieces) in [(1, 1), (4, 8)] {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("db");
+        let load = BulkLoad::begin(&path).unwrap();
+        let sources = sources(&vec![group(&[], &[&rows])], 8, End::Panic);
+        let caught = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            load_nodes(&load, sources, work(threads, pieces)).map(|_| ())
+        }));
+        assert!(caught.is_err());
+        // The threads have ended: no handle is held, and none was finished.
+        let given_up = load.finish_rows(Vec::new(), &[]).unwrap_err().to_string();
+        assert!(given_up.contains("given up"), "{given_up}");
     }
 }

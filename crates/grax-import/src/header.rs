@@ -72,6 +72,14 @@ pub struct Header {
 type Refusal = (Option<String>, Reason);
 
 impl Header {
+    /// The labels given for every node of the group.
+    pub(crate) fn group_labels(&self) -> &[String] {
+        match &self.group {
+            GroupKind::Nodes { labels } => labels,
+            GroupKind::Relationships { .. } => &[],
+        }
+    }
+
     /// Property names in column order; a row refers to them by index.
     pub fn properties(&self) -> &[String] {
         &self.properties

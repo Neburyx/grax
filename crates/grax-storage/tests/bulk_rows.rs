@@ -712,6 +712,22 @@ fn indexed_stretches(rows: BulkRows<'_>, graph: &Graph, size: usize, cut: usize)
     built
 }
 
+/// Folds the node counts of the stretches into the first of them, or into the last.
+fn absorb_all(built: &mut [Stretch], into_last: bool) {
+    if into_last {
+        built.reverse();
+    }
+    for at in 0..built.len() {
+        let (head, tail) = built.split_at_mut(at + 1);
+        for later in tail {
+            head[at].absorb_counts(later);
+        }
+    }
+    if into_last {
+        built.reverse();
+    }
+}
+
 /// The graph loaded normally, then each index created and built.
 fn normal_indexed_load(path: &Path, graph: &Graph) {
     normal_load(path, graph);
@@ -746,7 +762,11 @@ fn an_indexed_load_holds_what_a_normal_load_and_its_index_builds_hold() {
     for (size, cut) in [(5, 1), (1, 3), (100, 7), (7, 1000)] {
         let loaded = scratch.path(&format!("loaded-{size}-{cut}"));
         let load = begin(&loaded);
-        let built = indexed_stretches(load.rows().unwrap(), &graph, size, cut);
+        let mut built = indexed_stretches(load.rows().unwrap(), &graph, size, cut);
+        // The counts of the nodes held in one stretch or another are the same load.
+        if size < 7 {
+            absorb_all(&mut built, size == 1);
+        }
         load.finish_rows(built, &named()).unwrap();
         assert_eq!(indexed_rows_of(&loaded), expected, "{size} {cut}");
         let database = Database::open(&loaded).unwrap();

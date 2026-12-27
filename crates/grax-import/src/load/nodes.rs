@@ -13,7 +13,7 @@ use grax_wire::{
     convert_value, EntityNameResolver, WireCell, WireError, WireNode, MAX_VALUE_BYTES,
 };
 
-use super::flow::{Flow, InFlight, Job};
+use super::flow::{Flow, InFlight, Job, Team};
 use super::names::MAX_NAME_BYTES;
 use super::{LoadError, Names, SinkError};
 use crate::places::Places;
@@ -52,8 +52,15 @@ pub struct Nodes<S> {
     pub(crate) places: Places,
 }
 
-/// The ids of a piece's labels and property keys.
-type Ids = (Vec<LabelId>, Vec<PropKeyId>);
+/// The ids of a piece's names.
+struct Ids {
+    /// Of the labels, by place.
+    labels: Vec<LabelId>,
+    /// By the header's property number.
+    keys: Vec<PropKeyId>,
+    /// The line whose names did not fit, and why; the ids of the rows before it are all there.
+    refused: Option<(u64, Reason)>,
+}
 
 /// What the pieces settle in turn.
 struct Settled {
@@ -93,16 +100,15 @@ pub(super) fn load_within<R: Read, S: NodeSink>(
     ));
     // All handles first: nothing may fail between the first thread and the last join.
     let handles: Result<Vec<_>, _> = work.sinks.iter().map(|_| load.rows_handle()).collect();
-    let mut threads = Vec::with_capacity(work.sinks.len());
+    let mut team = Team::new(&flow);
     let mut unstarted = None;
-    let closer = flow.closer();
     for (sink, rows) in work.sinks.into_iter().zip(handles?) {
         let flow = Arc::clone(&flow);
         let spawned = std::thread::Builder::new()
             .name("grax-import-worker".to_owned())
             .spawn(move || run(&flow, rows, sink));
         match spawned {
-            Ok(thread) => threads.push(thread),
+            Ok(thread) => team.add(thread),
             Err(error) => {
                 unstarted = Some(error);
                 break;
@@ -113,15 +119,7 @@ pub(super) fn load_within<R: Read, S: NodeSink>(
         Some(_) => Places::default(),
         None => cut(&flow, sources),
     };
-    drop(closer);
-    let mut sinks = Vec::with_capacity(threads.len());
-    let mut panicked = false;
-    for thread in threads {
-        match thread.join() {
-            Ok(sink) => sinks.push(sink),
-            Err(_) => panicked = true,
-        }
-    }
+    let (sinks, panicked) = team.join();
     if let Some(error) = unstarted {
         return Err(LoadError::Thread(error));
     }
@@ -185,11 +183,16 @@ fn run<S: NodeSink>(flow: &Flow<Settled>, rows: RowsHandle, mut sink: S) -> S {
     let mut parsed = Parsed::default();
     while let Some(job) = flow.next_job() {
         let _in_flight = InFlight::new(flow, job.number);
+        // A row that is refused ends the reading; what stands before it is still checked.
+        let refused = parsed.read(&mut parser, &job);
         let done = parsed
-            .read(&mut parser, &job)
-            .and_then(|()| parsed.write(flow, rows.rows(), &job, &mut sink));
+            .write(flow, rows.rows(), &job, &mut sink)
+            .and_then(|()| refused.map_or(Ok(()), Err));
         if let Err(error) = done {
             flow.fail(job.number, error);
+        }
+        if parsed.give_back(job.options.piece_bytes) {
+            parser = Parser::default();
         }
         flow.give_back(job.piece);
     }
@@ -213,35 +216,52 @@ struct NodeData {
 struct Parsed {
     ids: String,
     rows: Vec<NodeData>,
-    /// Of each row, its labels as places in `label_names`, each once.
+    /// The labels of the piece's group, as places in `label_names`: every row has them.
+    group_labels: Vec<usize>,
+    /// Of each row, the other labels it has, each once.
     labels: Vec<usize>,
     /// Of each row, its values by the header's property number.
     props: Vec<(usize, Value)>,
     /// The labels of the piece in the order of first use, each with the line of it.
     label_names: Vec<(String, u64)>,
     label_places: HashMap<String, usize>,
+    /// By place: the number, from 1, of the last row that took the label; the largest number
+    /// for a label of the group.
+    taken: Vec<usize>,
     /// The header's properties that the piece stores, in the order of first use.
     used: Vec<(usize, u64)>,
     seen: Vec<bool>,
 }
 
+/// The multiple of a piece's size that the buffers for its rows may stay at.
+const KEPT: usize = 16;
+
 impl Parsed {
-    fn read(&mut self, parser: &mut Parser, job: &Job) -> Result<(), LoadError> {
+    /// Reads the rows of the piece up to the first that is refused.
+    fn read(&mut self, parser: &mut Parser, job: &Job) -> Option<LoadError> {
         self.ids.clear();
         self.rows.clear();
+        self.group_labels.clear();
         self.labels.clear();
         self.props.clear();
         self.label_names.clear();
         self.label_places.clear();
+        self.taken.clear();
         self.used.clear();
         self.seen.clear();
         self.seen.resize(job.header.properties().len(), false);
+        let group = job.header.group_labels();
+        let mut group_bytes = 0;
         let mut rows = parser.rows(&job.header, job.options, &job.piece);
         let mut at = 0;
         while let Some(row) = rows.next() {
-            let Row::Node(node) = row? else {
-                let reason = Reason::WrongKind("relationships".to_owned());
-                return Err(refusal(&job.piece, 1, reason));
+            let node = match row {
+                Ok(Row::Node(node)) => node,
+                Ok(Row::Relationship(_)) => {
+                    let reason = Reason::WrongKind("relationships".to_owned());
+                    return Some(refusal(&job.piece, 1, reason));
+                }
+                Err(error) => return Some(error.into()),
             };
             let line = node.line;
             let id = node.id.map(|(space, id)| {
@@ -249,18 +269,22 @@ impl Parsed {
                 self.ids.push_str(id);
                 (space, start..self.ids.len())
             });
-            let first_label = self.labels.len();
-            for label in node.labels() {
-                let place = match self.label_places.get(label) {
-                    Some(&place) => place,
-                    None => {
-                        let place = self.label_names.len();
-                        self.label_names.push((label.to_owned(), line));
-                        self.label_places.insert(label.to_owned(), place);
-                        place
+            if at == 0 {
+                for label in group {
+                    let place = self.place(label, line);
+                    if self.taken[place] != usize::MAX {
+                        self.taken[place] = usize::MAX;
+                        self.group_labels.push(place);
+                        group_bytes += 6 * label.len() + 3;
                     }
-                };
-                if !self.labels[first_label..].contains(&place) {
+                }
+            }
+            let number = self.rows.len() + 1;
+            let first_label = self.labels.len();
+            for label in node.own_labels() {
+                let place = self.place(label, line);
+                if self.taken[place] < number {
+                    self.taken[place] = number;
                     self.labels.push(place);
                 }
             }
@@ -277,17 +301,47 @@ impl Parsed {
                 labels: first_label..self.labels.len(),
                 props: first_prop..self.props.len(),
             };
-            if self.answer_too_large(job, &row, job.first_id + at) {
-                return Err(refusal(&job.piece, line, Reason::NodeTooLarge));
+            if self.answer_too_large(job, &row, group_bytes, job.first_id + at) {
+                return Some(refusal(&job.piece, line, Reason::NodeTooLarge));
             }
             self.rows.push(row);
             at += 1;
         }
-        Ok(())
+        None
+    }
+
+    fn place(&mut self, label: &str, line: u64) -> usize {
+        if let Some(&place) = self.label_places.get(label) {
+            return place;
+        }
+        let place = self.label_names.len();
+        self.label_names.push((label.to_owned(), line));
+        self.label_places.insert(label.to_owned(), place);
+        self.taken.push(0);
+        place
+    }
+
+    /// The bytes the buffers for rows hold on to, roughly.
+    fn held(&self) -> usize {
+        self.ids.capacity()
+            + self.rows.capacity() * size_of::<NodeData>()
+            + self.labels.capacity() * size_of::<usize>()
+            + self.props.capacity() * size_of::<(usize, Value)>()
+            + self.label_names.capacity() * size_of::<(String, u64)>()
+            + self.label_places.capacity() * size_of::<(String, usize)>()
+    }
+
+    /// Drops the buffers if a piece has made them far larger than a piece usually does.
+    fn give_back(&mut self, piece_bytes: usize) -> bool {
+        let large = self.held() > KEPT * piece_bytes.max(1 << 16);
+        if large {
+            *self = Self::default();
+        }
+        large
     }
 
     /// Whether the node is more than one answer value may be.
-    fn answer_too_large(&self, job: &Job, row: &NodeData, id: u64) -> bool {
+    fn answer_too_large(&self, job: &Job, row: &NodeData, group_bytes: usize, id: u64) -> bool {
         let names = job.header.properties();
         let labels = &self.labels[row.labels.clone()];
         let props = &self.props[row.props.clone()];
@@ -296,15 +350,19 @@ impl Parsed {
         let prop_bytes = props
             .iter()
             .map(|(p, value)| 6 * names[*p].len() + 4 + at_most(value));
-        if 256 + label_bytes.sum::<usize>() + prop_bytes.sum::<usize>() <= MAX_VALUE_BYTES {
+        if 256 + group_bytes + label_bytes.sum::<usize>() + prop_bytes.sum::<usize>()
+            <= MAX_VALUE_BYTES
+        {
             return false;
         }
         let cell = WireCell::Node(WireNode {
             // Every id of a database is written equally long.
             db: DatabaseId(u128::MAX),
             id: NodeId(id),
-            labels: labels
+            labels: self
+                .group_labels
                 .iter()
+                .chain(labels)
                 .map(|&l| self.label_names[l].0.clone())
                 .collect(),
             props: props
@@ -320,30 +378,39 @@ impl Parsed {
     }
 
     /// Gives the piece's names their ids, row by row, so that where the room for names ends
-    /// does not depend on the pieces. Returns the label ids by place and the property key ids by
-    /// the header's numbers, or the line that did not fit.
-    fn settle(&self, job: &Job, settled: &mut Settled) -> Result<Ids, (u64, Reason)> {
+    /// does not depend on the pieces.
+    fn settle(&self, job: &Job, settled: &mut Settled) -> Ids {
         let header = job.header.properties();
         let room = &mut settled.name_room;
-        let mut labels = Vec::with_capacity(self.label_names.len());
-        let mut keys = vec![PropKeyId(0); header.len()];
+        let mut ids = Ids {
+            labels: Vec::with_capacity(self.label_names.len()),
+            keys: vec![PropKeyId(0); header.len()],
+            refused: None,
+        };
         let mut used = self.used.iter().peekable();
         let mut new_labels = self.label_names.iter().peekable();
         loop {
             let label_line = new_labels.peek().map(|(_, line)| *line);
             let key_line = used.peek().map(|(_, line)| *line);
             let label_next = match (label_line, key_line) {
-                (None, None) => return Ok((labels, keys)),
+                (None, None) => return ids,
                 (label, key) => label.is_some_and(|label| key.is_none_or(|key| label <= key)),
             };
             if label_next {
                 if let Some((name, line)) = new_labels.next() {
-                    let id = settled.labels.id(name, room);
-                    labels.push(LabelId(id.map_err(|reason| (*line, reason))?));
+                    match settled.labels.id(name, room) {
+                        Ok(id) => ids.labels.push(LabelId(id)),
+                        Err(reason) => ids.refused = Some((*line, reason)),
+                    }
                 }
             } else if let Some(&(property, line)) = used.next() {
-                let id = settled.prop_keys.id(&header[property], room);
-                keys[property] = PropKeyId(id.map_err(|reason| (line, reason))?);
+                match settled.prop_keys.id(&header[property], room) {
+                    Ok(id) => ids.keys[property] = PropKeyId(id),
+                    Err(reason) => ids.refused = Some((line, reason)),
+                }
+            }
+            if ids.refused.is_some() {
+                return ids;
             }
         }
     }
@@ -361,19 +428,21 @@ impl Parsed {
         let Some(settled) = settled else {
             return Ok(());
         };
-        let (label_ids, keys) =
-            settled.map_err(|(line, reason)| refusal(&job.piece, line, reason))?;
+        let Ids {
+            labels: label_ids,
+            keys,
+            refused,
+        } = settled;
+        let fits = |line| refused.as_ref().is_none_or(|(end, _)| line < *end);
 
         let mut writer = rows.nodes(job.first_id)?;
         let mut props = self.props.drain(..);
         let mut labels = Vec::new();
-        for (id, row) in (job.first_id..).zip(&self.rows) {
+        let rows_with_names = self.rows.iter().take_while(|row| fits(row.line));
+        for (id, row) in (job.first_id..).zip(rows_with_names) {
             labels.clear();
-            labels.extend(
-                self.labels[row.labels.clone()]
-                    .iter()
-                    .map(|&l| label_ids[l]),
-            );
+            let own = &self.labels[row.labels.clone()];
+            labels.extend(self.group_labels.iter().chain(own).map(|&l| label_ids[l]));
             let values: PropMap = props
                 .by_ref()
                 .take(row.props.len())
@@ -392,8 +461,16 @@ impl Parsed {
             }
         }
         drop(props);
-        let stretch = writer.finish()?;
-        flow.keep(|settled| settled.stretches.push((job.number, stretch)));
+        if let Some((line, reason)) = refused {
+            return Err(refusal(&job.piece, line, reason));
+        }
+        let mut stretch = writer.finish()?;
+        flow.keep(|settled| {
+            if let Some((_, first)) = settled.stretches.first_mut() {
+                first.absorb_counts(&mut stretch);
+            }
+            settled.stretches.push((job.number, stretch));
+        });
         Ok(())
     }
 }
@@ -440,5 +517,39 @@ impl EntityNameResolver for NoNames {
 
     fn propkey(&self, _: PropKeyId) -> Result<&str, WireError> {
         Err(WireError::InvalidEntity)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+    use std::path::Path;
+
+    use super::*;
+    use crate::{GroupKind, Options, Spaces};
+
+    #[test]
+    fn buffers_that_a_piece_blew_up_are_dropped() {
+        let labels: Vec<String> = (0..100_000).map(|n| format!("L{n}")).collect();
+        let text = format!(":LABEL\n{}\n", labels.join(";"));
+        let files = vec![(Path::new("a").into(), Cursor::new(text.into_bytes()))];
+        let kind = GroupKind::Nodes { labels: Vec::new() };
+        let mut spaces = Spaces::default();
+        let mut source = Source::new(files, kind, Options::default(), &mut spaces).unwrap();
+        let mut piece = Piece::default();
+        assert!(source.next_piece(&mut piece).unwrap());
+        let job = Job {
+            number: 0,
+            first_id: 0,
+            header: Arc::clone(source.header()),
+            options: source.options(),
+            piece,
+        };
+        let mut parsed = Parsed::default();
+        assert!(parsed.read(&mut Parser::default(), &job).is_none());
+        let large = parsed.held();
+        assert!(!parsed.give_back(large));
+        assert!(parsed.give_back(1));
+        assert!(parsed.held() == 0, "{}", parsed.held());
     }
 }

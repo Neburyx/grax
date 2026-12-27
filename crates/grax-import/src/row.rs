@@ -30,19 +30,20 @@ pub struct NodeRow<'a> {
 impl<'a> NodeRow<'a> {
     /// The group's labels, then the column's; a label may come more than once.
     pub fn labels(&self) -> impl Iterator<Item = &'a str> + use<'a> {
+        let given = self.header.group_labels().iter().map(String::as_str);
+        given.chain(self.own_labels())
+    }
+
+    /// Those of the column alone.
+    pub(crate) fn own_labels(&self) -> impl Iterator<Item = &'a str> + use<'a> {
         let (header, fields, text) = (self.header, self.fields, self.text);
         let delimiter = char::from(self.array_delimiter);
-        let given = match &header.group {
-            GroupKind::Nodes { labels } => labels.as_slice(),
-            GroupKind::Relationships { .. } => &[],
-        };
         let columns = header.columns.iter().enumerate();
-        let own = columns
+        columns
             .filter(|(_, column)| matches!(column.kind, Kind::Label))
             .map(move |(index, _)| fields.get(text, index).0)
             .filter(|cell| !cell.is_empty())
-            .flat_map(move |cell| cell.split(delimiter));
-        given.iter().map(String::as_str).chain(own)
+            .flat_map(move |cell| cell.split(delimiter))
     }
 }
 

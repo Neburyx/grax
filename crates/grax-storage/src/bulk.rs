@@ -7,11 +7,12 @@ mod rows;
 #[cfg(any(test, feature = "fault-injection"))]
 pub use rows::{
     AdjacencyGroup, AdjacencyWriter, BulkIndex, BulkRows, DegreeWriter, EdgeWriter, IndexWriter,
-    LabelIndexWriter, LoopWriter, NodeWriter, PairWriter, Stretch,
+    LabelIndexWriter, LoopWriter, NodeWriter, PairWriter, RowsHandle, Stretch,
 };
 
 use check::{Check, Tally};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use grax_core::{DatabaseId, LabelId, PropKeyId};
@@ -103,10 +104,13 @@ pub type BulkHook = Box<dyn FnMut(BulkStep, &Path) -> Result<(), StorageError>>;
 /// A load into a database that does not exist yet. Dropped before [`BulkLoad::finish`] reaches
 /// the removal of the marker, it removes the folders it made, as long as they are still those.
 pub struct BulkLoad {
-    store: SelectedBulkStore,
+    /// Each `RowsHandle` shares this, the work folder and the path lock.
+    store: Arc<SelectedBulkStore>,
     id: u128,
     folder: Option<OwnedFolder>,
-    work: Option<OwnedFolder>,
+    work: Option<Arc<OwnedFolder>>,
+    /// Set by a `RowsHandle` that was dropped before it was finished.
+    broken: Arc<AtomicBool>,
     path: PathBuf,
     hook: Option<BulkHook>,
     /// Set once the marker may be gone: from then on the database folder is never removed.
@@ -115,7 +119,7 @@ pub struct BulkLoad {
     /// left where it is.
     unheld: bool,
     /// Held to the end, after the engine is released.
-    _path_lock: PathLock,
+    path_lock: Arc<PathLock>,
 }
 
 impl BulkLoad {
@@ -151,15 +155,16 @@ impl BulkLoad {
         let mut store = SelectedBulkStore::new(folder.path(), &options);
         prepare(&mut store);
         let mut load = Self {
-            store,
+            store: Arc::new(store),
             id,
             folder: Some(folder),
             work: None,
+            broken: Arc::default(),
             path,
             hook,
             publishing: false,
             unheld: false,
-            _path_lock: admission.into_path_lock(),
+            path_lock: Arc::new(admission.into_path_lock()),
         };
         match load.prepare_folders() {
             Ok(()) => Ok(load),
@@ -171,11 +176,11 @@ impl BulkLoad {
         flush_parent(&self.path)?;
         self.at(BulkStep::Reserved)?;
         self.verify_folder()?;
-        self.store.create()?;
+        self.store_mut()?.create()?;
         self.at(BulkStep::Created)?;
         let mut work = self.path.clone().into_os_string();
         work.push(".import-tmp");
-        self.work = Some(OwnedFolder::create(Path::new(&work))?);
+        self.work = Some(Arc::new(OwnedFolder::create(Path::new(&work))?));
         self.at(BulkStep::WorkFolderMade)
     }
 
@@ -191,8 +196,15 @@ impl BulkLoad {
     }
 
     fn work_folder(&self) -> Result<&OwnedFolder, StorageError> {
-        let work = self.work.as_ref();
+        let work = self.work.as_deref();
         work.ok_or_else(|| StorageError::Io("no work folder".to_owned()))
+    }
+
+    /// The engine, to open or close it: only while no `RowsHandle` shares it.
+    fn store_mut(&mut self) -> Result<&mut SelectedBulkStore, StorageError> {
+        Arc::get_mut(&mut self.store).ok_or_else(|| {
+            StorageError::Io("the load cannot go on while a row handle is held".to_owned())
+        })
     }
 
     #[cfg(any(test, feature = "fault-injection"))]
@@ -236,6 +248,12 @@ impl BulkLoad {
         counters: &BulkCounters,
         indexes: Vec<(LabelId, PropKeyId)>,
     ) -> Result<BulkReport, StorageError> {
+        self.store_mut()?;
+        if self.broken.load(Ordering::Relaxed) {
+            return Err(StorageError::Io(
+                "a row handle was not finished: the load can only be given up".to_owned(),
+            ));
+        }
         self.store.check_parts(self.id, parts)?;
         self.at(BulkStep::BeforeIngest)?;
         for family in CfId::ALL {
@@ -251,17 +269,17 @@ impl BulkLoad {
         session.commit()?;
         self.at(BulkStep::AfterMeta)?;
         self.at(BulkStep::BeforeClose)?;
-        self.store.close()?;
+        self.store_mut()?.close()?;
         self.unheld = true;
         self.at(BulkStep::AfterClose)?;
         self.verify_folder()?;
-        self.store.reopen()?;
+        self.store_mut()?.reopen()?;
         self.unheld = false;
         self.at(BulkStep::BeforeVerify)?;
         let check = Arc::new(Check::new(*counters, uuid, indexes));
         let rows = Arc::clone(&check);
         let tallies = self
-            .store
+            .store_mut()?
             .verify(parts, move |family, tally: &mut Tally, key, value| {
                 rows.row(family, tally, key, value)
             })?;
@@ -273,7 +291,7 @@ impl BulkLoad {
         self.store.drop_marker()?;
         self.at(BulkStep::AfterDrop)?;
         self.at(BulkStep::BeforeFinalClose)?;
-        self.store.close()?;
+        self.store_mut()?.close()?;
         self.at(BulkStep::AfterFinalClose)?;
         self.verify_folder()?;
         let work_folder_left = self
@@ -323,19 +341,23 @@ impl BulkLoad {
     }
 
     /// Releases the engine, removes the work folder's table files, and removes the folders that can
-    /// still be verified; returns those left.
+    /// still be verified; returns those left. While a `RowsHandle` is held, all stay.
     fn abandon(&mut self) -> Vec<String> {
-        self.store.release();
+        match Arc::get_mut(&mut self.store) {
+            Some(store) => store.release(),
+            None => {
+                let work = self.work.as_deref();
+                let folders = [work, self.folder.as_ref()];
+                return folders.into_iter().flatten().map(said).collect();
+            }
+        }
         let work = self.work.take();
         let work = work.filter(|work| work.remove_with(&self.store.made_files()).is_err());
         let folder = self.folder.take();
         let folder =
             folder.filter(|folder| self.unheld || folder.remove(engine_file_name).is_err());
-        [work, folder]
-            .into_iter()
-            .flatten()
-            .map(|folder| said(&folder))
-            .collect()
+        let folders = [work.as_deref(), folder.as_ref()];
+        folders.into_iter().flatten().map(said).collect()
     }
 
     fn at(&mut self, step: BulkStep) -> Result<(), StorageError> {

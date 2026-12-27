@@ -7,8 +7,8 @@ use std::sync::Mutex;
 
 use grax_core::{LabelId, NodeId, PropKeyId, PropMap, RelTypeId, Value};
 use grax_storage::{
-    AdjacencyGroup, BulkEngineSettings, BulkIndex, BulkLoad, BulkRows, Database, DictKind,
-    EdgeRecord, NodeRecord, SegmentOutcome, StorageError, Stretch,
+    path_is_claimed_for_test, AdjacencyGroup, BulkEngineSettings, BulkIndex, BulkLoad, BulkRows,
+    Database, DictKind, EdgeRecord, NodeRecord, SegmentOutcome, StorageError, Stretch,
 };
 use proptest::prelude::*;
 
@@ -877,4 +877,69 @@ fn an_indexed_load_lives_on_like_any_other_database() {
     assert_eq!(indexed_rows_of(&backup), expected);
     let copy = Database::open(&backup).unwrap();
     copy.verify_consistency_for_test().unwrap();
+}
+
+/// Loads the fixed graph through a handle on another thread.
+fn through_a_handle(load: &BulkLoad) -> Vec<Stretch> {
+    let handle = load.rows_handle().unwrap();
+    let thread = std::thread::spawn(move || {
+        let built = stretches(handle.rows(), &fixed(), 3, 1);
+        handle.finish();
+        built
+    });
+    thread.join().unwrap()
+}
+
+#[test]
+fn a_load_written_through_a_finished_handle_is_published() {
+    let scratch = Scratch::new();
+    let path = scratch.path("loaded");
+    let load = begin(&path);
+    let built = through_a_handle(&load);
+    load.finish_rows(built).unwrap();
+    Database::open(&path).unwrap().close().unwrap();
+}
+
+#[test]
+fn a_held_handle_keeps_the_load_from_being_finished_or_removed() {
+    for finishing in [true, false] {
+        let scratch = Scratch::new();
+        let path = scratch.path("loaded");
+        let load = begin(&path);
+        let built = through_a_handle(&load);
+        let held = load.rows_handle().unwrap();
+        if finishing {
+            let error = load.finish_rows(built).unwrap_err().to_string();
+            assert!(error.contains("row handle"), "{error}");
+            assert!(error.contains("left in place"), "{error}");
+        } else {
+            drop(load);
+        }
+        // The folders stay, and nobody else may take the path.
+        assert!(path.is_dir() && scratch.path("loaded.import-tmp").is_dir());
+        assert!(path_is_claimed_for_test(&path).unwrap());
+        assert!(Database::open(&path).is_err());
+        held.finish();
+        assert!(!path_is_claimed_for_test(&path).unwrap());
+    }
+}
+
+#[test]
+fn a_handle_that_was_not_finished_leaves_a_load_that_is_given_up() {
+    for panics in [true, false] {
+        let scratch = Scratch::new();
+        let path = scratch.path("loaded");
+        let load = begin(&path);
+        let built = through_a_handle(&load);
+        let handle = load.rows_handle().unwrap();
+        let ended = std::thread::spawn(move || {
+            let _writer = handle.rows().nodes(0).unwrap();
+            assert!(!panics, "a worker that fails");
+        });
+        assert_eq!(ended.join().is_err(), panics);
+        let error = load.finish_rows(built).unwrap_err().to_string();
+        assert!(error.contains("given up"), "{error}");
+        assert!(!path.exists() && !scratch.path("loaded.import-tmp").exists());
+        assert!(!path_is_claimed_for_test(&path).unwrap());
+    }
 }

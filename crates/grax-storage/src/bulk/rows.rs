@@ -3,6 +3,8 @@
 //! stretches of each family in key order and derives the counts and counters from them.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use grax_core::{LabelId, NodeId, PropKeyId, PropMap, RelTypeId};
 
@@ -20,7 +22,7 @@ use crate::record::encode;
 use crate::tables::{
     k_degree, k_gen, k_index_def, k_label, k_node_ty, k_out, k_pair, k_prop_index,
 };
-use crate::{DictKind, StorageError};
+use crate::{DictKind, PathLock, StorageError};
 
 /// An index the load builds. Its number is its place in the list given to
 /// [`BulkRows::indexes`].
@@ -865,7 +867,55 @@ impl BulkRows<'_> {
     }
 }
 
+/// What a thread that cannot borrow the load writes rows through. While one is held the load is
+/// neither finished nor removed, and its path stays claimed. It has to be finished: one that is
+/// dropped instead, as by a panic, leaves a load that can only be given up.
+pub struct RowsHandle {
+    // The engine first: the path stays claimed until it is released.
+    store: Arc<SelectedBulkStore>,
+    work: Arc<OwnedFolder>,
+    load: u128,
+    broken: Arc<AtomicBool>,
+    finished: bool,
+    _path_lock: Arc<PathLock>,
+}
+
+impl RowsHandle {
+    pub fn rows(&self) -> BulkRows<'_> {
+        BulkRows {
+            store: &self.store,
+            load: self.load,
+            work: &self.work,
+        }
+    }
+
+    /// Says that every writer of this handle was finished and its stretch handed on.
+    pub fn finish(mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for RowsHandle {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.broken.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 impl BulkLoad {
+    pub fn rows_handle(&self) -> Result<RowsHandle, StorageError> {
+        let work = self.work.as_ref();
+        Ok(RowsHandle {
+            store: Arc::clone(&self.store),
+            work: Arc::clone(work.ok_or_else(|| invalid("no work folder"))?),
+            load: self.id,
+            broken: Arc::clone(&self.broken),
+            finished: false,
+            _path_lock: Arc::clone(&self.path_lock),
+        })
+    }
+
     pub fn rows(&self) -> Result<BulkRows<'_>, StorageError> {
         Ok(BulkRows {
             store: &self.store,

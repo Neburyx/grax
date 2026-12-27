@@ -51,6 +51,8 @@ pub struct ImportCounts {
     pub relationships: Arc<AtomicU64>,
     /// Set once the database is complete; what is left to do then cannot be cancelled.
     pub published: Arc<AtomicBool>,
+    /// Set when the folder of the sorts is made: from then on one that is there is this import's.
+    pub sorts_made: Arc<AtomicBool>,
 }
 
 /// The steps of an import, in their order.

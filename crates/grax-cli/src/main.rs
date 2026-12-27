@@ -9,8 +9,8 @@
 
 use std::io::{IsTerminal, Write as _};
 use std::process::ExitCode;
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::Arc;
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 // Phase 6 Slice 7, sub-slice 7a, Pass P2 REVISE round 2: the three entry points are called through
@@ -54,9 +54,16 @@ impl OutputSink for ProcessOutput {
     }
 }
 
-/// The output of an import, which must go on when what it says cannot be read: a line of
-/// progress that stderr does not take is dropped.
-struct ImportOutput;
+/// What the writer of an import's stderr is asked for.
+enum Said {
+    Text(String),
+    /// Answered when all that was asked before is written.
+    Flush(SyncSender<()>),
+}
+
+/// The output of an import. All it says to stderr goes through one thread, so that a stderr
+/// nobody reads holds up neither the import nor Ctrl-C.
+struct ImportOutput(SyncSender<Said>);
 
 impl OutputSink for ImportOutput {
     fn write_line_out(&mut self, text: &str) -> std::io::Result<()> {
@@ -64,25 +71,53 @@ impl OutputSink for ImportOutput {
     }
 
     fn write_line_err(&mut self, text: &str) {
-        say(text);
+        say(&self.0, format!("{text}\n"));
     }
 
     fn write_err_raw(&mut self, text: &str) {
-        let _ = write!(std::io::stderr(), "{text}");
+        say(&self.0, text.to_owned());
     }
 }
 
-fn say(line: &str) {
-    let _ = writeln!(std::io::stderr(), "{line}");
-}
-
-/// [`say`] on a thread of its own, so that a stderr nobody reads holds up no Ctrl-C.
-fn say_apart(line: String) -> Option<JoinHandle<()>> {
-    std::thread::Builder::new()
+fn stderr_writer() -> SyncSender<Said> {
+    let (queue, said) = std::sync::mpsc::sync_channel(256);
+    let write = move || {
+        for said in said {
+            match said {
+                Said::Text(text) => {
+                    let _ = write!(std::io::stderr(), "{text}");
+                }
+                Said::Flush(written) => {
+                    let _ = written.send(());
+                }
+            }
+        }
+    };
+    // Without the thread the lines are dropped, as they are when the queue is full.
+    let _ = std::thread::Builder::new()
         .name("grax-say".to_owned())
         .stack_size(grax_core::STATEMENT_THREAD_STACK_BYTES)
-        .spawn(move || say(&line))
-        .ok()
+        .spawn(write);
+    queue
+}
+
+fn say(queue: &SyncSender<Said>, text: String) {
+    let _ = queue.try_send(Said::Text(text));
+}
+
+/// Waits at most a second for what was said to be written.
+fn drain(queue: &SyncSender<Said>) {
+    let until = Instant::now() + Duration::from_secs(1);
+    let (written, done) = std::sync::mpsc::sync_channel(1);
+    let mut ask = Said::Flush(written);
+    while let Err(TrySendError::Full(again)) = queue.try_send(ask) {
+        if Instant::now() >= until {
+            return;
+        }
+        ask = again;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = done.recv_timeout(until.saturating_duration_since(Instant::now()));
 }
 
 /// Write `result` and a newline to `w` as it formats itself, then flush.
@@ -112,25 +147,26 @@ fn run() -> ExitCode {
     // gets no new behavior from the structured-observation tap existing at all.
     let tap = grax_cli::ObservationTap::new(grax_cli::DiscardObservation);
 
+    // The engine keeps every table file of a database open.
+    grax_storage::raise_open_file_limit();
+
     let mut args = std::env::args_os().skip(1).peekable();
     if args.next_if(|first| first == "import").is_some() {
-        let mut install = |pressed: Arc<dyn Fn() -> grax_cli::Interruption + Send + Sync>| {
-            let handle = move || match pressed() {
-                grax_cli::Interruption::Tell(line) => drop(say_apart(line)),
-                grax_cli::Interruption::Stop(line) => {
-                    let said = say_apart(line);
-                    let until = Instant::now() + Duration::from_secs(1);
-                    while said.as_ref().is_some_and(|said| !said.is_finished())
-                        && Instant::now() < until
-                    {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
+        let queue = stderr_writer();
+        let mut install = |pressed: grax_cli::Interrupt| {
+            let queue = queue.clone();
+            let handle = move || {
+                if pressed(&mut |line| say(&queue, line + "\n")) {
+                    drain(&queue);
                     std::process::exit(130);
                 }
             };
             ctrlc::set_handler(handle).map_err(|error| error.to_string())
         };
-        return grax_cli::execute_import(args.collect(), &mut ImportOutput, &mut install);
+        let mut out = ImportOutput(queue.clone());
+        let code = grax_cli::execute_import(args.collect(), &mut out, &mut install);
+        drain(&queue);
+        return code;
     }
 
     let parsed = parse_args(args);

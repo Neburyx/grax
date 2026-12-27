@@ -133,17 +133,12 @@ pub trait OutputSink {
     fn write_err_raw(&mut self, text: &str);
 }
 
-/// What a press of Ctrl-C during an import asks of the caller.
-pub enum Interruption {
-    /// Print the line and go on.
-    Tell(String),
-    /// Print the line and end the process with status 130.
-    Stop(String),
-}
+/// What a press of Ctrl-C during an import does. It is given where to say a line, and returns
+/// whether the caller is to end the process with status 130.
+pub type Interrupt = std::sync::Arc<dyn Fn(&mut dyn FnMut(String)) -> bool + Send + Sync>;
 
-/// Installs the closure as the process's SIGINT handler, which calls it for every press.
-pub type SigintInstaller<'a> =
-    &'a mut dyn FnMut(std::sync::Arc<dyn Fn() -> Interruption + Send + Sync>) -> Result<(), String>;
+/// Installs an [`Interrupt`] as the process's SIGINT handler, which calls it for every press.
+pub type SigintInstaller<'a> = &'a mut dyn FnMut(Interrupt) -> Result<(), String>;
 
 /// `grax import`, with `args` as they follow that word.
 pub fn execute_import(

@@ -69,7 +69,6 @@ pub(super) fn acquire(
     let limits = CloseLimits {
         time_limit: plan.close_time_limit(),
     };
-    grax_storage::raise_open_file_limit();
     let target = EngineIdentity::probe_target(path).map_err(|error| refused_storage(&error))?;
     let (storage, state) = if target.target_kind.is_some() {
         (open_existing(path, &target, holder, probes)?, "opened")
@@ -116,13 +115,28 @@ fn open_existing(
             if compared(&failure.error).is_none() {
                 refusal = with_identity(refusal, target);
             }
-            if let Some(shortfall) = grax_storage::open_file_shortfall(path) {
-                refusal = refusal.with_field("guidance", Some(&shortfall));
-            }
+            let shortfall = grax_storage::open_file_shortfall(path);
+            refusal = with_open_file_guidance(refusal, &failure.error, shortfall);
             refusal.with_field("open_phase", Some(&variant(&failure.phase)))
         })?;
     holder.open_report = Some(report);
     Ok(storage)
+}
+
+/// Names the limit on open files as a possible cause, where it is near what the database's files
+/// take. A refusal that compared identities is not that, and keeps the guidance it has.
+fn with_open_file_guidance(
+    refusal: Failure,
+    error: &StorageError,
+    shortfall: Option<String>,
+) -> Failure {
+    match shortfall.filter(|_| compared(error).is_none()) {
+        Some(why) => {
+            let guidance = format!("this may be the limit on open files: {why}");
+            refusal.with_field("guidance", Some(&guidance))
+        }
+        None => refusal,
+    }
 }
 
 /// Create the database. A create that loses a race keeps its own refusal, and nothing is removed.
@@ -568,6 +582,39 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn the_limit_on_open_files_is_named_once_and_replaces_no_other_guidance() {
+        let guided = |error: StorageError, shortfall: Option<&str>| {
+            let shortfall = shortfall.map(str::to_owned);
+            with_open_file_guidance(refused_storage(&error), &error, shortfall).fields
+        };
+        let io = || StorageError::Io("engine".to_owned());
+        assert_eq!(
+            guided(io(), Some("40 files")),
+            "error=Io guidance=this may be the limit on open files: 40 files"
+        );
+        assert_eq!(guided(io(), None), "error=Io");
+        let compared = StorageError::MigrationRequired {
+            found: 3,
+            expected: 4,
+            compatibility: Box::new(CompatibilityMismatch {
+                intended: IntendedIdentity {
+                    engine: EngineIdentity::of_this_build(),
+                    schema: 4,
+                },
+                detected: DetectedIdentity {
+                    target_kind: Some(DatabaseTargetKind::Directory),
+                    engine: RecordedEngine::NotRead,
+                    schema: Some(3),
+                    layout: LayoutFinding::NotInspected,
+                },
+            }),
+        };
+        let fields = guided(compared, Some("40 files"));
+        assert!(!fields.contains("open files"), "{fields}");
+        assert_eq!(fields.matches("guidance=").count(), 1, "{fields}");
     }
 
     #[test]

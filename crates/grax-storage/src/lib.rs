@@ -127,7 +127,7 @@ pub use memory_accounting::{
     NativeOverheadEvidence, NativeOverheadFigure, SharedCacheFigures, WriteBufferFigures,
 };
 #[doc(hidden)]
-pub use open_files::{open_file_shortfall, raise_open_file_limit};
+pub use open_files::{open_file_limits, open_file_shortfall, raise_open_file_limit};
 pub use open_report::{BudgetCheck, OpenPhase, OpenReport, OpenReportError, RecoveryBudget};
 pub use pressure::{
     MemoryPressure, PressureKind, PressureSignal, PressureState, PressureThresholds, Unverified,

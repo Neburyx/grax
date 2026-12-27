@@ -6,6 +6,7 @@ mod tests;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
 use grax_core::CancellationToken;
@@ -234,6 +235,7 @@ fn stages<R: Read>(
     let mut grant = reserved.map_err(sort_error)?;
     let folder = SortFolder::create_reporting(settings.folder, Arc::clone(settings.folder_left))
         .map_err(sort_error)?;
+    settings.counts.sorts_made.store(true, Ordering::SeqCst);
     let making = Making {
         folder: &folder,
         writers: plan.threads,

@@ -1,15 +1,25 @@
 //! The limit on the files a process may have open. The engine keeps every table file of a
-//! database open, so a large database needs more than the usual soft limit. Only a program calls
-//! these: the limit is the whole process's.
+//! database open, so a large database needs more than the usual soft limit. The limit is the
+//! whole process's, so only the `main` of a program raises it.
 
 use std::path::Path;
 
 /// What is open beside the table files: the logs, the lock, the manifest and the program's own.
 const OTHER_FILES: u64 = 64;
 
-/// Raises the soft limit as far as the hard one allows, and returns what it is then. `None` where
-/// no limit is known.
-pub fn raise_open_file_limit() -> Option<u64> {
+/// The soft limit and the hard one; `None` where there is none or it is not known.
+pub fn open_file_limits() -> Option<(u64, Option<u64>)> {
+    #[cfg(unix)]
+    {
+        let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+        Some((limit.current?, limit.maximum))
+    }
+    #[cfg(not(unix))]
+    None
+}
+
+/// Raises the soft limit as far as the hard one allows.
+pub fn raise_open_file_limit() {
     #[cfg(unix)]
     {
         use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
@@ -26,19 +36,13 @@ pub fn raise_open_file_limit() -> Option<u64> {
             };
             let _ = setrlimit(Resource::Nofile, raised);
         }
-        getrlimit(Resource::Nofile).current
     }
-    #[cfg(not(unix))]
-    None
 }
 
 /// Why this process may not be able to hold `database` open, if its limit is near or under what
 /// the database's files take.
 pub fn open_file_shortfall(database: &Path) -> Option<String> {
-    #[cfg(unix)]
-    let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile).current?;
-    #[cfg(not(unix))]
-    let limit = u64::MAX;
+    let (limit, _) = open_file_limits()?;
     let entries = std::fs::read_dir(database).ok()?.flatten();
     let tables = entries
         .filter(|entry| entry.path().extension().is_some_and(|e| e == "sst"))

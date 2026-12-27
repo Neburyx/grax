@@ -72,7 +72,6 @@ pub(crate) use statement_worker::{WorkerOutcome, WorkerSlot};
 /// this module still construct `EmbeddedBackend::new(&database)` directly against the raw handle, as
 /// they always have.
 pub(crate) fn open_database(path: &Path) -> Result<grax::Database, grax::Error> {
-    grax_storage::raise_open_file_limit();
     grax::Database::open(path)
 }
 
@@ -126,10 +125,13 @@ impl std::fmt::Display for CloseFailure {
     }
 }
 
-/// What to say of a database that did not open: the limit on open files, where that is short.
+/// What to say of a database that did not open. Where the limit on open files is near what its
+/// files take, that is named as a possible cause.
 pub(crate) fn open_failure(path: &Path, error: &grax::Error) -> String {
-    let why = grax_storage::open_file_shortfall(path).unwrap_or_else(|| error.to_string());
-    format!("error: failed to open database {path:?}: {why}")
+    let shortfall = grax_storage::open_file_shortfall(path);
+    let limit = shortfall.map(|why| format!("\nthis may be the limit on open files: {why}"));
+    let limit = limit.unwrap_or_default();
+    format!("error: failed to open database {path:?}: {error}{limit}")
 }
 
 /// Open `path` for `main.rs`'s own `PreparedTarget::Embedded` variant (Phase 6 Slice 5, sub-slice

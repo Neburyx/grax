@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,7 +19,7 @@ use grax_import::{
     LoadError, Options, Source, Spaces, StepRoom,
 };
 
-use crate::{Interruption, OutputSink, SigintInstaller};
+use crate::{Interrupt, OutputSink, SigintInstaller};
 use arguments::{Command, Group};
 use grax_storage::bulk_work_folder;
 
@@ -44,7 +44,7 @@ pub(crate) fn execute(
             return ExitCode::FAILURE;
         }
     };
-    match run(command, out, install_sigint) {
+    match run(command, out, install_sigint, machine::free_bytes) {
         Ok(()) => ExitCode::SUCCESS,
         Err(what) => {
             out.write_line_err(&format!("error: {what}"));
@@ -62,6 +62,7 @@ fn run(
     mut command: Command,
     out: &mut dyn OutputSink,
     install_sigint: SigintInstaller<'_>,
+    free: fn(&Path) -> io::Result<u64>,
 ) -> Result<(), String> {
     let database = &command.database.clone();
     let work = bulk_work_folder(database);
@@ -119,9 +120,8 @@ fn run(
     let relationships = relationships.collect::<Result<Vec<_>, _>>()?;
     let cancel = CancellationToken::new();
     let counts = ImportCounts::default();
-    let begun = Arc::new(AtomicBool::new(false));
     // Before anything is written, which may wait for a reader that never comes.
-    install_sigint(interrupts(cancel.clone(), &command, &counts, &begun))?;
+    install_sigint(interrupts(cancel.clone(), &command, &counts))?;
     out.write_line_err(&chosen(&command, threads, memory));
     warn_of_room(&command, node_bytes, relationship_bytes, out);
     let started = Instant::now();
@@ -132,6 +132,7 @@ fn run(
             nodes: Arc::clone(&counts.nodes),
             relationships: Arc::clone(&counts.relationships),
             published: Arc::clone(&counts.published),
+            sorts_made: Arc::clone(&counts.sorts_made),
         };
         // Named for the panic hook, and given the stack of a thread that works on a database.
         std::thread::Builder::new()
@@ -139,7 +140,6 @@ fn run(
             .stack_size(grax_core::STATEMENT_THREAD_STACK_BYTES)
             .spawn(move || {
                 let progress = |step| {
-                    begun.store(true, Ordering::SeqCst);
                     let _ = events.send(Event::Step(step));
                 };
                 let room = |room: &StepRoom| {
@@ -152,7 +152,7 @@ fn run(
                     progress: &progress,
                     counts: &counts,
                     temp: command.temp.as_deref(),
-                    free: &machine::free_bytes,
+                    free: &free,
                     room: &room,
                     require_room: command.space_check,
                 };
@@ -169,7 +169,18 @@ fn run(
         out.write_line_err("the database was complete before the import could be cancelled");
     }
     let written = print_report(database, &report, threads, started.elapsed(), out);
-    written.map_err(|error| format!("the database is complete; its report is not: {error}"))
+    written.map_err(|error| {
+        for left in left_in_place(&report) {
+            out.write_line_err(&left);
+        }
+        format!("the database is complete; its report is not: {error}")
+    })
+}
+
+fn left_in_place(report: &ImportReport) -> impl Iterator<Item = String> + '_ {
+    let left = [&report.work_folder_left, &report.sort_folder_left];
+    let left = left.into_iter().flatten();
+    left.map(|left| format!("note: left in place: {}", left.display()))
 }
 
 fn explained(error: &LoadError) -> String {
@@ -189,13 +200,18 @@ fn explained(error: &LoadError) -> String {
 fn enough_open_files(nodes: u64, relationships: u64, piece: usize) -> Result<(), String> {
     let pieces = nodes / piece as u64;
     let need = 512 + 2 * pieces + nodes.saturating_add(relationships) / (8 << 20);
-    match grax_storage::raise_open_file_limit() {
-        Some(limit) if limit < need => Err(format!(
-            "the import may need {need} open files and this process may have only {limit}: raise \
-             the hard limit (`ulimit -n`)"
-        )),
+    match grax_storage::open_file_limits() {
+        Some((soft, hard)) if soft < need => Err(too_few_files(need, soft, hard)),
         _ => Ok(()),
     }
+}
+
+fn too_few_files(need: u64, soft: u64, hard: Option<u64>) -> String {
+    let why = match hard == Some(soft) {
+        true => "which is its hard limit: raise it (`ulimit -n`)".to_owned(),
+        false => format!("and the limit could not be raised above {soft}"),
+    };
+    format!("the import may need {need} open files and this process may have only {soft}, {why}")
 }
 
 /// What was chosen, so that a wrong guess of the machine is seen.
@@ -263,38 +279,36 @@ fn warn_of_room(command: &Command, nodes: u64, relationships: u64, out: &mut dyn
 }
 
 /// What a press of Ctrl-C does: the first cancels, the next one stops the process.
-fn interrupts(
-    cancel: CancellationToken,
-    command: &Command,
-    counts: &ImportCounts,
-    begun: &Arc<AtomicBool>,
-) -> Arc<dyn Fn() -> Interruption + Send + Sync> {
+fn interrupts(cancel: CancellationToken, command: &Command, counts: &ImportCounts) -> Interrupt {
     let database = command.database.clone();
     let made = [database.clone(), bulk_work_folder(&database)];
     let sorts = command.temp.as_ref().zip(database.file_name());
     let sorts = sorts.map(|(temp, name)| beside(&temp.join(name), ".import-sorts"));
     let published = Arc::clone(&counts.published);
-    let begun = Arc::clone(begun);
+    let sorts_made = Arc::clone(&counts.sorts_made);
     let presses = AtomicUsize::new(0);
-    Arc::new(move || {
+    Arc::new(move |say| {
         if presses.fetch_add(1, Ordering::SeqCst) == 0 {
-            cancel.cancel();
-            let said = match published.load(Ordering::SeqCst) {
+            let line = match published.load(Ordering::SeqCst) {
                 true => "the database is complete and the import is finishing",
                 false => "cancelling; press Ctrl-C again to stop without cleaning up",
             };
-            return Interruption::Tell(said.to_owned());
+            // Said first, so that it comes before what cancelling leads to.
+            say(line.to_owned());
+            cancel.cancel();
+            return false;
         }
-        // Before the first step, a folder of sorts that is there is not this import's.
-        let sorts = sorts.as_ref().filter(|_| begun.load(Ordering::SeqCst));
+        // Until the import has made it, a folder of sorts that is there is not this import's.
+        let sorts = sorts.as_ref().filter(|_| sorts_made.load(Ordering::SeqCst));
         let left = made.iter().chain(sorts);
         let left = left.filter(|path| path.symlink_metadata().is_ok());
         let left: Vec<_> = left.map(|path| path.display().to_string()).collect();
-        Interruption::Stop(format!(
+        say(format!(
             "stopped without cleaning up; left: {}. If {} opens, it is complete",
             left.join(", "),
             database.display()
-        ))
+        ));
+        true
     })
 }
 
@@ -383,9 +397,8 @@ fn print_report(
     if !report.sorts_merged_first.is_empty() {
         out.write_line_out("note: some sorts were written twice; more --memory avoids that")?;
     }
-    let left = [&report.work_folder_left, &report.sort_folder_left];
-    for left in left.into_iter().flatten() {
-        out.write_line_out(&format!("note: left in place: {}", left.display()))?;
+    for left in left_in_place(report) {
+        out.write_line_out(&left)?;
     }
     Ok(())
 }
@@ -435,31 +448,84 @@ mod tests {
 
     #[test]
     fn an_interrupt_names_only_what_the_import_made_and_knows_when_it_is_late() {
-        let folder = std::env::temp_dir().join(format!("grax-presses-{}", std::process::id()));
-        std::fs::create_dir_all(folder.join("db.import-sorts")).unwrap();
-        let database = folder.join("db").display().to_string();
-        let temp = format!("--temp={}", folder.display());
-        let args = [database, temp, "--nodes=n.csv".to_owned()];
-        let command = arguments::parse(args.map(OsString::from).into()).unwrap();
+        let folder = scratch("presses");
+        std::fs::create_dir(folder.join("db.import-sorts")).unwrap();
+        let command = command(&folder, &[]);
         let counts = ImportCounts::default();
-        let begun = Arc::default();
         let cancel = CancellationToken::new();
-        let pressed = || interrupts(cancel.clone(), &command, &counts, &begun);
-        let lines =
-            |pressed: Arc<dyn Fn() -> Interruption + Send + Sync>| match (pressed(), pressed()) {
-                (Interruption::Tell(first), Interruption::Stop(second)) => (first, second),
-                _ => panic!("told, then stopped"),
-            };
+        let two_presses = || {
+            let pressed = interrupts(cancel.clone(), &command, &counts);
+            let mut said = Vec::new();
+            assert!(!pressed(&mut |line| said.push(line)));
+            assert!(pressed(&mut |line| said.push(line)));
+            said
+        };
 
-        let (first, second) = lines(pressed());
-        assert!(first.starts_with("cancelling"), "{first}");
-        assert!(!second.contains("import-sorts"), "{second}");
-        begun.store(true, Ordering::SeqCst);
+        let said = two_presses();
+        assert!(said[0].starts_with("cancelling"), "{said:?}");
+        assert!(!said[1].contains("import-sorts"), "{said:?}");
+        counts.sorts_made.store(true, Ordering::SeqCst);
         counts.published.store(true, Ordering::SeqCst);
-        let (first, second) = lines(pressed());
-        assert!(first.contains("finishing"), "{first}");
-        assert!(second.contains("db.import-sorts"), "{second}");
+        let said = two_presses();
+        assert!(said[0].contains("finishing"), "{said:?}");
+        assert!(said[1].contains("db.import-sorts"), "{said:?}");
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let name = format!("grax-command-{}-{tag}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        std::fs::create_dir(&folder).unwrap();
+        folder
+    }
+
+    /// `import <folder>/db` of `<folder>/n.csv`, with the sorts below `folder`.
+    fn command(folder: &Path, more: &[&str]) -> Command {
+        let [database, temp, nodes] = [
+            folder.join("db").display().to_string(),
+            format!("--temp={}", folder.display()),
+            format!("--nodes={}", folder.join("n.csv").display()),
+        ];
+        let args = [database, temp, nodes].into_iter();
+        let args = args.chain(more.iter().map(|&more| more.to_owned()));
+        arguments::parse(args.map(OsString::from).collect()).unwrap()
+    }
+
+    struct Unheard;
+
+    impl OutputSink for Unheard {
+        fn write_line_out(&mut self, _: &str) -> io::Result<()> {
+            Ok(())
+        }
+        fn write_line_err(&mut self, _: &str) {}
+        fn write_err_raw(&mut self, _: &str) {}
+    }
+
+    #[test]
+    fn a_full_volume_refuses_unless_the_space_check_is_off() {
+        let folder = scratch("room");
+        std::fs::write(folder.join("n.csv"), ":ID\n1\n").unwrap();
+        let import = |more: &[&str]| {
+            let command = command(&folder, more);
+            run(command, &mut Unheard, &mut |_| Ok(()), |_| Ok(0))
+        };
+        let refused = import(&["--memory=256M"]).unwrap_err();
+        assert!(refused.contains("--no-space-check"), "{refused}");
+        assert!(!folder.join("db").exists());
+        import(&["--memory=256M", "--no-space-check"]).unwrap();
+        assert!(folder.join("db").is_dir());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_limit_that_cannot_be_raised_is_told_from_the_hard_one() {
+        let hard = too_few_files(600, 100, Some(100));
+        assert!(hard.contains("hard limit: raise it"), "{hard}");
+        for other in [Some(1000), None] {
+            let said = too_few_files(600, 100, other);
+            assert!(said.contains("could not be raised above 100"), "{said}");
+            assert!(!said.contains("hard"), "{said}");
+        }
     }
 
     #[test]

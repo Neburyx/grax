@@ -240,7 +240,7 @@ fn interrupt(child: &Child) {
 /// An import that waits for the rest of a file it reads from a pipe.
 struct Waiting {
     child: Child,
-    pipe: std::fs::File,
+    pipe: Option<std::fs::File>,
 }
 
 impl Waiting {
@@ -249,13 +249,15 @@ impl Waiting {
         let pipe = scratch.0.join("rows.csv");
         let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
         assert!(made.success());
-        let mut child = scratch
+        let child = scratch
             .command()
             .args(["import", "db", "--nodes=header.csv,rows.csv", "--temp=."])
             .stdout(Stdio::null())
             .stderr(stderr)
             .spawn()
             .unwrap();
+        // Ends the child on whatever fails from here on.
+        let mut waiting = Self { child, pipe: None };
         // Without waiting inside the open, so that an import that ends first is a failure.
         let mut options = std::fs::OpenOptions::new();
         options.write(true);
@@ -264,14 +266,20 @@ impl Waiting {
         let mut pipe = loop {
             match options.open(&pipe) {
                 Ok(pipe) => break pipe,
-                Err(error) => assert_eq!(child.try_wait().unwrap(), None, "{error}"),
+                Err(error) => assert_eq!(waiting.child.try_wait().unwrap(), None, "{error}"),
             }
             assert!(Instant::now() < until, "the pipe was not opened");
             std::thread::sleep(Duration::from_millis(10));
         };
         pipe.write_all(b"1,a\n").unwrap();
         assert!(scratch.0.join("db").exists() && scratch.0.join("db.import-tmp").exists());
-        Self { child, pipe }
+        waiting.pipe = Some(pipe);
+        waiting
+    }
+
+    /// Ends the file the import is reading.
+    fn end_of_file(&mut self) {
+        self.pipe = None;
     }
 
     /// The lines of stderr as they come.
@@ -298,8 +306,10 @@ impl Drop for Waiting {
 
 /// The next line that holds `part`.
 fn line_with(lines: &Receiver<String>, part: &str) -> String {
+    let until = Instant::now() + LIMIT;
     loop {
-        let line = lines.recv_timeout(LIMIT).expect(part);
+        let left = until.saturating_duration_since(Instant::now());
+        let line = lines.recv_timeout(left).expect(part);
         if line.contains(part) {
             return line;
         }
@@ -314,7 +324,7 @@ fn an_interrupt_in_the_middle_leaves_nothing() {
     interrupt(&import.child);
     line_with(&lines, "cancelling");
     // The end of the file, after which the import looks whether it was cancelled.
-    import.pipe = std::fs::File::open("/dev/null").unwrap();
+    import.end_of_file();
     line_with(&lines, "error: cancelled");
     assert_eq!(ended(&mut import.child).code(), Some(1));
     assert_eq!(scratch.files(), ["header.csv", "rows.csv"]);
@@ -340,9 +350,34 @@ fn an_import_goes_on_when_its_progress_cannot_be_written() {
     let scratch = Scratch::new("import-closed");
     let mut import = Waiting::start(&scratch, Stdio::piped());
     drop(import.child.stderr.take());
-    import.pipe = std::fs::File::open("/dev/null").unwrap();
+    import.end_of_file();
     assert_eq!(ended(&mut import.child).code(), Some(0));
     assert_eq!(scratch.files(), ["db", "header.csv", "rows.csv"]);
+}
+
+/// Fills the pipe, so that whoever writes to it next waits.
+fn fill(pipe: &mut std::io::PipeWriter) {
+    let flags = rustix::fs::fcntl_getfl(&*pipe).unwrap();
+    rustix::fs::fcntl_setfl(&*pipe, flags | rustix::fs::OFlags::NONBLOCK).unwrap();
+    for bytes in [4096, 1] {
+        while pipe.write(&vec![b'.'; bytes]).is_ok() {}
+    }
+    rustix::fs::fcntl_setfl(&*pipe, flags).unwrap();
+}
+
+#[test]
+fn a_cancelled_import_cleans_up_and_ends_though_nobody_reads_stderr() {
+    let scratch = Scratch::new("import-unread");
+    let (unread, mut full) = std::io::pipe().unwrap();
+    let mut import = Waiting::start(&scratch, Stdio::from(full.try_clone().unwrap()));
+    fill(&mut full);
+    interrupt(&import.child);
+    // Time for the press to be taken before the file ends.
+    std::thread::sleep(Duration::from_millis(500));
+    import.end_of_file();
+    assert_eq!(ended(&mut import.child).code(), Some(1));
+    assert_eq!(scratch.files(), ["header.csv", "rows.csv"]);
+    drop(unread);
 }
 
 #[test]
@@ -350,13 +385,7 @@ fn a_second_interrupt_ends_an_import_whose_stderr_nobody_reads() {
     let scratch = Scratch::new("import-stuck");
     let (unread, mut full) = std::io::pipe().unwrap();
     let mut import = Waiting::start(&scratch, Stdio::from(full.try_clone().unwrap()));
-    // The pipe is filled, so that whoever writes to it next waits.
-    let flags = rustix::fs::fcntl_getfl(&full).unwrap();
-    rustix::fs::fcntl_setfl(&full, flags | rustix::fs::OFlags::NONBLOCK).unwrap();
-    for bytes in [4096, 1] {
-        while full.write(&vec![b'.'; bytes]).is_ok() {}
-    }
-    rustix::fs::fcntl_setfl(&full, flags).unwrap();
+    fill(&mut full);
     let until = Instant::now() + LIMIT;
     while import.child.try_wait().unwrap().is_none() {
         assert!(Instant::now() < until, "the import did not end");
@@ -377,7 +406,7 @@ fn a_low_limit_on_open_files_is_raised_or_named() {
         let mut command = Command::new("sh");
         command
             .arg("-c")
-            .arg(format!("ulimit {limit}; \"$0\" {args}"));
+            .arg(format!("ulimit {limit} && \"$0\" {args}"));
         command
             .arg(GRAX)
             .current_dir(&scratch.0)

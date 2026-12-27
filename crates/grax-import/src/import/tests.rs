@@ -708,8 +708,14 @@ fn the_sorts_go_below_a_folder_that_is_given_and_leave_nothing_there() {
 
     // One that cannot be removed is named by the import that made it, by the folder that the
     // caller's link led to.
-    let link = temp.with_extension("link");
-    std::os::unix::fs::symlink(&temp, &link).unwrap();
+    #[cfg(unix)]
+    let link = {
+        let link = temp.with_extension("link");
+        std::os::unix::fs::symlink(&temp, &link).unwrap();
+        link
+    };
+    #[cfg(not(unix))]
+    let link = temp.clone();
     let kept = fs::canonicalize(&temp).unwrap().join("stays.import-sorts");
     let strange = |step| {
         if step == ImportStep::Pairs {

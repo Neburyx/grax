@@ -32,6 +32,8 @@ pub mod tables;
 
 pub use backup::{BackupCost, BackupLimits, BackupReport};
 #[doc(hidden)]
+pub use bulk::largest_edge_record_bytes;
+#[doc(hidden)]
 pub use bulk::{
     AdjacencyGroup, AdjacencyWriter, BulkIndex, BulkRows, DegreeWriter, EdgeWriter, IndexWriter,
     LabelIndexWriter, LoopWriter, NodeWriter, PairWriter, RowsHandle, Stretch,

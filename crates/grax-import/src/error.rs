@@ -105,6 +105,8 @@ pub enum Reason {
     },
     #[error("the node is over 1 MiB, stored or as an answer")]
     NodeTooLarge,
+    #[error("the relationship is over 1 MiB, stored or as an answer")]
+    RelationshipTooLarge,
     #[error("the labels, types and property names are over 64 MiB together")]
     TooManyNames,
     #[error("empty element")]

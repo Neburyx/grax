@@ -30,6 +30,8 @@ pub struct Nodes<S> {
     pub labels: Names,
     pub prop_keys: Names,
     pub sinks: Vec<S>,
+    /// What holds for the relationships: the names have taken their part.
+    pub(super) limits: Limits,
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "the join of ids is not written yet")
@@ -86,6 +88,10 @@ pub(super) fn load_within<R: Read, S: NodeSink>(
         labels: settled.labels,
         prop_keys: settled.prop_keys,
         sinks,
+        limits: Limits {
+            names: settled.name_room,
+            ..limits
+        },
         places,
     })
 }

@@ -5,8 +5,9 @@ mod check;
 mod rows;
 
 pub use rows::{
-    AdjacencyGroup, AdjacencyWriter, BulkIndex, BulkRows, DegreeWriter, EdgeWriter, IndexWriter,
-    LabelIndexWriter, LoopWriter, NodeWriter, PairWriter, RowsHandle, Stretch,
+    largest_edge_record_bytes, AdjacencyGroup, AdjacencyWriter, BulkIndex, BulkRows, DegreeWriter,
+    EdgeWriter, IndexWriter, LabelIndexWriter, LoopWriter, NodeWriter, PairWriter, RowsHandle,
+    Stretch,
 };
 
 use check::{Check, Tally};

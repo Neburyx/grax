@@ -427,6 +427,13 @@ impl LabelIndexWriter<'_> {
     }
 }
 
+/// No less than the size of the record of an edge with this type and these properties,
+/// whatever its ends.
+pub fn largest_edge_record_bytes(ty: RelTypeId, props: PropMap) -> Result<usize, StorageError> {
+    let end = NodeId(u64::MAX);
+    Ok(encode(&edge_record(end, end, ty, props))?.len())
+}
+
 /// Edge records.
 pub struct EdgeWriter<'a> {
     table: Table<'a>,

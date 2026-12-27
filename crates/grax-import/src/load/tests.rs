@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use grax_core::{LabelId, NodeId, PropKeyId, Value};
+use grax_core::{EdgeId, LabelId, NodeId, PropKeyId, PropMap, RelTypeId, Value};
 use grax_storage::{BulkLoad, Database, DictKind};
 
 use super::nodes::load_within;
@@ -429,5 +429,152 @@ fn a_reader_that_panics_leaves_a_load_that_can_only_be_given_up() {
         // The threads have ended: no handle is held, and none was finished.
         let given_up = load.finish_rows(Vec::new(), &[]).unwrap_err().to_string();
         assert!(given_up.contains("given up"), "{given_up}");
+    }
+}
+
+#[derive(Default)]
+struct Edges {
+    /// Edge, type and properties, as they print.
+    rows: Vec<(u64, u32, String)>,
+    starts: Vec<(u32, String, u64)>,
+    ends: Vec<(u32, String, u64)>,
+    /// The relationships of each piece.
+    pieces: Vec<u64>,
+    since: u64,
+}
+
+impl RelationshipSink for Edges {
+    fn relationship(
+        &mut self,
+        edge: EdgeId,
+        ty: RelTypeId,
+        props: &PropMap,
+    ) -> Result<(), SinkError> {
+        let props: Vec<_> = props.iter().map(|(k, v)| (k.get(), v)).collect();
+        self.rows.push((edge.get(), ty.get(), format!("{props:?}")));
+        self.since += 1;
+        Ok(())
+    }
+
+    fn start(&mut self, space: SpaceId, id: &str, edge: EdgeId) -> Result<(), SinkError> {
+        self.starts.push((space.0, id.to_owned(), edge.get()));
+        Ok(())
+    }
+
+    fn end(&mut self, space: SpaceId, id: &str, edge: EdgeId) -> Result<(), SinkError> {
+        self.ends.push((space.0, id.to_owned(), edge.get()));
+        Ok(())
+    }
+
+    fn piece_done(&mut self) -> Result<(), SinkError> {
+        self.pieces.push(std::mem::take(&mut self.since));
+        Ok(())
+    }
+}
+
+/// Loads one node, `name:ID` being its only property, and then the relationship files.
+fn relationships(
+    files: &[&str],
+    piece_bytes: usize,
+    threads: usize,
+    limits: Limits,
+) -> Result<(Vec<String>, Vec<String>, Edges), LoadError> {
+    let scratch = Scratch::new();
+    let load = BulkLoad::begin(scratch.0.join("db")).unwrap();
+    let node = vec![group(&[], &["name:ID\na\n"])];
+    let nodes = load_within(&load, sources(&node, 100, End::Stop), work(1, 1), limits)?;
+    let options = Options {
+        piece_bytes,
+        ..Options::default()
+    };
+    let files = files.iter().enumerate().map(|(at, text)| {
+        let name: Arc<Path> = Path::new(&format!("r{at}")).into();
+        let text = io::Cursor::new(text.as_bytes().to_vec());
+        (name, Text(text, End::Stop))
+    });
+    let kind = GroupKind::Relationships { rel_type: None };
+    let source = Source::new(files.collect(), kind, options, &mut Spaces::default()).unwrap();
+    let work = Work {
+        pieces: threads + 1,
+        sinks: (0..threads).map(|_| Edges::default()).collect(),
+    };
+    let loaded = load_relationships(&nodes, vec![source], work)?;
+    let mut all = Edges::default();
+    for sink in loaded.sinks {
+        all.rows.extend(sink.rows);
+        all.starts.extend(sink.starts);
+        all.ends.extend(sink.ends);
+        all.pieces.extend(sink.pieces);
+    }
+    all.rows.sort_unstable();
+    all.starts.sort_unstable_by_key(|end| end.2);
+    all.ends.sort_unstable_by_key(|end| end.2);
+    let owned = |names: &Names| names.iter().map(str::to_owned).collect();
+    assert_eq!(loaded.places.count(), all.rows.len() as u64);
+    Ok((owned(&loaded.types), owned(&loaded.prop_keys), all))
+}
+
+#[test]
+fn relationships_get_ids_and_names_in_file_order_whatever_the_threads() {
+    let files = [
+        ":START_ID,:END_ID,:TYPE,w:int,name\na,b,R,1,\nb,c,S,,x\n",
+        "c,a,R,2,y\n",
+    ];
+    for (piece_bytes, threads) in [(1 << 20, 1), (1, 4), (12, 3)] {
+        let (types, keys, edges) = relationships(&files, piece_bytes, threads, room(100)).unwrap();
+        assert_eq!(types, ["R", "S"]);
+        // The nodes' keys come first.
+        assert_eq!(keys, ["name", "w"]);
+        let values: Vec<_> = edges.rows.iter().map(|row| (row.0, row.1)).collect();
+        assert_eq!(values, [(0, 0), (1, 1), (2, 0)]);
+        assert_eq!(edges.rows[2].2, "[(0, Str(\"y\")), (1, Int(2))]");
+        let ids = |ends: &[(u32, String, u64)]| {
+            let ids: Vec<_> = ends.iter().map(|end| end.1.clone()).collect();
+            ids.concat()
+        };
+        assert_eq!(
+            (ids(&edges.starts), ids(&edges.ends)),
+            ("abc".into(), "bca".into())
+        );
+        assert_eq!(edges.pieces.iter().sum::<u64>(), 3);
+    }
+}
+
+#[test]
+fn a_relationship_that_is_refused_is_the_first_in_the_files() {
+    let answered = "\u{1}".repeat(400);
+    let stored = vec!["1"; 300].join(";");
+    let header = ":START_ID,:END_ID,:TYPE,f:float[],s\n";
+    let fine = "a,a,R,,\n";
+    let large = format!("a,a,R,{stored},\n");
+    let answer = format!("a,a,R,,\"{answered}\"\n");
+    let bad = "a,a,R,x,\n";
+    let unnamed = "a,a,LongType,,\n";
+    let cases: [(&[&str], u64, &str); 5] = [
+        (&[fine, &large, bad], 3, "size"),
+        (&[fine, &answer, bad], 3, "size"),
+        (&[fine, unnamed, bad], 3, "names"),
+        (&[fine, &large, unnamed], 3, "size"),
+        (&[fine, unnamed, &large], 3, "names"),
+    ];
+    for (rows, line, kind) in cases {
+        let text = format!("{header}{}", rows.concat());
+        for piece_bytes in [1, 1 << 22] {
+            // `name` of the node, `R`, `f` and `s`: seven of the eight bytes.
+            let error = relationships(&[&text], piece_bytes, 2, small(8))
+                .err()
+                .unwrap();
+            let (file, found, reason) = refusal(error);
+            let found_kind = match reason {
+                Reason::RelationshipTooLarge => "size",
+                Reason::TooManyNames => "names",
+                _ => "other",
+            };
+            assert_eq!(
+                (file.as_str(), found, found_kind),
+                ("r0", line, kind),
+                "{reason}"
+            );
+        }
     }
 }

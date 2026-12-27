@@ -9,7 +9,7 @@ use crate::Reason;
 pub(crate) const MAX_NAME_BYTES: usize = 64 << 20;
 
 /// The names of one kind. A name's id is its place.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Names {
     ids: HashMap<Arc<str>, u32>,
     names: Vec<Arc<str>>,

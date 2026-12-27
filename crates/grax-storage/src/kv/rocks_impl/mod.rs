@@ -86,7 +86,7 @@ pub use rejection_fixtures::{
     StoreEdit, StoreFingerprint,
 };
 pub(crate) use shared::Share;
-pub(crate) use snapshot::{RocksSnapshot, RocksTraversal};
+pub(crate) use snapshot::{KeyProbe, RocksSnapshot, RocksTraversal};
 use status::Site;
 pub(crate) use traversal::RocksBorrowingTraversal;
 pub(crate) use write::RocksWriteSession;

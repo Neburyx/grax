@@ -14,7 +14,7 @@ use grax_wire::MAX_VALUE_BYTES;
 
 use crate::join::{id_key, id_payload, EndsIn, EndsOut, Record, Records, Side};
 use crate::join::{CHUNK_KEY, MAX_CHUNK};
-use crate::load::{LoadError, NodeSink, RelationshipSink, SinkError};
+use crate::load::{IdSink, LoadError, NodeSink, RelationshipSink, SinkError};
 use crate::sort::BLOCK_BYTES;
 use crate::sort::{Grant, Merge, RunWriter, SortError, SortFolder, SortPlan, Sorted, Sorter};
 use crate::threads::each_on_a_thread;
@@ -35,6 +35,9 @@ const LABEL_RECORD: usize = 12;
 const INDEX_RECORD: usize = 8 + MAX_INDEX_KEY_BYTES + 8;
 const SEGMENT_RECORD: usize = SEGMENT_KEY + SEGMENT_HEADER + SEGMENT_BYTES;
 const RESOLVED_RECORD: usize = CHUNK_KEY + MAX_CHUNK;
+/// Beside the chunks of resolved ends, told apart by their first byte: an end without a node, by
+/// edge and side, with its id's key. The estimate of the disk a step needs leaves these out.
+const MISSING: u8 = 2;
 /// A node, a type and an edge.
 const ADJACENCY_KEY: usize = 20;
 /// What a record takes in a run of either adjacency sort, and of the pair sort.
@@ -79,6 +82,115 @@ impl Writers {
             segments: f(self.segments),
             resolved: f(self.resolved),
         }
+    }
+}
+
+/// Row, the first row with the id, and the id's key.
+const TWICE_RECORD: usize = 8 + 8 + 4 + MAX_ID_BYTES;
+
+/// The ids of the node rows, in search of those given twice.
+pub(crate) struct IdSort(Sorter);
+
+/// One thread's part of [`IdSort`].
+pub(crate) struct IdRun(RunWriter, Vec<u8>);
+
+impl IdSink for IdRun {
+    fn id(&mut self, space: SpaceId, id: &str, row: u64) -> Result<(), SinkError> {
+        id_key(space, id, &mut self.1);
+        Ok(self.0.push(&self.1, &id_payload(row))?)
+    }
+}
+
+impl IdSort {
+    pub(crate) fn new(
+        making: &Making<'_>,
+        writer_bytes: usize,
+        grant: &mut Grant,
+    ) -> Result<Self, SortError> {
+        let plan = sort_plan("given", making.writers, ID_RECORD, writer_bytes);
+        making.sorter(plan, grant).map(Self)
+    }
+
+    pub(crate) fn sinks(&self, making: &Making<'_>) -> Result<Vec<IdRun>, SortError> {
+        let writers = making.writers(&self.0)?;
+        Ok(writers.into_iter().map(|w| IdRun(w, Vec::new())).collect())
+    }
+
+    /// Puts every row whose id an earlier row has into a sort by row, of `writer_bytes` taken
+    /// from `held`, and counts them.
+    pub(crate) fn twice(
+        self,
+        sinks: Vec<IdRun>,
+        making: &Making<'_>,
+        writer_bytes: usize,
+        held: &mut Grant,
+    ) -> Result<(Twice, u64), LoadError> {
+        let failed = |error: SortError| LoadError::Sink(error.into());
+        let writers = sinks.into_iter().map(|run| [run.0]).collect();
+        let Finished { sorted, .. } = finish([self.0], writers)?;
+        let [ids] = sorted;
+        let plan = sort_plan("twice", 1, TWICE_RECORD, writer_bytes);
+        let available = held.bytes();
+        let grant = held.split(plan.bytes()).ok_or(SortError::Budget {
+            needed: plan.bytes(),
+            available,
+        });
+        let twice = Sorter::new(
+            making.folder,
+            plan,
+            grant.map_err(failed)?,
+            making.cancel.clone(),
+        )
+        .map_err(failed)?;
+        let mut writer = twice.writer().map_err(failed)?;
+        let mut total = 0;
+        // The id and the first row with it.
+        let (mut last, mut first) = (Vec::new(), [0; 8]);
+        let mut payload = Vec::new();
+        let mut records = ids.range(None, None).map_err(failed)?;
+        while let Some((key, row)) = records.next().map_err(failed)? {
+            let row = <[u8; 8]>::try_from(row).map_err(|_| broken("an id has no row"))?;
+            if key == last {
+                total += 1;
+                payload.clear();
+                payload.extend_from_slice(&first);
+                payload.extend_from_slice(key);
+                writer.push(&row, &payload).map_err(failed)?;
+            } else {
+                last.clear();
+                last.extend_from_slice(key);
+                first = row;
+            }
+        }
+        writer.finish().map_err(failed)?;
+        Ok((Twice(twice.finish().map_err(failed)?), total))
+    }
+}
+
+/// The rows whose id an earlier row has.
+pub(crate) struct Twice(Sorted);
+
+/// Given a row, the first row with its id, and the space and text of the id.
+pub(crate) type TwiceRow<'a> = dyn FnMut(u64, u64, u32, &str) -> Result<(), SinkError> + 'a;
+
+impl Twice {
+    /// The first `limit` of them, in the order of the rows.
+    pub(crate) fn each(&self, limit: u64, found: &mut TwiceRow<'_>) -> Result<(), SinkError> {
+        let mut records = self.0.range(None, None)?;
+        for _ in 0..limit {
+            let Some((row, payload)) = records.next()? else {
+                break;
+            };
+            let parts = || {
+                let (first, key) = payload.split_first_chunk::<8>()?;
+                let (space, id) = key.split_first_chunk::<4>()?;
+                Some((u64::from_be_bytes(*first), u32::from_be_bytes(*space), id))
+            };
+            let (first, space, id) = parts().ok_or("a row given twice is cut short")?;
+            let row = u64::from_be_bytes(row.try_into()?);
+            found(row, first, space, std::str::from_utf8(id)?)?;
+        }
+        Ok(())
     }
 }
 
@@ -662,6 +774,8 @@ pub(crate) struct EndRuns(RunWriter);
 /// What [`EndSorts`] gives.
 pub(crate) struct SortedEnds {
     ends: Sorted,
+    /// The rows that are left out, rising, and what holds their memory.
+    left_out: (Vec<u64>, Option<Grant>),
     pub(crate) passes: Vec<&'static str>,
 }
 
@@ -680,7 +794,35 @@ impl EndSorts {
         let writers = sinks.into_iter().map(|runs| [runs.0]).collect();
         let Finished { sorted, passes } = finish([self.0], writers)?;
         let [ends] = sorted;
-        Ok(SortedEnds { ends, passes })
+        Ok(SortedEnds {
+            ends,
+            left_out: Default::default(),
+            passes,
+        })
+    }
+}
+
+/// Given the edge, the side and the id's key of an end without a node.
+pub(crate) type MissingEnd<'a> = dyn FnMut(u64, Side, &[u8]) -> Result<(), SinkError> + 'a;
+
+impl SortedEnds {
+    /// Every end without a node, in the order of the edges, the start before the end.
+    pub(crate) fn missing(&self, found: &mut MissingEnd<'_>) -> Result<(), SinkError> {
+        let mut records = self.ends.range(Some(&[MISSING]), Some(&[MISSING + 1]))?;
+        while let Some((key, payload)) = records.next()? {
+            let [_, edge @ .., side] = <[u8; 10]>::try_from(key)?;
+            let side = match side {
+                0 => Side::Start,
+                _ => Side::End,
+            };
+            found(u64::from_be_bytes(edge), side, payload)?;
+        }
+        Ok(())
+    }
+
+    /// Leaves out the edges of `rows`, which rise, holding `memory` for them.
+    pub(crate) fn leave_out(&mut self, rows: Vec<u64>, memory: Option<Grant>) {
+        self.left_out = (rows, memory);
     }
 }
 
@@ -698,9 +840,20 @@ impl EndsOut for EndRuns {
     fn append(&mut self, side: Side, range: u64, chunk: &[u8]) -> Result<(), SinkError> {
         Ok(self.0.push(&chunk_key(side, range)?, chunk)?)
     }
+
+    fn missing(&mut self, edge: u64, side: Side, id: &[u8]) -> Result<(), SinkError> {
+        let mut key = [MISSING; 10];
+        key[1..9].copy_from_slice(&edge.to_be_bytes());
+        key[9] = side as u8;
+        Ok(self.0.push(&key, id)?)
+    }
 }
 
 impl EndsIn for SortedEnds {
+    fn left_out(&self) -> &[u64] {
+        &self.left_out.0
+    }
+
     fn read(
         &self,
         side: Side,

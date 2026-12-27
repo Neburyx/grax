@@ -3,6 +3,7 @@
 //! to sinks.
 
 mod flow;
+mod ids;
 mod indexes;
 mod names;
 mod nodes;
@@ -16,10 +17,14 @@ use std::path::PathBuf;
 
 use grax_storage::StorageError;
 
+pub(crate) use ids::{read_ids, IdSink};
 pub(crate) use indexes::check as check_indexes;
 pub use indexes::{name_indexes, IndexName};
 pub use names::Names;
-pub use nodes::{load_nodes, NodeSink, Nodes};
+#[cfg(test)]
+pub use nodes::load_nodes;
+pub(crate) use nodes::load_nodes_leaving;
+pub use nodes::{NodeSink, Nodes};
 pub use relationships::{load_relationships, RelationshipSink, Relationships};
 pub use stage::Work;
 
@@ -46,8 +51,21 @@ pub enum LoadError {
     #[error("a thread of the import panicked")]
     Panicked,
     /// Ids given twice, or else ends without a node: the first in the files, of `total`.
-    #[error("{first}{}", and_more(*.total))]
-    Ids { first: Box<Error>, total: u64 },
+    #[error("{}", listed(.first, *.total))]
+    Ids { first: Vec<Error>, total: u64 },
+    /// More rows are bad than were to be left out.
+    #[error(
+        "{total} rows would have to be left out, more than the {allowed} that may be; the \
+         first are listed in {}\n{}",
+        report.display(),
+        listed(.first, *.total)
+    )]
+    Tolerance {
+        first: Vec<Error>,
+        total: u64,
+        allowed: u64,
+        report: PathBuf,
+    },
     #[error("cancelled")]
     Cancelled,
     /// A step has no room on disk.
@@ -69,11 +87,15 @@ pub enum LoadError {
     },
 }
 
-fn and_more(total: u64) -> String {
-    match total.saturating_sub(1) {
-        0 => String::new(),
-        more => format!(" (and {more} more)"),
+/// One line a refusal, and how many there are beside them.
+fn listed(first: &[Error], total: u64) -> String {
+    let lines: Vec<_> = first.iter().map(ToString::to_string).collect();
+    let mut text = lines.join("\n");
+    let more = total.saturating_sub(first.len() as u64);
+    if more > 0 {
+        text += &format!("\n(and {more} more)");
     }
+    text
 }
 
 impl From<Error> for LoadError {

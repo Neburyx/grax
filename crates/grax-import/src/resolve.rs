@@ -12,9 +12,11 @@ use std::sync::{Arc, OnceLock};
 use grax_core::CancellationToken;
 use grax_storage::BulkLoad;
 
-use crate::join::{join, Cut, Findings, Side, EDGE_RANGE};
+use crate::duplicates;
+use crate::join::{join, Cut, Findings, Refusals, Side, EDGE_RANGE};
+use crate::load::load_nodes_leaving;
 use crate::load::Work;
-use crate::load::{load_nodes, load_relationships, IndexName, LoadError, Nodes, Relationships};
+use crate::load::{load_relationships, IndexName, LoadError, Nodes, Relationships};
 use crate::lowest::REPORTED_JOIN_ERRORS;
 use crate::queue::{each_job, range_of, RANGES};
 use crate::runs::{resolved_plan, SortedEnds, Writers};
@@ -23,7 +25,7 @@ use crate::sort::{Budget, Grant, SortError, SortFolder, SortPlan, Sorted};
 use crate::source::{parsed_bytes, HEAD_BYTES};
 use crate::write::edge_thread_bytes;
 use crate::ImportStep;
-use crate::{ImportCounts, Source, Spaces};
+use crate::{skip, ImportCounts, Skip, Source, Spaces};
 
 /// What a thread of a stage holds beside the text and parsed rows of its pieces: its table.
 const THREAD_BYTES: usize = 48 << 20;
@@ -61,6 +63,8 @@ struct Plan {
     stage_bytes: usize,
     /// For the buffers of all joins together.
     join_bytes: usize,
+    /// For the rows that are left out.
+    held_bytes: usize,
 }
 
 impl Plan {
@@ -71,6 +75,7 @@ impl Plan {
         threads: usize,
         piece_bytes: usize,
         sources: usize,
+        held_bytes: usize,
     ) -> Result<Self, LoadError> {
         let sorts = SHARES.all().len();
         let thread = piece_bytes
@@ -87,7 +92,8 @@ impl Plan {
             let most = threads.checked_mul(*JOIN_BYTES.end())?;
             let join = (memory / 16).clamp(least, most);
             let writers = threads.checked_mul(sorts * writer)?;
-            Some((stage, join, stage.checked_add(join)?.checked_add(writers)?))
+            let all = stage.checked_add(join)?.checked_add(writers)?;
+            Some((stage, join, all.checked_add(held_bytes)?))
         };
         let fits = |&(_, _, all): &(usize, usize, usize)| all <= memory;
         let affordable = (memory / THREAD_BYTES).clamp(1, MAX_THREADS);
@@ -119,12 +125,13 @@ impl Plan {
             writers,
             stage_bytes,
             join_bytes,
+            held_bytes,
         })
     }
 
     fn bytes(&self) -> usize {
         let sorts: usize = self.writers.all().iter().sum();
-        self.stage_bytes + self.join_bytes + self.threads * sorts
+        self.stage_bytes + self.join_bytes + self.held_bytes + self.threads * sorts
     }
 }
 
@@ -137,6 +144,8 @@ pub(crate) struct Settings<'a> {
     /// Given the folder if it cannot be removed.
     pub(crate) folder_left: &'a Arc<OnceLock<PathBuf>>,
     pub(crate) cancel: &'a CancellationToken,
+    /// What may be left out.
+    pub(crate) skip: Option<&'a Skip>,
     /// The edge ids of one range, for [`crate::join::EDGE_RANGE`] except in tests.
     pub(crate) edge_range: u64,
     /// Told when the node files, the relationship files and the joins begin.
@@ -153,6 +162,8 @@ pub(crate) struct Settings<'a> {
 
 /// The import with its ends resolved.
 pub(crate) struct Resolved {
+    /// The node rows that are left out.
+    pub(crate) duplicate_nodes: u64,
     pub(crate) nodes: Nodes<NodeRuns>,
     pub(crate) relationships: Relationships<EdgeRuns>,
     /// Label and node.
@@ -203,11 +214,20 @@ pub(crate) fn check_memory<R: Read>(
     (nodes, relationships): (&[Source<R>], &[Source<R>]),
     memory: usize,
     threads: usize,
+    skip: Option<&Skip>,
 ) -> Result<(), LoadError> {
     let sources = nodes.iter().chain(relationships);
     let piece_bytes = sources.map(|source| source.options().piece_bytes).max();
     let count = nodes.len() + relationships.len();
-    Plan::new(memory, threads, piece_bytes.unwrap_or(0), count).map(|_| ())
+    let held = held_bytes(skip);
+    Plan::new(memory, threads, piece_bytes.unwrap_or(0), count, held).map(|_| ())
+}
+
+/// What the rows that are left out take: their numbers, and the sort of the duplicates.
+fn held_bytes(skip: Option<&Skip>) -> usize {
+    let rows = skip.map_or(0, |skip| skip.tolerance.min(Skip::MOST) as usize);
+    let twice = skip.filter(|skip| skip.duplicate_nodes);
+    rows * size_of::<u64>() + twice.map_or(0, |_| *WRITER.start())
 }
 
 fn sort_error(error: SortError) -> LoadError {
@@ -229,10 +249,12 @@ fn stages<R: Read>(
         settings.threads,
         piece_bytes.unwrap_or(0),
         nodes.len() + relationships.len(),
+        held_bytes(settings.skip),
     )?;
     let budget = Budget::new(settings.memory);
-    let reserved = budget.reserve(plan.bytes(), settings.cancel);
-    let mut grant = reserved.map_err(sort_error)?;
+    let reserve = |bytes| budget.reserve(bytes, settings.cancel).map_err(sort_error);
+    // Kept until the rows that are left out are done with.
+    let mut held = reserve(plan.held_bytes)?;
     let folder = SortFolder::create_reporting(settings.folder, Arc::clone(settings.folder_left))
         .map_err(sort_error)?;
     settings.counts.sorts_made.store(true, Ordering::SeqCst);
@@ -242,6 +264,29 @@ fn stages<R: Read>(
         bytes: plan.writers,
         cancel: settings.cancel,
     };
+    (settings.begins)(ImportStep::Nodes);
+    let skip = settings.skip;
+    let duplicates = match skip.filter(|skip| skip.duplicate_nodes) {
+        Some(skip) => {
+            // The other sorts are not made yet, so this one has the memory of all.
+            let sorts: usize = plan.writers.all().iter().sum();
+            let sizes = duplicates::Sizes {
+                ids: sorts.min(*WRITER.end()),
+                twice: *WRITER.start(),
+                pieces: PIECES * plan.threads,
+            };
+            let memory = reserve(plan.threads * sizes.ids)?;
+            let grants = (memory, &mut held);
+            let found = duplicates::find(&nodes, &making, sizes, grants, skip.tolerance)?;
+            if found.total > skip.tolerance {
+                let (cancel, made) = (settings.cancel, &settings.counts.report_made);
+                skip::report(skip, spaces, Some(&found), None, cancel, made)?;
+            }
+            Some(found)
+        }
+        None => None,
+    };
+    let mut grant = reserve(plan.bytes() - plan.held_bytes)?;
     let node_sorts = NodeSorts::new(&making, &mut grant).map_err(sort_error)?;
     let edge_sorts = EdgeSorts::new(&making, &mut grant).map_err(sort_error)?;
     let end_sorts = EndSorts::new(&making, &mut grant).map_err(sort_error)?;
@@ -252,8 +297,18 @@ fn stages<R: Read>(
         cancel: settings.cancel.clone(),
         rows: Arc::clone(&settings.counts.nodes),
     };
-    (settings.begins)(ImportStep::Nodes);
-    let mut nodes = load_nodes(load, nodes, indexes, work)?;
+    let left_out_nodes = duplicates.as_ref().map(|found| Arc::clone(&found.rows));
+    let left_out_nodes = left_out_nodes.unwrap_or_default();
+    let seen: Vec<_> = nodes.iter().flat_map(|s| s.seen()).cloned().collect();
+    let mut nodes = load_nodes_leaving(load, nodes, indexes, work, left_out_nodes)?;
+    let rows = nodes.places.count();
+    if duplicates
+        .as_ref()
+        .is_some_and(|found| !found.same_files(&seen, rows))
+    {
+        let what = "the node files changed while they were being imported";
+        return Err(LoadError::Sink(what.into()));
+    }
     let node_runs = node_sorts.finish(std::mem::take(&mut nodes.sinks))?;
     let work = Work {
         pieces: PIECES * plan.threads,
@@ -288,8 +343,9 @@ fn stages<R: Read>(
         at_join: settings.at_join.clone(),
     };
     let sinks = end_sorts.sinks(&making).map_err(sort_error)?;
+    let listing = skip.is_some_and(|skip| skip.bad_relationships);
     let states = sinks.into_iter().map(|files| {
-        let findings = Findings::new(REPORTED_JOIN_ERRORS);
+        let findings = Findings::new(REPORTED_JOIN_ERRORS).listing_missing(listing);
         (files, findings)
     });
     // The ids and the ends by id are done with when the jobs are.
@@ -310,17 +366,19 @@ fn stages<R: Read>(
         findings.merge(found);
     }
     if let Some(refused) = findings.refusals(&nodes.places, &relationships.places, spaces) {
-        let total = refused.total;
-        let first = refused.first.into_iter().next();
-        let first = first.ok_or_else(|| LoadError::Sink("an id of no row was refused".into()))?;
-        return Err(LoadError::Ids {
-            first: Box::new(first),
-            total,
-        });
+        let Refusals { first, total } = refused;
+        return Err(LoadError::Ids { first, total });
     }
-    let ends = end_sorts.finish(sinks)?;
+    let mut ends = end_sorts.finish(sinks)?;
     passes.extend(&ends.passes);
+    if let Some(skip) = skip {
+        let bad = listing.then_some((&ends, &relationships.places));
+        let (cancel, made) = (settings.cancel, &settings.counts.report_made);
+        let rows = skip::report(skip, spaces, duplicates.as_ref(), bad, cancel, made)?;
+        ends.leave_out(rows, Some(held));
+    }
     Ok(Resolved {
+        duplicate_nodes: duplicates.map_or(0, |found| found.total),
         nodes,
         relationships,
         labels: node_runs.labels,

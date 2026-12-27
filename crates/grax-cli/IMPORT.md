@@ -113,7 +113,8 @@ is used where the `:TYPE` column is empty or absent. Labels, types and property 
 names a query can write: no spaces, and no reserved words such as `order`.
 
 A row that is wrong ends the import, with the file and the line in the message. Nothing is left
-behind, so correct the file and run the command again.
+behind, so correct the file and run the command again. Two kinds of row can be
+[left out instead](#rows-that-are-left-out).
 
 Some things that `neo4j-admin` accepts are refused:
 
@@ -144,6 +145,10 @@ grax import <new-db> --nodes[=Label:Label]=<file>,... [options]
 | `--memory n` | The memory to use, in bytes or with `K`, `M` or `G` | half of the machine's |
 | `--temp folder` | Where the sort files go | inside the work folder |
 | `--no-space-check` | Go on where the estimate says there is no room | |
+| `--skip-bad-relationships` | Leave out relationships with an end that no node has | |
+| `--skip-duplicate-nodes` | Leave out nodes whose id an earlier node has | |
+| `--bad-tolerance n` | The most rows that may be left out, up to 10,000,000 | 1,000 |
+| `--report-file path` | Where the rows that are left out are listed | `<new-db>.import-report` |
 
 A mark is one ASCII character; write `\t` for a tab. The three marks must differ, and none may
 be a line break. A value that begins with `--` must be joined
@@ -153,19 +158,55 @@ A file whose name holds a comma cannot be given: rename it. In `--nodes` and `--
 the text before the first `=` of the value is read as labels or a type. For a file whose name
 holds `=` and that has none, put an empty one in front: `--nodes==a=b.csv`.
 
-The command starts by printing the most threads it will use and the memory it has chosen. **In a container, give
-`--memory`**: the default is read from the machine and its control group, and can be more than the
-container may use.
+The command starts by printing the most threads it will use and the memory it has chosen. **In a
+container, give `--memory`**: the default is read from the machine and its control group, and can be
+more than the container may use.
+
+## Rows that are left out
+
+Without one of the two `--skip-` options, the import stops at ids given twice or at ends that no
+node has, and names the first twenty. A row that cannot be read, or holds a wrong value, always
+stops it.
+
+`--skip-duplicate-nodes` keeps the first node with an id, in the order the files are given, and
+leaves out the others; relationships that name the id go to the first. The node files are then
+read twice, so each has to be a regular file, not a pipe. Do not change the files while they are
+imported. `--skip-bad-relationships` leaves out
+each relationship with a start or an end that no node has. The rest of the database is what the
+files without those rows would give, but for one thing: a label, relationship type or property
+name that only left-out relationships have stays in the database.
+
+Both kinds count towards `--bad-tolerance`, one for each row. Up to it, the command says how many
+rows it left out and ends with status `0`. With more, the import fails with status `1`. The report
+then holds the first of the rows, up to the tolerance and twenty more, and stays, unlike everything
+else the import made. Where the duplicate nodes alone are more than the tolerance, the import
+stops before it reads the relationships, and the report lists only nodes.
+
+The report has one line for each row it lists, the node rows first, both in the order of the files. The
+fields are separated by tabs:
+
+```text
+file  line  duplicate-node  space  id  first-file  first-line
+file  line  missing-start   space  id
+file  line  missing-end     space  id
+file  line  missing-both    start-space  start-id  end-space  end-id
+```
+
+The space is empty for ids without one. A tab, a line break and a backslash in a field are written
+as `\t`, `\n`, `\r` and `\\`.
+
+The import does not write over a report. Once the report is complete it stays, also when the
+import then fails or is cancelled: move or delete it before the next run.
 
 ## Disk space
 
 The database, the work files and the sort files all need room, and the sort files are large. With
 `--temp` the sort files can go to another volume.
 
-Before the steps that write much, the command estimates what the step needs. Where the volume
-does not have it, the first checks warn and the later ones stop. It is an estimate and can be wrong in either direction.
-`--no-space-check` turns the refusal off. A volume that fills up then ends the import with an
-error.
+Before the steps that write much, the command estimates what the step needs. Where the volume does
+not have it, the first checks warn and the later ones stop. It is an estimate and can be wrong in
+either direction. `--no-space-check` turns the refusal off. A volume that fills up then ends the
+import with an error.
 
 ## When an import stops
 
@@ -179,11 +220,12 @@ database is published.
 - **The process is killed, or the machine stops:** the database folder, the work folder and the
   sort folder stay. A database that was not finished does not open.
 
-Before you delete anything, make sure that no other import is using the same database name or
-the same `--temp` folder. If `grax open` opens the database, it is complete: keep it, and delete
-only the work and sort folders. Delete the database only if `grax open` says that it was not
-finished: `migration required: no on-disk schema found`. A failure for another reason, such as
-the database being in use or the limit on open files, says nothing about it.
+Before you delete anything, make sure that no other import is using the same database name or the
+same `--temp` folder. If `grax open` opens the database, it is complete: keep it, and delete only
+the work and sort folders. Delete the database only if `grax open` says that it was not finished,
+`migration required: no on-disk schema found`, or says `not a Grax column-family store` of a folder
+with no file named `CURRENT`, which a kill in the first moment of an import leaves. A failure for
+another reason, such as the database being in use or the limit on open files, says nothing about it.
 
 The command ends with status `0` when the database is complete, and `130` after a second Ctrl-C.
 Status `1` usually means that there is no database, but not where the message says that the
@@ -192,6 +234,6 @@ database is complete: then it is.
 ## Open files
 
 Grax keeps all the table files of a database open. `grax import`, `grax open` and `grax-server`
-raise the soft limit on open files as far as the system allows. Where that is still too low, the import says
-so before it starts. If a large database does not open, raise the hard limit (`ulimit -n`, or the
-setting of your service manager) and try again.
+raise the soft limit on open files as far as the system allows. Where that is still too low, the
+import says so before it starts. If a large database does not open, raise the hard limit
+(`ulimit -n`, or the setting of your service manager) and try again.

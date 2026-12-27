@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 /// How many duplicate ids, or missing nodes, one run reports.
-pub(crate) const REPORTED_JOIN_ERRORS: usize = 1;
+pub(crate) const REPORTED_JOIN_ERRORS: usize = 20;
 
 /// The findings with the lowest keys, at most as many as the limit, and the number of all.
 pub(crate) struct Lowest<K, T> {

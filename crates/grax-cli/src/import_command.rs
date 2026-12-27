@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use grax_core::CancellationToken;
 use grax_import::{
-    import, same_volume, GroupKind, ImportCounts, ImportReport, ImportSettings, ImportStep,
-    LoadError, Options, Source, Spaces, StepRoom,
+    check_read_twice, import, same_volume, GroupKind, ImportCounts, ImportReport, ImportSettings,
+    ImportStep, LoadError, Options, Source, Spaces, StepRoom,
 };
 
 use crate::{Interrupt, OutputSink, SigintInstaller};
@@ -83,6 +83,16 @@ fn run(
         *temp =
             std::fs::canonicalize(&temp).map_err(|error| format!("{}: {error}", temp.display()))?;
     }
+    // Before any header is read.
+    if command
+        .skip
+        .as_ref()
+        .is_some_and(|skip| skip.duplicate_nodes)
+    {
+        for path in command.nodes.iter().flat_map(|group| &group.files) {
+            check_read_twice(path).map_err(|error| error.to_string())?;
+        }
+    }
     let node_bytes = input_bytes(&command.nodes)?;
     let relationship_bytes = input_bytes(&command.relationships)?;
     let threads = match command.threads {
@@ -134,6 +144,7 @@ fn run(
             published: Arc::clone(&counts.published),
             database_made: Arc::clone(&counts.database_made),
             sorts_made: Arc::clone(&counts.sorts_made),
+            report_made: Arc::clone(&counts.report_made),
         };
         // Named for the panic hook, and given the stack of a thread that works on a database.
         std::thread::Builder::new()
@@ -156,6 +167,7 @@ fn run(
                     free: &free,
                     room: &room,
                     require_room: command.space_check,
+                    skip: command.skip.as_ref(),
                 };
                 let indexes = &command.indexes;
                 import(&database, nodes, relationships, &spaces, indexes, &settings)
@@ -173,6 +185,10 @@ fn run(
     written.map_err(|error| {
         for left in left_in_place(&report) {
             out.write_line_err(&left);
+        }
+        if let Some(skipped) = &report.skipped {
+            let listed = skipped.report.display();
+            out.write_line_err(&format!("note: the rows left out are listed in {listed}"));
         }
         format!("the database is complete; its report is not: {error}")
     })
@@ -288,6 +304,8 @@ fn interrupts(cancel: CancellationToken, command: &Command, counts: &ImportCount
     let published = Arc::clone(&counts.published);
     let database_made = Arc::clone(&counts.database_made);
     let sorts_made = Arc::clone(&counts.sorts_made);
+    let report = command.skip.as_ref().map(|skip| skip.report.clone());
+    let report_made = Arc::clone(&counts.report_made);
     let presses = AtomicUsize::new(0);
     Arc::new(move |say| {
         if presses.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -303,7 +321,10 @@ fn interrupts(cancel: CancellationToken, command: &Command, counts: &ImportCount
         // Only what is this import's now is named: another may have any other name.
         let beside = made.iter().filter(|_| database_made.load(Ordering::SeqCst));
         let sorts = sorts.as_ref().filter(|_| sorts_made.load(Ordering::SeqCst));
-        let left = beside.chain(sorts);
+        let report = report
+            .as_ref()
+            .filter(|_| report_made.load(Ordering::SeqCst));
+        let left = beside.chain(sorts).chain(report);
         let left = left.filter(|path| path.symlink_metadata().is_ok());
         let left: Vec<_> = left.map(|path| path.display().to_string()).collect();
         say(match left.is_empty() {
@@ -394,6 +415,14 @@ fn print_report(
     out.write_line_out(&format!("  {:<20} {took}", "time"))?;
     let bytes = size(folder_bytes(database));
     out.write_line_out(&format!("  {:<20} {bytes}", "database"))?;
+    if let Some(skipped) = &report.skipped {
+        out.write_line_out(&format!(
+            "skipped: {} duplicate nodes, {} relationships (see {})",
+            grouped(skipped.duplicate_nodes),
+            grouped(skipped.relationships),
+            skipped.report.display()
+        ))?;
+    }
     if report.threads < asked {
         out.write_line_out(&format!(
             "note: {} of {asked} threads had room; more --memory gives more",
@@ -480,6 +509,25 @@ mod tests {
         counts.sorts_made.store(false, Ordering::SeqCst);
         let said = two_presses();
         assert!(!said[1].contains("import-sorts"), "{said:?}");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_second_interrupt_names_the_list_the_import_made() {
+        let folder = scratch("listed");
+        let command = command(&folder, &["--skip-bad-relationships"]);
+        std::fs::write(folder.join("db.import-report"), "").unwrap();
+        let counts = ImportCounts::default();
+        let two_presses = || {
+            let pressed = interrupts(CancellationToken::new(), &command, &counts);
+            let mut said = Vec::new();
+            pressed(&mut |line| said.push(line));
+            pressed(&mut |line| said.push(line));
+            said
+        };
+        assert!(!two_presses()[1].contains("import-report"));
+        counts.report_made.store(true, Ordering::SeqCst);
+        assert!(two_presses()[1].contains("db.import-report"));
         std::fs::remove_dir_all(folder).unwrap();
     }
 

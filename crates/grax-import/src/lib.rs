@@ -48,10 +48,10 @@ pub use error::{Error, Reason};
 pub use header::{GroupKind, Spaces};
 pub use import::{import, ImportReport, ImportSettings, ImportStep};
 pub use load::{IndexName, LoadError, SinkError};
+pub use places::Place;
 pub use source::{FileReader, Source};
 
 pub(crate) use header::{Header, SpaceId};
-pub(crate) use places::Place;
 pub(crate) use row::{Parser, Row};
 pub(crate) use source::Piece;
 

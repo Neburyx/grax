@@ -26,7 +26,7 @@ pub struct Spaces {
 
 impl Spaces {
     /// `None` is the space of columns that name none.
-    pub fn name(&self, id: SpaceId) -> Option<&str> {
+    pub(crate) fn name(&self, id: SpaceId) -> Option<&str> {
         self.names[id.0 as usize].as_deref()
     }
 

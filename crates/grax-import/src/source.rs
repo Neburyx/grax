@@ -192,16 +192,16 @@ impl<R: Read> Source<R> {
         })
     }
 
-    pub fn header(&self) -> &Arc<Header> {
+    pub(crate) fn header(&self) -> &Arc<Header> {
         &self.header
     }
 
-    pub fn options(&self) -> Options {
+    pub(crate) fn options(&self) -> Options {
         self.options
     }
 
     /// Fills `piece` with the next lines; `false` when the files are used up.
-    pub fn next_piece(&mut self, piece: &mut Piece) -> Result<bool, Error> {
+    pub(crate) fn next_piece(&mut self, piece: &mut Piece) -> Result<bool, Error> {
         let size = self.options.piece_bytes;
         loop {
             piece.buf.clear();

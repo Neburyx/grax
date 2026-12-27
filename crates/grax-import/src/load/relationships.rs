@@ -46,10 +46,6 @@ pub struct Relationships<S> {
     pub sinks: Vec<S>,
     /// What the names may still take.
     pub(super) name_room: usize,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the join of ids is not written yet")
-    )]
     pub(crate) places: Places,
 }
 

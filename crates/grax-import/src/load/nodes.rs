@@ -39,10 +39,6 @@ pub struct Nodes<S> {
     /// What holds for the relationships: the names have taken their part.
     pub(super) limits: Limits,
     pub(super) indexes: Arc<[IndexName]>,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the join of ids is not written yet")
-    )]
     pub(crate) places: Places,
 }
 

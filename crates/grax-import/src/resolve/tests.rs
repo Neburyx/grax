@@ -98,6 +98,7 @@ fn run(
         folder: &scratch.0.join(format!("runs-{name}")),
         cancel: &CancellationToken::new(),
         edge_range: EDGE_RANGE,
+        begins: &|_| {},
         at_join: None,
     };
     resolve(&load, nodes, relationships, &spaces, &[], &settings)
@@ -265,6 +266,7 @@ fn an_import_cancelled_at_work_says_so_and_leaves_no_folder() {
             folder: &folder,
             cancel: &cancel,
             edge_range: EDGE_RANGE,
+            begins: &|_| {},
             at_join: (at == "joins").then_some(at_join),
         };
         let error = resolve(
@@ -345,6 +347,7 @@ fn too_many_relationships_for_the_joins_say_what_memory_would_do() {
         folder: std::path::Path::new("unused"),
         cancel: &cancel,
         edge_range: EDGE_RANGE,
+        begins: &|_| {},
         at_join: None,
     };
     let plan = Plan::new(settings.memory, settings.threads, 4 << 20, 1).unwrap();

@@ -56,6 +56,7 @@ fn resolved_nodes(
         folder: &scratch.0.join("runs"),
         cancel,
         edge_range: 1 << 10,
+        begins: &|_| {},
         at_join: None,
     };
     let none = Vec::new();
@@ -156,9 +157,20 @@ fn resolved_edges(
     memory: usize,
     cancel: &CancellationToken,
 ) -> Result<Resolved, LoadError> {
+    resolved_from(scratch, load, ends_of, threads, memory, cancel)
+}
+
+fn resolved_from(
+    scratch: &Scratch,
+    load: &BulkLoad,
+    ends: fn(u64) -> (u64, u64),
+    threads: usize,
+    memory: usize,
+    cancel: &CancellationToken,
+) -> Result<Resolved, LoadError> {
     let nodes = (0..101).map(|n| format!("n{n}\n"));
     let edges = (0..EDGES).map(|edge| {
-        let (from, to) = ends_of(edge);
+        let (from, to) = ends(edge);
         let ty = ["T", "U"][(edge % 2) as usize];
         let property = if edge % 3 == 0 { "x" } else { "" };
         format!("n{from},n{to},{ty},{property}\n")
@@ -185,6 +197,7 @@ fn resolved_edges(
         folder: &scratch.0.join("runs"),
         cancel,
         edge_range: EDGE_RANGE,
+        begins: &|_| {},
         at_join: None,
     };
     resolve(load, vec![nodes], vec![edges], &spaces, &[], &settings)
@@ -400,4 +413,29 @@ fn a_finished_load_reads_back_every_edge_from_both_ends() {
         }
         assert!(loops > 0);
     }
+}
+
+#[test]
+fn a_cancel_ends_inside_a_node_with_very_many_edges() {
+    let scratch = Scratch::new();
+    let load = BulkLoad::begin(scratch.0.join("db")).unwrap();
+    let cancel = CancellationToken::new();
+    // Every edge leaves the first node: each of its types has 10,000.
+    let hub = |edge| (0, edge % 101);
+    let found = resolved_from(&scratch, &load, hub, 1, 1600 << 20, &cancel).unwrap();
+    let written = written_edges(&load, found, &cancel);
+    let handle = load.rows_handle().unwrap();
+    let records = written.out.range(None, None).unwrap();
+    let writer = handle.rows().out_adjacency().unwrap();
+    let mut side = Adjacent::new(records, writer);
+    let mut read = 0;
+    let stopped = side.next_group(|_, _, _, _| {
+        read += 1;
+        if read == 100 {
+            cancel.cancel();
+        }
+        Ok(())
+    });
+    assert!(stopped.is_err());
+    assert!((100..10_000).contains(&read), "{read}");
 }

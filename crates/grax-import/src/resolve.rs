@@ -21,6 +21,7 @@ use crate::runs::{SortedEnds, Writers};
 use crate::sort::{Budget, Grant, SortError, SortFolder, Sorted};
 use crate::source::{parsed_bytes, HEAD_BYTES};
 use crate::write::edge_thread_bytes;
+use crate::ImportStep;
 use crate::{Source, Spaces};
 
 /// What a thread of a stage holds beside the text and parsed rows of its pieces: its table.
@@ -135,6 +136,8 @@ pub(crate) struct Settings<'a> {
     pub(crate) cancel: &'a CancellationToken,
     /// The edge ids of one range, for [`crate::join::EDGE_RANGE`] except in tests.
     pub(crate) edge_range: u64,
+    /// Told when the node files, the relationship files and the joins begin.
+    pub(crate) begins: &'a dyn Fn(ImportStep),
     /// Run when a join begins.
     #[cfg(test)]
     pub(crate) at_join: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -226,6 +229,7 @@ fn stages<R: Read>(
         sinks: node_sorts.sinks(&making).map_err(sort_error)?,
         cancel: settings.cancel.clone(),
     };
+    (settings.begins)(ImportStep::Nodes);
     let mut nodes = load_nodes(load, nodes, indexes, work)?;
     let node_runs = node_sorts.finish(std::mem::take(&mut nodes.sinks))?;
     let work = Work {
@@ -233,11 +237,13 @@ fn stages<R: Read>(
         sinks: edge_sorts.sinks(&making).map_err(sort_error)?,
         cancel: settings.cancel.clone(),
     };
+    (settings.begins)(ImportStep::Relationships);
     let mut relationships = load_relationships(&nodes, relationships, work)?;
     let edge_runs = edge_sorts.finish(std::mem::take(&mut relationships.sinks))?;
 
     let mut passes = node_runs.passes;
     passes.extend(edge_runs.passes);
+    (settings.begins)(ImportStep::Joins);
     let edges = relationships.places.count();
     join_room(&plan, edges, settings)?;
     let cut = Cut::plan(edges, settings.edge_range, plan.threads, plan.join_bytes)?;

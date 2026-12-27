@@ -32,35 +32,24 @@
 mod error;
 mod fields;
 mod header;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the sorts are not wired in yet")
-)]
+mod import;
 mod join;
 pub mod load;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the join of ids is not written yet")
-)]
 mod lowest;
-#[cfg_attr(not(test), expect(dead_code, reason = "the loader is not written yet"))]
 mod places;
-#[cfg_attr(not(test), expect(dead_code, reason = "the loader is not written yet"))]
 mod queue;
-#[cfg_attr(not(test), expect(dead_code, reason = "the loader is not written yet"))]
 mod resolve;
 mod row;
-#[cfg_attr(not(test), expect(dead_code, reason = "the loader is not written yet"))]
 mod runs;
 pub mod sort;
 mod source;
 mod threads;
 mod value;
-#[cfg_attr(not(test), expect(dead_code, reason = "the loader is not written yet"))]
 mod write;
 
 pub use error::{Error, Reason};
 pub use header::{GroupKind, Header, SpaceId, Spaces};
+pub use import::{import, ImportReport, ImportSettings, ImportStep};
 pub use places::Place;
 pub use row::{NodeRow, Parser, RelationshipRow, Row, Rows};
 pub use source::{FileReader, Piece, Source};

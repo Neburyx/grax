@@ -3,6 +3,7 @@
 //! stretches of each family in key order and derives the counts and counters from them.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -920,6 +921,13 @@ impl Drop for RowsHandle {
 }
 
 impl BulkLoad {
+    /// The load's work folder. Whatever else is put into it has to be gone before the load is
+    /// finished or dropped.
+    #[doc(hidden)]
+    pub fn work_path(&self) -> Result<&Path, StorageError> {
+        Ok(self.work_folder()?.path())
+    }
+
     pub fn rows_handle(&self) -> Result<RowsHandle, StorageError> {
         let work = self.work.as_ref();
         Ok(RowsHandle {

@@ -262,6 +262,48 @@ impl Drop for Seed {
     }
 }
 
+/// Lines of relationships that no import can take, for a file of `graph`, and how they are to
+/// be listed. Each has the type and properties of an edge above it, so that no name is new.
+fn bad_rows(random: &mut Random, graph: &Graph) -> (Vec<(usize, String)>, Vec<String>) {
+    let edges = graph.edges.len();
+    let mut at = Vec::new();
+    for _ in 0..random.below(12) {
+        if edges > 0 {
+            at.push(1 + random.below(edges as u64) as usize);
+        }
+    }
+    // Now and then so many together that a whole range of edges has none left.
+    if edges > 0 && random.one_in(3) {
+        let together = 1 + random.below(edges as u64) as usize;
+        at.extend(std::iter::repeat_n(together, 2_100));
+    }
+    at.sort_unstable();
+    let mut listed = Vec::new();
+    let lines = at.iter().enumerate().map(|(before, &at)| {
+        let (from, to, ty, props) = &graph.edges[random.below(at as u64) as usize];
+        let (mut from, mut to) = (format!("n{from}"), format!("n{to}"));
+        let gone = format!("n{}", graph.nodes.len() as u64 + random.below(3));
+        let kind = match random.below(3) {
+            0 => {
+                from = gone.clone();
+                format!("missing-start\t\t{gone}")
+            }
+            1 => {
+                to = gone.clone();
+                format!("missing-end\t\t{gone}")
+            }
+            _ => {
+                (from, to) = (gone.clone(), "nobody".to_owned());
+                format!("missing-both\t\t{gone}\t\tnobody")
+            }
+        };
+        // Below the header, the edges and the bad rows before it.
+        listed.push(format!("{}\t{kind}", 2 + at + before));
+        (at, format!("{from},{to},{ty},{}", cells(props)))
+    });
+    (lines.collect(), listed)
+}
+
 fn check(seed: u64, size: Size, least: usize) {
     let _seed = Seed(seed);
     let mut random = Random(seed);
@@ -276,15 +318,40 @@ fn check(seed: u64, size: Size, least: usize) {
         random.pick(&[4 << 10, 64 << 10]),
         random.pick(&[64, 1 << 10]),
     );
-    for (case, threads, memory) in [
-        ("one", 1, 1600 << 20),
-        ("several", 5, 1600 << 20),
-        ("least", 5, least),
+    let (bad, listed) = bad_rows(&mut random, &graph);
+    let tolerance = bad.len() as u64;
+    for (case, threads, memory, skipping) in [
+        ("one", 1, 1600 << 20, false),
+        ("several", 5, 1600 << 20, true),
+        // The list of what is left out, and the joins its part of that.
+        ("least", 5, least + 16 * bad.len(), true),
     ] {
-        let settings = settings(memory, threads, &cancel, &|_| {});
-        let imported = scratch.import_cut(&graph, case, &indexes, &settings, cut);
-        imported.unwrap_or_else(|error| panic!("{case}: {error}"));
+        let report = scratch.0.join(format!("{case}.report"));
+        let skip = skipping.then(|| Skip {
+            duplicate_nodes: false,
+            bad_relationships: true,
+            tolerance,
+            report: report.clone(),
+        });
+        let settings = ImportSettings {
+            skip: skip.as_ref(),
+            ..settings(memory, threads, &cancel, &|_| {})
+        };
+        let extra = if skipping { &bad[..] } else { &[] };
+        let imported = scratch.import_cut(&graph, extra, case, &indexes, &settings, cut);
+        let imported = imported.unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert_eq!(imported.relationships, graph.edges.len() as u64, "{case}");
         assert_rows(&rows(&scratch.0.join(case)), &expected, case);
+        if skipping {
+            let file = scratch.0.join(format!("{case}-edges.csv"));
+            let lines = fs::read_to_string(&report).unwrap();
+            let found: Vec<_> = lines
+                .lines()
+                .map(|line| line.replace(&format!("{}\t", file.display()), ""))
+                .collect();
+            assert_eq!(found, listed, "{case}");
+            assert_eq!(imported.skipped.unwrap().relationships, tolerance, "{case}");
+        }
     }
 
     let loaded = scratch.0.join("least");

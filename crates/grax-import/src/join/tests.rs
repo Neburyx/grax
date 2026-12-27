@@ -50,6 +50,10 @@ impl EndsOut for Files {
             .push(chunk.to_vec());
         Ok(())
     }
+
+    fn missing(&mut self, _: u64, _: Side, _: &[u8]) -> Result<(), SinkError> {
+        unreachable!("no end is left out here")
+    }
 }
 
 impl EndsIn for Files {
@@ -209,6 +213,9 @@ fn a_node_with_a_great_many_ends_takes_no_more_memory() {
             counted.0 += (chunk.len() / ENTRY_BYTES) as u64;
             counted.1 = counted.1.max(chunk.len());
             Ok(())
+        }
+        fn missing(&mut self, _: u64, _: Side, _: &[u8]) -> Result<(), SinkError> {
+            unreachable!("no end is left out here")
         }
     }
     const ENDS: u64 = 500_000;

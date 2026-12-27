@@ -23,7 +23,7 @@ use crate::sort::{Budget, Grant, SortError, SortFolder, SortPlan, Sorted};
 use crate::source::{parsed_bytes, HEAD_BYTES};
 use crate::write::edge_thread_bytes;
 use crate::ImportStep;
-use crate::{ImportCounts, Source, Spaces};
+use crate::{skip, ImportCounts, Skip, Source, Spaces};
 
 /// What a thread of a stage holds beside the text and parsed rows of its pieces: its table.
 const THREAD_BYTES: usize = 48 << 20;
@@ -61,6 +61,8 @@ struct Plan {
     stage_bytes: usize,
     /// For the buffers of all joins together.
     join_bytes: usize,
+    /// For the rows that are left out.
+    held_bytes: usize,
 }
 
 impl Plan {
@@ -71,6 +73,7 @@ impl Plan {
         threads: usize,
         piece_bytes: usize,
         sources: usize,
+        held_bytes: usize,
     ) -> Result<Self, LoadError> {
         let sorts = SHARES.all().len();
         let thread = piece_bytes
@@ -87,7 +90,8 @@ impl Plan {
             let most = threads.checked_mul(*JOIN_BYTES.end())?;
             let join = (memory / 16).clamp(least, most);
             let writers = threads.checked_mul(sorts * writer)?;
-            Some((stage, join, stage.checked_add(join)?.checked_add(writers)?))
+            let all = stage.checked_add(join)?.checked_add(writers)?;
+            Some((stage, join, all.checked_add(held_bytes)?))
         };
         let fits = |&(_, _, all): &(usize, usize, usize)| all <= memory;
         let affordable = (memory / THREAD_BYTES).clamp(1, MAX_THREADS);
@@ -119,12 +123,13 @@ impl Plan {
             writers,
             stage_bytes,
             join_bytes,
+            held_bytes,
         })
     }
 
     fn bytes(&self) -> usize {
         let sorts: usize = self.writers.all().iter().sum();
-        self.stage_bytes + self.join_bytes + self.threads * sorts
+        self.stage_bytes + self.join_bytes + self.held_bytes + self.threads * sorts
     }
 }
 
@@ -137,6 +142,8 @@ pub(crate) struct Settings<'a> {
     /// Given the folder if it cannot be removed.
     pub(crate) folder_left: &'a Arc<OnceLock<PathBuf>>,
     pub(crate) cancel: &'a CancellationToken,
+    /// What may be left out.
+    pub(crate) skip: Option<&'a Skip>,
     /// The edge ids of one range, for [`crate::join::EDGE_RANGE`] except in tests.
     pub(crate) edge_range: u64,
     /// Told when the node files, the relationship files and the joins begin.
@@ -203,11 +210,20 @@ pub(crate) fn check_memory<R: Read>(
     (nodes, relationships): (&[Source<R>], &[Source<R>]),
     memory: usize,
     threads: usize,
+    skip: Option<&Skip>,
 ) -> Result<(), LoadError> {
     let sources = nodes.iter().chain(relationships);
     let piece_bytes = sources.map(|source| source.options().piece_bytes).max();
     let count = nodes.len() + relationships.len();
-    Plan::new(memory, threads, piece_bytes.unwrap_or(0), count).map(|_| ())
+    let held = held_bytes(skip);
+    Plan::new(memory, threads, piece_bytes.unwrap_or(0), count, held).map(|_| ())
+}
+
+/// What the list of the rows that are left out may take.
+fn held_bytes(skip: Option<&Skip>) -> usize {
+    let skip = skip.filter(|skip| skip.bad_relationships);
+    let rows = skip.map_or(0, |skip| skip.tolerance.min(Skip::MOST) as usize);
+    rows * size_of::<u64>()
 }
 
 fn sort_error(error: SortError) -> LoadError {
@@ -229,6 +245,7 @@ fn stages<R: Read>(
         settings.threads,
         piece_bytes.unwrap_or(0),
         nodes.len() + relationships.len(),
+        held_bytes(settings.skip),
     )?;
     let budget = Budget::new(settings.memory);
     let reserved = budget.reserve(plan.bytes(), settings.cancel);
@@ -288,8 +305,9 @@ fn stages<R: Read>(
         at_join: settings.at_join.clone(),
     };
     let sinks = end_sorts.sinks(&making).map_err(sort_error)?;
+    let skip = settings.skip.filter(|skip| skip.bad_relationships);
     let states = sinks.into_iter().map(|files| {
-        let findings = Findings::new(REPORTED_JOIN_ERRORS);
+        let findings = Findings::new(REPORTED_JOIN_ERRORS).listing_missing(skip.is_some());
         (files, findings)
     });
     // The ids and the ends by id are done with when the jobs are.
@@ -313,8 +331,13 @@ fn stages<R: Read>(
         let Refusals { first, total } = refused;
         return Err(LoadError::Ids { first, total });
     }
-    let ends = end_sorts.finish(sinks)?;
+    let mut ends = end_sorts.finish(sinks)?;
     passes.extend(&ends.passes);
+    if let Some(skip) = skip {
+        let rows = skip::relationships(&ends, &relationships.places, spaces, skip)?;
+        let memory = grant.split(plan.held_bytes);
+        ends.leave_out(rows, memory);
+    }
     Ok(Resolved {
         nodes,
         relationships,

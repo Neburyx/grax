@@ -49,6 +49,8 @@ pub(crate) enum Side {
 /// is whole entries and stays in one piece.
 pub(crate) trait EndsOut {
     fn append(&mut self, side: Side, range: u64, chunk: &[u8]) -> Result<(), SinkError>;
+    /// An end that no node has, where those are left out; `key` is its [`id_key`].
+    fn missing(&mut self, edge: u64, side: Side, key: &[u8]) -> Result<(), SinkError>;
 }
 
 /// The resolved ends of all threads.
@@ -60,6 +62,12 @@ pub(crate) trait EndsIn: Sync {
         range: u64,
         chunk: &mut dyn FnMut(&[u8]) -> Result<(), SinkError>,
     ) -> Result<(), SinkError>;
+
+    /// The rows of the relationships that are left out, rising: an end of theirs may be
+    /// missing.
+    fn left_out(&self) -> &[u64] {
+        &[]
+    }
 }
 
 /// The bytes that say which side and range a chunk is of.
@@ -137,6 +145,8 @@ pub(crate) struct Findings {
     duplicates: Lowest<u64, Duplicate>,
     /// By edge and end, so in the order of the files.
     missing: Lowest<(u64, Side), Id>,
+    /// Ends without a node go to the sort of the ends, to be left out, and not here.
+    list_missing: bool,
 }
 
 /// The refusals of an import's ids: the first in the files, and how many there are.
@@ -151,7 +161,13 @@ impl Findings {
         Self {
             duplicates: Lowest::new(limit),
             missing: Lowest::new(limit),
+            list_missing: false,
         }
+    }
+
+    pub(crate) fn listing_missing(mut self, list: bool) -> Self {
+        self.list_missing = list;
+        self
     }
 
     pub(crate) fn merge(&mut self, other: Self) {
@@ -213,6 +229,7 @@ pub(crate) fn join(
     files: &mut dyn EndsOut,
     findings: &mut Findings,
 ) -> Result<(), LoadError> {
+    let list_missing = findings.list_missing;
     let mut node = Node {
         records: nodes,
         key: Vec::new(),
@@ -232,6 +249,9 @@ pub(crate) fn join(
         }
         if node.live && node.key == key {
             out.push(edge, node.id)?;
+        } else if list_missing {
+            let listed = out.files.missing(edge, side, key);
+            listed.map_err(LoadError::Sink)?;
         } else {
             let id = parts(key)?;
             findings.missing.add((edge, side), || id.owned());
@@ -378,6 +398,7 @@ pub(crate) fn resolved(
     let count = cut.edges.saturating_sub(start).min(cut.edge_range);
     let mut ends = vec![NONE; count as usize];
     let mut left = count;
+    let left_out = files.left_out();
     let mut take = |chunk: &[u8]| -> Result<(), SinkError> {
         let (entries, rest) = chunk.as_chunks::<ENTRY_BYTES>();
         if !rest.is_empty() {
@@ -400,6 +421,14 @@ pub(crate) fn resolved(
     files
         .read(side, range, &mut take)
         .map_err(LoadError::Sink)?;
+    let from = left_out.partition_point(|&row| row < start);
+    for &row in &left_out[from..] {
+        let at = usize::try_from(row - start).ok();
+        let Some(end) = at.and_then(|at| ends.get(at)) else {
+            break;
+        };
+        left -= u64::from(*end == NONE);
+    }
     if left > 0 {
         return Err(damaged("an edge has no resolved end"));
     }

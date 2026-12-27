@@ -15,10 +15,11 @@ use grax_core::CancellationToken;
 use grax_core::{LabelId, PropKeyId};
 use grax_storage::{BulkLoad, DictKind, StorageError, Stretch};
 
-use crate::join::EDGE_RANGE;
+use crate::join::{EndsIn, EDGE_RANGE};
 use crate::load::{check_indexes, name_indexes, IndexName, LoadError, Nodes, Relationships};
 use crate::resolve::{check_memory, resolve, Resolved, Settings};
 use crate::runs::{adjacency_plans, pair_plan};
+use crate::skip;
 use crate::space::{table_percent, Counts, Room};
 use crate::write::{self, Step};
 use crate::{Source, Spaces, StepRoom};
@@ -62,6 +63,14 @@ pub struct Skip {
 impl Skip {
     pub const DEFAULT_TOLERANCE: u64 = 1_000;
     pub const MOST: u64 = 10_000_000;
+}
+
+/// What an import left out, and the file that lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    pub duplicate_nodes: u64,
+    pub relationships: u64,
+    pub report: PathBuf,
 }
 
 /// The rows of the files that have been read and written so far.
@@ -116,6 +125,8 @@ pub struct ImportReport {
     pub relationship_types: usize,
     pub property_names: usize,
     pub index_entries: u64,
+    /// Where bad rows were to be left out, what was.
+    pub skipped: Option<Skipped>,
     /// The threads the memory had room for, no more than asked for.
     pub threads: usize,
     /// The sorts that had to merge runs more than once: more memory would have saved that.
@@ -159,13 +170,20 @@ fn import_within<R: Read>(
     };
     // What is asked for is refused before anything is made.
     check_indexes(indexes)?;
-    if settings.skip.is_some() {
-        return Err(LoadError::Sink("skipping bad rows is not built yet".into()));
+    if let Some(skip) = settings.skip {
+        if skip.duplicate_nodes {
+            let what = "leaving out duplicate nodes is not built yet";
+            return Err(LoadError::Sink(what.into()));
+        }
     }
     let (nodes, relationships, _) = &sources;
-    check_memory((nodes, relationships), settings.memory, settings.threads)?;
+    let files = (&nodes[..], &relationships[..]);
+    check_memory(files, settings.memory, settings.threads, settings.skip)?;
     let elsewhere = settings.temp.map(|temp| sorts_below(temp, database));
     let elsewhere = elsewhere.transpose()?;
+    if let Some(skip) = settings.skip {
+        skip::check(skip, database, elsewhere.as_deref())?;
+    }
     let mut load = BulkLoad::begin(database)?;
     load.publishes_to(Arc::clone(&settings.counts.published));
     settings.counts.database_made.store(true, Ordering::SeqCst);
@@ -306,6 +324,7 @@ fn write_all<R: Read>(
         folder: sorts,
         folder_left: sorts_stay,
         cancel,
+        skip: settings.skip,
         edge_range,
         begins,
         counts: settings.counts,
@@ -347,7 +366,13 @@ fn write_all<R: Read>(
         places: edge_places,
         ..
     } = relationships;
-    let (node_count, edge_count) = (node_places.count(), edge_places.count());
+    let left_out = ends.left_out().len() as u64;
+    let (node_count, edge_count) = (node_places.count(), edge_places.count() - left_out);
+    let skipped = settings.skip.map(|skip| Skipped {
+        duplicate_nodes: 0,
+        relationships: left_out,
+        report: skip.report.clone(),
+    });
     drop((node_places, node_keys, edge_places));
 
     room.indexes(percent, labels.bytes(), index.bytes())?;
@@ -404,6 +429,7 @@ fn write_all<R: Read>(
         relationship_types: types.iter().count(),
         property_names: prop_keys.iter().count(),
         index_entries,
+        skipped,
         threads,
         sorts_merged_first: passes,
         times: Vec::new(),

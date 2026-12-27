@@ -48,6 +48,19 @@ pub enum LoadError {
     /// Ids given twice, or else ends without a node: the first in the files, of `total`.
     #[error("{}", listed(.first, *.total))]
     Ids { first: Vec<Error>, total: u64 },
+    /// More rows are bad than were to be left out.
+    #[error(
+        "{total} relationships have an end that no node has, more than the {allowed} that may \
+         be left out; the first are listed in {}\n{}",
+        report.display(),
+        listed(.first, *.total)
+    )]
+    Tolerance {
+        first: Vec<Error>,
+        total: u64,
+        allowed: u64,
+        report: PathBuf,
+    },
     #[error("cancelled")]
     Cancelled,
     /// A step has no room on disk.

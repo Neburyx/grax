@@ -38,6 +38,7 @@ mod queue;
 mod resolve;
 mod row;
 mod runs;
+mod skip;
 mod sort;
 mod source;
 mod space;
@@ -47,7 +48,7 @@ mod write;
 
 pub use error::{Error, Reason};
 pub use header::{GroupKind, Spaces};
-pub use import::{import, ImportCounts, ImportReport, ImportSettings, ImportStep, Skip};
+pub use import::{import, ImportCounts, ImportReport, ImportSettings, ImportStep, Skip, Skipped};
 pub use load::{IndexName, LoadError, SinkError};
 pub use places::Place;
 pub use source::{FileReader, Source};

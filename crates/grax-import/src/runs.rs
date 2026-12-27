@@ -35,6 +35,9 @@ const LABEL_RECORD: usize = 12;
 const INDEX_RECORD: usize = 8 + MAX_INDEX_KEY_BYTES + 8;
 const SEGMENT_RECORD: usize = SEGMENT_KEY + SEGMENT_HEADER + SEGMENT_BYTES;
 const RESOLVED_RECORD: usize = CHUNK_KEY + MAX_CHUNK;
+/// Beside the chunks of resolved ends, told apart by their first byte: an end without a node, by
+/// edge and side, with its id's key.
+const MISSING: u8 = 2;
 /// A node, a type and an edge.
 const ADJACENCY_KEY: usize = 20;
 /// What a record takes in a run of either adjacency sort, and of the pair sort.
@@ -662,6 +665,8 @@ pub(crate) struct EndRuns(RunWriter);
 /// What [`EndSorts`] gives.
 pub(crate) struct SortedEnds {
     ends: Sorted,
+    /// The rows that are left out, rising, and what holds their memory.
+    left_out: (Vec<u64>, Option<Grant>),
     pub(crate) passes: Vec<&'static str>,
 }
 
@@ -680,7 +685,35 @@ impl EndSorts {
         let writers = sinks.into_iter().map(|runs| [runs.0]).collect();
         let Finished { sorted, passes } = finish([self.0], writers)?;
         let [ends] = sorted;
-        Ok(SortedEnds { ends, passes })
+        Ok(SortedEnds {
+            ends,
+            left_out: Default::default(),
+            passes,
+        })
+    }
+}
+
+/// Given the edge, the side and the id's key of an end without a node.
+pub(crate) type MissingEnd<'a> = dyn FnMut(u64, Side, &[u8]) -> Result<(), SinkError> + 'a;
+
+impl SortedEnds {
+    /// Every end without a node, in the order of the edges, the start before the end.
+    pub(crate) fn missing(&self, found: &mut MissingEnd<'_>) -> Result<(), SinkError> {
+        let mut records = self.ends.range(Some(&[MISSING]), Some(&[MISSING + 1]))?;
+        while let Some((key, payload)) = records.next()? {
+            let [_, edge @ .., side] = <[u8; 10]>::try_from(key)?;
+            let side = match side {
+                0 => Side::Start,
+                _ => Side::End,
+            };
+            found(u64::from_be_bytes(edge), side, payload)?;
+        }
+        Ok(())
+    }
+
+    /// Leaves out the edges of `rows`, which rise, holding `memory` for them.
+    pub(crate) fn leave_out(&mut self, rows: Vec<u64>, memory: Option<Grant>) {
+        self.left_out = (rows, memory);
     }
 }
 
@@ -698,9 +731,20 @@ impl EndsOut for EndRuns {
     fn append(&mut self, side: Side, range: u64, chunk: &[u8]) -> Result<(), SinkError> {
         Ok(self.0.push(&chunk_key(side, range)?, chunk)?)
     }
+
+    fn missing(&mut self, edge: u64, side: Side, id: &[u8]) -> Result<(), SinkError> {
+        let mut key = [MISSING; 10];
+        key[1..9].copy_from_slice(&edge.to_be_bytes());
+        key[9] = side as u8;
+        Ok(self.0.push(&key, id)?)
+    }
 }
 
 impl EndsIn for SortedEnds {
+    fn left_out(&self) -> &[u64] {
+        &self.left_out.0
+    }
+
     fn read(
         &self,
         side: Side,

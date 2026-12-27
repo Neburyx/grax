@@ -194,13 +194,15 @@ impl Scratch {
     ) -> Result<ImportReport, LoadError> {
         // Small ranges, so that there are many of them.
         let cut = (64 << 10, 1 << 10);
-        self.import_cut(graph, name, indexes, settings, cut)
+        self.import_cut(graph, &[], name, indexes, settings, cut)
     }
 
-    /// As [`Scratch::import`], with the bytes of a piece and the edge ids of a range.
+    /// As [`Scratch::import`], with the bytes of a piece and the edge ids of a range. Each
+    /// line of `extra` goes into the relationship file ahead of the edge of its number.
     fn import_cut(
         &self,
         graph: &Graph,
+        extra: &[(usize, String)],
         name: &str,
         indexes: &[(&str, &str)],
         settings: &ImportSettings<'_>,
@@ -213,8 +215,17 @@ impl Scratch {
             writeln!(nodes, "n{at},{},{}", labels.join(";"), cells(props)).unwrap();
         }
         let mut edges = format!(":START_ID,:END_ID,:TYPE,{header}\n");
-        for (from, to, ty, props) in &graph.edges {
+        let mut extra = extra.iter().peekable();
+        for (at, (from, to, ty, props)) in graph.edges.iter().enumerate() {
+            while let Some((_, line)) = extra.next_if(|(ahead, _)| *ahead <= at) {
+                writeln!(edges, "{line}").unwrap();
+            }
             writeln!(edges, "n{from},n{to},{ty},{}", cells(props)).unwrap();
+        }
+        let after: Vec<_> = extra.map(|(_, line)| line).collect();
+        let none = graph.edges.is_empty() && after.is_empty();
+        for line in after {
+            writeln!(edges, "{line}").unwrap();
         }
         let mut spaces = Spaces::default();
         let mut source = |file: &str, text: String, kind| {
@@ -229,7 +240,7 @@ impl Scratch {
         let labels = Vec::new();
         let nodes = source("nodes.csv", nodes, GroupKind::Nodes { labels });
         let kind = GroupKind::Relationships { rel_type: None };
-        let edges = match graph.edges.is_empty() {
+        let edges = match none {
             true => Vec::new(),
             false => vec![source("edges.csv", edges, kind)],
         };
@@ -833,4 +844,108 @@ fn a_refused_step_has_neither_begun_nor_written() {
     assert_eq!(written.get(), Some(0));
     assert_eq!(steps.borrow().last(), Some(&ImportStep::Indexes));
     assert!(scratch.gone("full"));
+}
+
+#[test]
+fn relationships_without_a_node_are_left_out_up_to_the_tolerance_and_listed() {
+    let graph = graph(50, 200, true);
+    let cells = cells(&Props::new());
+    let line = |from: &str, to: &str| format!("{from},{to},T,{cells}");
+    let mut extra = vec![
+        (0, line("x", "n1")),
+        (7, line("n1", "\"y\t\\\"")),
+        (200, line("x", "z")),
+    ];
+    let scratch = Scratch::new();
+    let cancel = CancellationToken::new();
+    let run = |name: &str, extra: &[(usize, String)], tolerance| {
+        let report = scratch.0.join(format!("{name}.report"));
+        let skip = Skip {
+            duplicate_nodes: false,
+            bad_relationships: true,
+            tolerance,
+            report: report.clone(),
+        };
+        let settings = ImportSettings {
+            skip: Some(&skip),
+            ..settings(1600 << 20, 3, &cancel, &|_| {})
+        };
+        let done = scratch.import_cut(&graph, extra, name, &[], &settings, (1 << 10, 16));
+        let listed = fs::read_to_string(&report).unwrap_or_default();
+        let file = scratch.0.join(format!("{name}-edges.csv"));
+        let listed = listed.replace(&format!("{}\t", file.display()), "");
+        (done, listed)
+    };
+    let (done, listed) = run("all", &extra, 3);
+    let done = done.unwrap();
+    assert_eq!(done.relationships, 200);
+    assert_eq!(done.skipped.unwrap().relationships, 3);
+    let expected = "2\tmissing-start\t\tx\n10\tmissing-end\t\ty\\t\\\\\n\
+                    204\tmissing-both\t\tx\t\tz\n";
+    assert_eq!(listed, expected);
+
+    let (refused, listed) = run("over", &extra, 2);
+    let Err(LoadError::Tolerance { first, total, .. }) = refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!((first.len(), total), (3, 3));
+    assert_eq!(listed, expected);
+    assert!(scratch.gone("over"));
+
+    // Beyond the tolerance and the twenty that are named, they are only counted.
+    extra.extend((0..30).map(|_| (200, line("x", "n1"))));
+    let (refused, listed) = run("many", &extra, 5);
+    let Err(error @ LoadError::Tolerance { total: 33, .. }) = refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(listed.lines().count(), 25);
+    let error = error.to_string();
+    assert!(error.ends_with("(and 13 more)"), "{error}");
+
+    // A list that is there is not written over, and nothing is made.
+    let (refused, listed) = run("all", &extra, 100);
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.ends_with("already exists"), "{refused}");
+    assert_eq!(listed, expected);
+    let (nothing, listed) = run("none", &[], 0);
+    assert_eq!(nothing.unwrap().skipped.unwrap().relationships, 0);
+    assert_eq!(listed, "");
+}
+
+#[test]
+fn a_report_at_a_path_the_import_uses_is_refused() {
+    let graph = graph(20, 40, true);
+    let scratch = Scratch::new();
+    let temp = scratch.0.join("temp");
+    fs::create_dir(&temp).unwrap();
+    let cancel = CancellationToken::new();
+    let taken = [
+        scratch.0.join("db"),
+        temp.join("../db.import-tmp"),
+        temp.join("db.import-sorts"),
+        scratch.0.join("db-nodes.csv"),
+        scratch.0.join("db-edges.csv"),
+        scratch.0.join("no-folder/report"),
+    ];
+    for report in taken {
+        let skip = Skip {
+            duplicate_nodes: false,
+            bad_relationships: true,
+            tolerance: 1,
+            report: report.clone(),
+        };
+        let settings = ImportSettings {
+            temp: Some(&temp),
+            skip: Some(&skip),
+            ..settings(1600 << 20, 2, &cancel, &|_| {})
+        };
+        let refused = scratch.import(&graph, "db", &[], &settings).unwrap_err();
+        let refused = refused.to_string();
+        assert!(
+            refused.contains("report") || refused.contains("db"),
+            "{refused}"
+        );
+        assert!(scratch.gone("db"), "{report:?}");
+        assert!(!temp.join("db.import-sorts").exists(), "{report:?}");
+    }
 }

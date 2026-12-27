@@ -395,6 +395,14 @@ fn print_report(
     out.write_line_out(&format!("  {:<20} {took}", "time"))?;
     let bytes = size(folder_bytes(database));
     out.write_line_out(&format!("  {:<20} {bytes}", "database"))?;
+    if let Some(skipped) = &report.skipped {
+        out.write_line_out(&format!(
+            "skipped: {} duplicate nodes, {} relationships (see {})",
+            grouped(skipped.duplicate_nodes),
+            grouped(skipped.relationships),
+            skipped.report.display()
+        ))?;
+    }
     if report.threads < asked {
         out.write_line_out(&format!(
             "note: {} of {asked} threads had room; more --memory gives more",

@@ -16,7 +16,7 @@ use super::stage::{self, Work, Worker};
 use super::{LoadError, Names, SinkError};
 use crate::places::Places;
 use crate::source::parsed_bytes;
-use crate::{Parser, Reason, Row, Source, SpaceId};
+use crate::{Parser, Reason, Row, Source, SpaceId, MAX_ID_BYTES};
 
 /// Takes what a thread finds beside the node records. Each thread has its own.
 pub trait NodeSink: Send + 'static {
@@ -196,11 +196,18 @@ impl Parsed {
         self.taken.clear();
         self.names.clear(job.header.properties().len());
         let (lines, cells) = (job.piece.rows() as usize, job.piece.cells());
-        self.ids.shrink_to(job.piece.buf.len());
-        self.ids.reserve_exact(job.piece.buf.len());
+        let ids = job.piece.buf.len().min(lines * MAX_ID_BYTES);
+        self.ids.shrink_to(ids);
+        self.ids.reserve_exact(ids);
         sized(&mut self.rows, lines);
-        sized(&mut self.labels, lines + cells);
-        sized(&mut self.props, lines + cells);
+        // No more than the header's columns give, however many delimiters the lines hold.
+        let labels = match job.header.has_labels() {
+            true => (lines + cells).min(lines.saturating_mul(record / 2 + 1)),
+            false => 0,
+        };
+        sized(&mut self.labels, labels);
+        let columns = job.header.properties().len();
+        sized(&mut self.props, (lines + cells).min(lines * columns));
         let group = job.header.group_labels();
         let mut group_bytes = 0;
         let mut rows = parser.rows(&job.header, job.options, &job.piece);
@@ -511,6 +518,32 @@ mod tests {
             }
             assert_eq!(read, rows as u64, "{header}");
         }
+    }
+
+    #[test]
+    fn delimiters_in_a_field_that_is_not_read_reserve_nothing() {
+        let ignored = ";".repeat((8 << 20) - 8);
+        let text = format!("n:int,x:IGNORE,:LABEL\n1,{ignored},a\n");
+        let files = vec![(Path::new("a").into(), Cursor::new(text.into_bytes()))];
+        let kind = GroupKind::Nodes { labels: Vec::new() };
+        let options = Options::default();
+        let mut source = Source::new(files, kind, options, &mut Spaces::default()).unwrap();
+        let mut piece = Piece::default();
+        assert!(source.next_piece(&mut piece).unwrap());
+        let job = Job {
+            number: 0,
+            first_id: 0,
+            header: Arc::clone(source.header()),
+            options,
+            piece,
+        };
+        let mut parsed = Parsed::default();
+        let record = grax_wire::MAX_VALUE_BYTES;
+        assert!(parsed.read(&mut Parser::default(), &job, record).is_none());
+        assert_eq!(parsed.rows.len(), 1);
+        // The labels get no more than a node can hold, the rest next to nothing.
+        let labels = (record / 2 + 1) * size_of::<usize>();
+        assert!(parsed.held() < labels + (16 << 10), "{}", parsed.held());
     }
 
     struct Nothing;

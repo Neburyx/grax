@@ -81,8 +81,12 @@ pub struct Source<R = FileReader> {
     file_index: usize,
     /// The number of the line `carry` starts with.
     line: u64,
-    /// Read but not yet handed out.
+    /// Read from the current file; handed out up to `at`.
     carry: Vec<u8>,
+    at: usize,
+    /// The bytes moved from one buffer to another.
+    #[cfg(test)]
+    copied: usize,
     at_end: bool,
     /// A read that failed after whole lines; it is reported once they are handed out.
     failed: Option<io::Error>,
@@ -178,6 +182,9 @@ impl<R: Read> Source<R> {
             file_index: 0,
             line: 2,
             carry: buf,
+            at: 0,
+            #[cfg(test)]
+            copied: 0,
             at_end,
             failed,
             header: Arc::new(header),
@@ -203,27 +210,32 @@ impl<R: Read> Source<R> {
             let Some((path, reader)) = &mut self.current else {
                 return Ok(false);
             };
-            piece.buf.append(&mut self.carry);
-            self.carry.shrink_to(size.saturating_mul(2));
-
             // Only the header's file has been read before its first piece.
             let mut file_start = self.line == 1;
             let mut want = if file_start { size.max(BOM.len()) } else { 0 };
             let mut searched = 0;
             let cut = loop {
                 if want > 0 {
+                    // Less than a piece is left of what was read: it moves to the front.
+                    if self.at > 0 {
+                        #[cfg(test)]
+                        {
+                            self.copied += self.carry.len() - self.at;
+                        }
+                        self.carry.drain(..std::mem::take(&mut self.at));
+                    }
                     let read = match self.failed.take() {
                         Some(error) => Err(error),
-                        None => read_more(reader, &mut piece.buf, want),
+                        None => read_more(reader, &mut self.carry, want),
                     };
-                    if std::mem::take(&mut file_start) && piece.buf.starts_with(BOM) {
-                        piece.buf.drain(..BOM.len());
+                    if std::mem::take(&mut file_start) && self.carry.starts_with(BOM) {
+                        self.carry.drain(..BOM.len());
                     }
                     match read {
                         Ok(at_end) => self.at_end = at_end,
                         // The whole lines go first, so that what is refused in them is the
                         // same whatever the piece size.
-                        Err(error) => match piece.buf.iter().rposition(|&b| b == b'\n') {
+                        Err(error) => match self.carry.iter().rposition(|&b| b == b'\n') {
                             Some(at) => {
                                 self.failed = Some(error);
                                 break at + 1;
@@ -235,34 +247,58 @@ impl<R: Read> Source<R> {
                         },
                     }
                 }
-                let newline = piece.buf[searched..].iter().rposition(|&b| b == b'\n');
+                let text = &self.carry[self.at..];
+                let newline = text[searched..].iter().rposition(|&b| b == b'\n');
                 if let Some(at) = newline {
-                    if piece.buf.len() >= size || self.at_end {
-                        break searched + at + 1;
+                    let end = searched + at + 1;
+                    // Also when the lines held are already more than a piece takes.
+                    if text.len() >= size
+                        || self.at_end
+                        || within(&text[..end], &self.options).0 < end
+                    {
+                        break end;
                     }
                 }
                 if self.at_end {
-                    break piece.buf.len();
+                    break text.len();
                 }
                 if newline.is_none() {
                     // Refuses a long line before all of it is held.
-                    if piece.buf.len() > MAX_LINE_BYTES + 1 {
+                    if text.len() > MAX_LINE_BYTES + 1 {
                         let line = self.line;
                         return Err(self.fail(line, Reason::LineTooLong));
                     }
-                    searched = piece.buf.len();
+                    searched = text.len();
                 }
-                want = match size.saturating_sub(piece.buf.len()) {
+                want = match size.saturating_sub(text.len()) {
                     0 => size,
                     short => short,
                 };
             };
             // At the end of a file the last line may have no line ending.
-            let whole = if self.at_end { piece.buf.len() } else { cut };
-            let (keep, cells) = within(&piece.buf[..whole], &self.options);
-            let ended = self.at_end && keep == whole;
-            self.carry.extend_from_slice(&piece.buf[keep..]);
-            piece.buf.truncate(keep);
+            let left = self.carry.len() - self.at;
+            let whole = if self.at_end { left } else { cut };
+            let (keep, cells) = within(&self.carry[self.at..][..whole], &self.options);
+            let ended = self.at_end && keep == left;
+            // Whichever is smaller is copied: what the piece takes or what stays.
+            let swapped = self.at == 0 && left - keep < keep;
+            if swapped {
+                std::mem::swap(&mut piece.buf, &mut self.carry);
+                self.carry.extend_from_slice(&piece.buf[keep..]);
+                piece.buf.truncate(keep);
+            } else {
+                piece.buf.extend_from_slice(&self.carry[self.at..][..keep]);
+                self.at += keep;
+            }
+            #[cfg(test)]
+            {
+                self.copied += if swapped { left - keep } else { keep };
+            }
+            if self.at == self.carry.len() {
+                self.carry.clear();
+                self.at = 0;
+                self.carry.shrink_to(size.saturating_mul(2));
+            }
 
             if !piece.buf.is_empty() {
                 let newlines = piece.buf.iter().filter(|&&b| b == b'\n').count() as u64;
@@ -462,5 +498,24 @@ mod tests {
         assert!(source.next_piece(&mut piece).unwrap());
         assert_eq!((piece.rows(), piece.cells()), (1, names.len() - 1));
         assert!(!source.next_piece(&mut piece).unwrap());
+    }
+
+    #[test]
+    fn short_rows_are_not_copied_again_for_every_piece() {
+        let rows = 4 << 20;
+        let text = format!("n\n{}", "1\n".repeat(rows));
+        let files = vec![(Path::new("f").into(), text.as_bytes())];
+        let kind = GroupKind::Nodes { labels: Vec::new() };
+        let options = Options::default();
+        let mut source = Source::new(files, kind, options, &mut Spaces::default()).unwrap();
+        let mut piece = Piece::default();
+        let (mut read, mut pieces) = (0, 0);
+        while source.next_piece(&mut piece).unwrap() {
+            read += piece.rows();
+            pieces += 1;
+        }
+        assert_eq!(read, rows as u64);
+        assert!(pieces > 10, "{pieces}");
+        assert!(source.copied <= 2 * text.len(), "{}", source.copied);
     }
 }

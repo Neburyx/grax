@@ -140,10 +140,12 @@ fn finish<const N: usize>(
     let mut sorted = Vec::with_capacity(N);
     while waiting.peek().is_some() {
         let now: Vec<_> = waiting.by_ref().take(at_once).collect();
-        sorted.extend(each_on_a_thread(now, Sorter::finish)?);
+        // No further sort is merged once one has failed.
+        for finished in each_on_a_thread(now, Sorter::finish)? {
+            sorted.push(finished.map_err(failed)?);
+        }
     }
-    let sorted: Result<Vec<_>, _> = sorted.into_iter().collect();
-    let sorted = <[Sorted; N]>::try_from(sorted.map_err(failed)?);
+    let sorted = <[Sorted; N]>::try_from(sorted);
     let sorted = sorted.map_err(|_| broken("a sort was not finished"))?;
     Ok(Finished { sorted, passes })
 }

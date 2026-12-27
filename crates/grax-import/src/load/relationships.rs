@@ -14,7 +14,7 @@ use super::stage::{self, Work, Worker};
 use super::{LoadError, Names, Nodes, SinkError};
 use crate::places::Places;
 use crate::source::parsed_bytes;
-use crate::{Parser, Reason, Row, Source, SpaceId};
+use crate::{Parser, Reason, Row, Source, SpaceId, MAX_ID_BYTES};
 
 /// Takes the relationships. Each thread has its own.
 ///
@@ -163,10 +163,11 @@ impl Parsed {
         let header = job.header.properties();
         self.names.clear(header.len());
         let (lines, cells) = (job.piece.rows() as usize, job.piece.cells());
-        self.ids.shrink_to(job.piece.buf.len());
-        self.ids.reserve_exact(job.piece.buf.len());
+        let ids = job.piece.buf.len().min(lines * 2 * MAX_ID_BYTES);
+        self.ids.shrink_to(ids);
+        self.ids.reserve_exact(ids);
         sized(&mut self.rows, lines);
-        sized(&mut self.props, lines + cells);
+        sized(&mut self.props, (lines + cells).min(lines * header.len()));
         let mut rows = parser.rows(&job.header, job.options, &job.piece);
         let mut id = job.first_id;
         while let Some(row) = rows.next() {

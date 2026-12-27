@@ -80,6 +80,12 @@ impl Header {
         }
     }
 
+    /// Whether a column gives labels.
+    pub(crate) fn has_labels(&self) -> bool {
+        let labels = |column: &Column| matches!(column.kind, Kind::Label);
+        self.columns.iter().any(labels)
+    }
+
     /// Property names in column order; a row refers to them by index.
     pub fn properties(&self) -> &[String] {
         &self.properties

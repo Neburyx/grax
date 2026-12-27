@@ -32,6 +32,7 @@
 mod error;
 mod fields;
 mod header;
+pub mod load;
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "the join of ids is not written yet")

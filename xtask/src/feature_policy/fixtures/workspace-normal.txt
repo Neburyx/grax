@@ -26,6 +26,7 @@ edge grax-cli -> grax-storage
 edge grax-cli -> grax-wire
 edge grax-import -> grax-core
 edge grax-import -> grax-query
+edge grax-import -> grax-storage
 edge grax-index -> grax-core
 edge grax-index -> grax-storage
 edge grax-query -> grax-core

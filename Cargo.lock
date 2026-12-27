@@ -767,6 +767,7 @@ version = "0.1.0"
 dependencies = [
  "grax-core",
  "grax-query",
+ "grax-storage",
  "thiserror",
 ]
 

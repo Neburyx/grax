@@ -6,10 +6,6 @@
 #![forbid(unsafe_code)]
 
 mod backup;
-#[cfg_attr(
-    not(any(test, feature = "fault-injection")),
-    expect(dead_code, reason = "the import command is not written yet")
-)]
 mod bulk;
 mod catalog;
 mod commit_mark;
@@ -35,14 +31,12 @@ mod store_signals;
 pub mod tables;
 
 pub use backup::{BackupCost, BackupLimits, BackupReport};
-#[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
 pub use bulk::{
     AdjacencyGroup, AdjacencyWriter, BulkIndex, BulkRows, DegreeWriter, EdgeWriter, IndexWriter,
     LabelIndexWriter, LoopWriter, NodeWriter, PairWriter, RowsHandle, Stretch,
 };
 #[doc(hidden)]
-#[cfg(any(test, feature = "fault-injection"))]
 pub use bulk::{BulkCounters, BulkLoad, BulkReport};
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]

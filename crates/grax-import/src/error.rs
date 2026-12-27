@@ -103,6 +103,10 @@ pub enum Reason {
         id: Box<str>,
         space: Option<Box<str>>,
     },
+    #[error("the node is over 1 MiB, stored or as an answer")]
+    NodeTooLarge,
+    #[error("the labels, types and property names are over 64 MiB together")]
+    TooManyNames,
     #[error("empty element")]
     EmptyElement,
     #[error("`{value}` is not {expected}")]

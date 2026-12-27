@@ -4,7 +4,6 @@
 mod check;
 mod rows;
 
-#[cfg(any(test, feature = "fault-injection"))]
 pub use rows::{
     AdjacencyGroup, AdjacencyWriter, BulkIndex, BulkRows, DegreeWriter, EdgeWriter, IndexWriter,
     LabelIndexWriter, LoopWriter, NodeWriter, PairWriter, RowsHandle, Stretch,

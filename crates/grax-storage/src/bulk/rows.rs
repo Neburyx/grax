@@ -193,6 +193,7 @@ impl<'a> BulkRows<'a> {
             highest: BTreeMap::new(),
             keys: Vec::new(),
             ends: Vec::new(),
+            record_bytes: 0,
         })
     }
 
@@ -266,9 +267,15 @@ pub struct NodeWriter<'a> {
     /// The index keys of one node, one after another, and where each ends.
     keys: Vec<u8>,
     ends: Vec<usize>,
+    record_bytes: usize,
 }
 
 impl NodeWriter<'_> {
+    /// The size of the record of the last node written.
+    pub fn record_bytes(&self) -> usize {
+        self.record_bytes
+    }
+
     /// Writes the next node and returns its labels as stored: the rows of the label index.
     /// `indexes` holds those whose label and property have ids by now. Each key the node has in
     /// them goes to `take`, to be handed to an [`IndexWriter`] in key order. A value an index
@@ -309,6 +316,7 @@ impl NodeWriter<'_> {
             start = end;
         }
         let encoded = encode(&record)?;
+        self.record_bytes = encoded.len();
         self.table
             .put(LogicalValue::U64(id), LogicalValue::Bytes(&encoded))?;
         self.count += 1;
@@ -908,8 +916,8 @@ impl BulkLoad {
     /// Publishes a load made of `stretches`, those of one family in key order, with `indexes`:
     /// every index of the load, each a label and a property, in the order of their numbers.
     ///
-    /// The load is used up. If this fails while a [`RowsHandle`] is held, as if the load is
-    /// dropped then, its folders stay and have to be deleted by hand.
+    /// The load is used up. Folders that the error names as left in place have to be deleted by
+    /// hand, as have those of a load dropped while a [`RowsHandle`] is held.
     pub fn finish_rows(
         mut self,
         stretches: Vec<Stretch>,

@@ -62,6 +62,8 @@ pub struct Source<R = FileReader> {
     /// Read but not yet handed out.
     carry: Vec<u8>,
     at_end: bool,
+    /// A read that failed after whole lines; it is reported once they are handed out.
+    failed: Option<io::Error>,
     header: Arc<Header>,
     options: Options,
 }
@@ -112,8 +114,15 @@ impl<R: Read> Source<R> {
         };
 
         let mut buf = Vec::new();
-        let mut at_end = read_more(&mut reader, &mut buf, options.piece_bytes.max(BOM.len()))
-            .map_err(|e| fail(None, e.into()))?;
+        let mut failed = None;
+        let mut read = |buf: &mut Vec<u8>, want| match read_more(&mut reader, buf, want) {
+            Err(error) if buf.contains(&b'\n') => {
+                failed = Some(error);
+                Ok(false)
+            }
+            read => read.map_err(|error| fail(None, error.into())),
+        };
+        let mut at_end = read(&mut buf, options.piece_bytes.max(BOM.len()))?;
         if buf.starts_with(BOM) {
             buf.drain(..BOM.len());
         }
@@ -124,8 +133,7 @@ impl<R: Read> Source<R> {
                 break newline.map(|n| searched + n);
             }
             searched = buf.len();
-            at_end = read_more(&mut reader, &mut buf, options.piece_bytes)
-                .map_err(|e| fail(None, e.into()))?;
+            at_end = read(&mut buf, options.piece_bytes)?;
         };
         let end = newline.unwrap_or(buf.len());
         let line = match newline {
@@ -147,6 +155,7 @@ impl<R: Read> Source<R> {
             line: 2,
             carry: buf,
             at_end,
+            failed,
             header: Arc::new(header),
             options,
         })
@@ -179,15 +188,27 @@ impl<R: Read> Source<R> {
             let mut searched = 0;
             let cut = loop {
                 if want > 0 {
-                    match read_more(reader, &mut piece.buf, want) {
-                        Ok(at_end) => self.at_end = at_end,
-                        Err(error) => {
-                            let line = self.line;
-                            return Err(self.fail(line, error.into()));
-                        }
-                    }
+                    let read = match self.failed.take() {
+                        Some(error) => Err(error),
+                        None => read_more(reader, &mut piece.buf, want),
+                    };
                     if std::mem::take(&mut file_start) && piece.buf.starts_with(BOM) {
                         piece.buf.drain(..BOM.len());
+                    }
+                    match read {
+                        Ok(at_end) => self.at_end = at_end,
+                        // The whole lines go first, so that what is refused in them is the
+                        // same whatever the piece size.
+                        Err(error) => match piece.buf.iter().rposition(|&b| b == b'\n') {
+                            Some(at) => {
+                                self.failed = Some(error);
+                                break at + 1;
+                            }
+                            None => {
+                                let line = self.line;
+                                return Err(self.fail(line, error.into()));
+                            }
+                        },
                     }
                 }
                 let newline = piece.buf[searched..].iter().rposition(|&b| b == b'\n');
@@ -267,6 +288,59 @@ fn read_more(reader: &mut impl Read, buf: &mut Vec<u8>, want: usize) -> io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Gives its text, then fails once; a read after that is a fault of the source.
+    struct Failing(io::Cursor<Vec<u8>>, bool);
+
+    impl Read for Failing {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.0.read(buf)? {
+                0 => {
+                    assert!(
+                        !std::mem::replace(&mut self.1, true),
+                        "read after a failure"
+                    );
+                    Err(io::Error::other("gone"))
+                }
+                read => Ok(read),
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_read_is_reported_after_the_whole_lines_before_it() {
+        for text in ["\u{feff}h\n1\n2\n3", "\u{feff}h\n1\n2\n", "h\n"] {
+            let whole = &text[..=text.rfind('\n').unwrap()];
+            let rows = whole
+                .trim_start_matches('\u{feff}')
+                .split_once('\n')
+                .unwrap()
+                .1;
+            for piece_bytes in 1..12 {
+                let reader = Failing(io::Cursor::new(text.as_bytes().to_vec()), false);
+                let options = Options {
+                    piece_bytes,
+                    ..Options::default()
+                };
+                let files = vec![(Path::new("f").into(), reader)];
+                let kind = GroupKind::Nodes { labels: Vec::new() };
+                let mut source = Source::new(files, kind, options, &mut Spaces::default()).unwrap();
+                let mut piece = Piece::default();
+                let mut given = Vec::new();
+                let error = loop {
+                    match source.next_piece(&mut piece) {
+                        Ok(more) => assert!(more, "the end without the failure"),
+                        Err(error) => break error,
+                    }
+                    given.extend_from_slice(&piece.buf);
+                };
+                assert_eq!(given, rows.as_bytes(), "{text:?} {piece_bytes}");
+                assert_eq!(error.line, 2 + rows.lines().count() as u64);
+                assert!(matches!(error.reason, Reason::Io(_)), "{}", error.reason);
+                assert!(!source.next_piece(&mut piece).unwrap());
+            }
+        }
+    }
 
     #[test]
     fn buffers_shrink_after_a_long_line() {

@@ -16,9 +16,12 @@ use crate::places::Places;
 use crate::{Parser, Reason, Row, Source, SpaceId};
 
 /// Takes the relationships. Each thread has its own.
+///
+/// After a failed load a sink may hold rows of a piece that never ends, and everything it holds
+/// is to be thrown away.
 pub trait RelationshipSink: Send + 'static {
     /// The type and properties of a relationship. Those of one piece come in the order of their
-    /// ids, without a gap, and [`RelationshipSink::piece_done`] follows them.
+    /// ids, without a gap.
     fn relationship(
         &mut self,
         edge: EdgeId,
@@ -29,7 +32,8 @@ pub trait RelationshipSink: Send + 'static {
     fn start(&mut self, space: SpaceId, id: &str, edge: EdgeId) -> Result<(), SinkError>;
     /// The id in the files of the node the relationship ends at.
     fn end(&mut self, space: SpaceId, id: &str, edge: EdgeId) -> Result<(), SinkError>;
-    /// The relationships since the last call are all of their piece.
+    /// The relationships since the last call are all of their piece. Not called for a piece
+    /// that has a row that is refused.
     fn piece_done(&mut self) -> Result<(), SinkError>;
 }
 
@@ -100,9 +104,10 @@ impl<S: RelationshipSink> Worker for RelationshipWorker<S> {
     fn piece(&mut self, flow: &Flow<Settled>, job: &Job) -> Result<(), LoadError> {
         // A row that is refused ends the reading; what stands before it is still checked.
         let refused = self.parsed.read(&mut self.parser, job, self.record);
+        let whole = refused.is_none();
         let handed = self
             .parsed
-            .hand_over(flow, job, self.record, &mut self.sink);
+            .hand_over(flow, job, self.record, &mut self.sink, whole);
         if oversized(self.parsed.held(), job.options.piece_bytes) {
             self.parsed = Parsed::default();
             self.parser = Parser::default();
@@ -202,6 +207,7 @@ impl Parsed {
         job: &Job,
         limit: usize,
         sink: &mut S,
+        whole: bool,
     ) -> Result<(), LoadError> {
         let settled = flow.in_turn(job.number, |settled| {
             let Settled {
@@ -243,7 +249,10 @@ impl Parsed {
         if let Some((line, reason)) = ids.refused {
             return Err(refusal(&job.piece, line, reason));
         }
-        sink.piece_done().map_err(LoadError::Sink)
+        if whole {
+            sink.piece_done().map_err(LoadError::Sink)?;
+        }
+        Ok(())
     }
 }
 

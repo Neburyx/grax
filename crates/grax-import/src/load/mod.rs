@@ -1,5 +1,6 @@
-//! Writing the rows of an import into a bulk load. One thread cuts the files into pieces; several
-//! parse them and write one table of each.
+//! Writing the rows of an import into a bulk load. One thread cuts the files into pieces and
+//! several parse them. For nodes they write one table of each piece; relationships they only hand
+//! to sinks.
 
 mod flow;
 mod names;

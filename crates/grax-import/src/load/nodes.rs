@@ -348,30 +348,58 @@ mod tests {
     use crate::{GroupKind, Options, Piece, Spaces};
 
     #[test]
-    fn buffers_that_a_piece_blew_up_are_dropped() {
-        let labels: Vec<String> = (0..100_000).map(|n| format!("L{n}")).collect();
+    fn a_thread_gives_back_the_buffers_a_piece_blew_up() {
+        let labels: Vec<String> = ["a", "b", "c", "d"].map(|l| l.repeat(200_000)).into();
         let text = format!(":LABEL\n{}\n", labels.join(";"));
         let files = vec![(Path::new("a").into(), Cursor::new(text.into_bytes()))];
         let kind = GroupKind::Nodes { labels: Vec::new() };
-        let mut spaces = Spaces::default();
-        let mut source = Source::new(files, kind, Options::default(), &mut spaces).unwrap();
+        let options = Options {
+            piece_bytes: 1,
+            ..Options::default()
+        };
+        let mut source = Source::new(files, kind, options, &mut Spaces::default()).unwrap();
         let mut piece = Piece::default();
         assert!(source.next_piece(&mut piece).unwrap());
         let job = Job {
             number: 0,
             first_id: 0,
             header: Arc::clone(source.header()),
-            options: source.options(),
+            options,
             piece,
         };
-        let mut parsed = Parsed::default();
-        let record = Limits::default().record;
-        assert!(parsed.read(&mut Parser::default(), &job, record).is_none());
-        let large = parsed.held();
-        // The text of the names is counted, not only their places.
-        assert!(large >= 2 * labels.concat().len(), "{large}");
-        assert!(!oversized(large, large));
-        assert!(oversized(large, 1));
-        assert_eq!(Parsed::default().held(), 0);
+        let dir = std::env::temp_dir().join(format!("grax-give-back-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let load = BulkLoad::begin(dir.join("db")).unwrap();
+        let mut worker = NodeWorker {
+            rows: load.rows_handle().unwrap(),
+            // Far above the node, so that it is not measured.
+            record: usize::MAX,
+            sink: Nothing,
+            parser: Parser::default(),
+            parsed: Parsed::default(),
+        };
+        let shared = Settled {
+            labels: Names::default(),
+            prop_keys: Names::default(),
+            name_room: usize::MAX,
+            stretches: Vec::new(),
+        };
+        worker.piece(&Flow::new(1, shared), &job).unwrap();
+        assert_eq!(worker.parsed.held(), 0);
+        worker.end(true);
+        drop(load);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    struct Nothing;
+
+    impl NodeSink for Nothing {
+        fn id(&mut self, _: SpaceId, _: &str, _: NodeId) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        fn label(&mut self, _: LabelId, _: NodeId) -> Result<(), SinkError> {
+            Ok(())
+        }
     }
 }

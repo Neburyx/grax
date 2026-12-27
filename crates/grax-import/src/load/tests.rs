@@ -2,7 +2,7 @@ use std::io::{self, Read};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use grax_core::{EdgeId, LabelId, NodeId, PropKeyId, PropMap, RelTypeId, Value};
 use grax_storage::{BulkLoad, Database, DictKind};
@@ -438,9 +438,51 @@ struct Edges {
     rows: Vec<(u64, u32, String)>,
     starts: Vec<(u32, String, u64)>,
     ends: Vec<(u32, String, u64)>,
-    /// The relationships of each piece.
-    pieces: Vec<u64>,
-    since: u64,
+    /// The calls in the order they came, kept also when the load fails.
+    events: Events,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Event {
+    Row(u64),
+    Start(u64),
+    End(u64),
+    Done,
+}
+
+type Events = Arc<Mutex<Vec<Event>>>;
+
+impl Edges {
+    fn event(&self, event: Event) {
+        self.events.lock().unwrap().push(event);
+    }
+}
+
+/// The edges of each piece a sink took, and whether the piece was ended. Each row has to come
+/// with its two ends, the edges of a piece without a gap and the pieces in file order.
+fn pieces(events: &[Event]) -> Vec<(Vec<u64>, bool)> {
+    let mut pieces = Vec::new();
+    let mut open: Vec<u64> = Vec::new();
+    let mut events = events.iter();
+    let mut next = 0;
+    while let Some(&event) = events.next() {
+        match event {
+            Event::Row(edge) => {
+                assert!(open.last().is_none_or(|last| last + 1 == edge), "{edge}");
+                assert!(edge >= next, "{edge} after {next}");
+                next = edge + 1;
+                assert_eq!(events.next(), Some(&Event::Start(edge)));
+                assert_eq!(events.next(), Some(&Event::End(edge)));
+                open.push(edge);
+            }
+            Event::Done => pieces.push((std::mem::take(&mut open), true)),
+            event => panic!("{event:?} without its row"),
+        }
+    }
+    if !open.is_empty() {
+        pieces.push((open, false));
+    }
+    pieces
 }
 
 impl RelationshipSink for Edges {
@@ -452,22 +494,24 @@ impl RelationshipSink for Edges {
     ) -> Result<(), SinkError> {
         let props: Vec<_> = props.iter().map(|(k, v)| (k.get(), v)).collect();
         self.rows.push((edge.get(), ty.get(), format!("{props:?}")));
-        self.since += 1;
+        self.event(Event::Row(edge.get()));
         Ok(())
     }
 
     fn start(&mut self, space: SpaceId, id: &str, edge: EdgeId) -> Result<(), SinkError> {
         self.starts.push((space.0, id.to_owned(), edge.get()));
+        self.event(Event::Start(edge.get()));
         Ok(())
     }
 
     fn end(&mut self, space: SpaceId, id: &str, edge: EdgeId) -> Result<(), SinkError> {
         self.ends.push((space.0, id.to_owned(), edge.get()));
+        self.event(Event::End(edge.get()));
         Ok(())
     }
 
     fn piece_done(&mut self) -> Result<(), SinkError> {
-        self.pieces.push(std::mem::take(&mut self.since));
+        self.event(Event::Done);
         Ok(())
     }
 }
@@ -478,6 +522,7 @@ fn relationships(
     piece_bytes: usize,
     threads: usize,
     limits: Limits,
+    events: &[Events],
 ) -> Result<(Vec<String>, Vec<String>, Edges), LoadError> {
     let scratch = Scratch::new();
     let load = BulkLoad::begin(scratch.0.join("db")).unwrap();
@@ -496,7 +541,13 @@ fn relationships(
     let source = Source::new(files.collect(), kind, options, &mut Spaces::default()).unwrap();
     let work = Work {
         pieces: threads + 1,
-        sinks: (0..threads).map(|_| Edges::default()).collect(),
+        sinks: events[..threads]
+            .iter()
+            .map(|events| Edges {
+                events: Arc::clone(events),
+                ..Edges::default()
+            })
+            .collect(),
     };
     let loaded = load_relationships(&nodes, vec![source], work)?;
     let mut all = Edges::default();
@@ -504,7 +555,6 @@ fn relationships(
         all.rows.extend(sink.rows);
         all.starts.extend(sink.starts);
         all.ends.extend(sink.ends);
-        all.pieces.extend(sink.pieces);
     }
     all.rows.sort_unstable();
     all.starts.sort_unstable_by_key(|end| end.2);
@@ -521,7 +571,9 @@ fn relationships_get_ids_and_names_in_file_order_whatever_the_threads() {
         "c,a,R,2,y\n",
     ];
     for (piece_bytes, threads) in [(1 << 20, 1), (1, 4), (12, 3)] {
-        let (types, keys, edges) = relationships(&files, piece_bytes, threads, room(100)).unwrap();
+        let events: Vec<Events> = (0..threads).map(|_| Events::default()).collect();
+        let loaded = relationships(&files, piece_bytes, threads, room(100), &events);
+        let (types, keys, edges) = loaded.unwrap();
         assert_eq!(types, ["R", "S"]);
         // The nodes' keys come first.
         assert_eq!(keys, ["name", "w"]);
@@ -536,7 +588,15 @@ fn relationships_get_ids_and_names_in_file_order_whatever_the_threads() {
             (ids(&edges.starts), ids(&edges.ends)),
             ("abc".into(), "bca".into())
         );
-        assert_eq!(edges.pieces.iter().sum::<u64>(), 3);
+        let mut taken = Vec::new();
+        for events in &events {
+            for (edges, done) in pieces(&events.lock().unwrap()) {
+                assert!(done && !edges.is_empty());
+                taken.extend(edges);
+            }
+        }
+        taken.sort_unstable();
+        assert_eq!(taken, [0, 1, 2]);
     }
 }
 
@@ -549,8 +609,10 @@ fn a_relationship_that_is_refused_is_the_first_in_the_files() {
     let large = format!("a,a,R,{stored},\n");
     let answer = format!("a,a,R,,\"{answered}\"\n");
     let bad = "a,a,R,x,\n";
-    let unnamed = "a,a,LongType,,\n";
-    let cases: [(&[&str], u64, &str); 5] = [
+    // Five bytes, where one is left after the node's names, `R`, `f` and `s`.
+    let unnamed = "a,a,Other,,\n";
+    let cases: [(&[&str], u64, &str); 6] = [
+        (&[bad, fine], 2, "other"),
         (&[fine, &large, bad], 3, "size"),
         (&[fine, &answer, bad], 3, "size"),
         (&[fine, unnamed, bad], 3, "names"),
@@ -560,10 +622,24 @@ fn a_relationship_that_is_refused_is_the_first_in_the_files() {
     for (rows, line, kind) in cases {
         let text = format!("{header}{}", rows.concat());
         for piece_bytes in [1, 1 << 22] {
-            // `name` of the node, `R`, `f` and `s`: seven of the eight bytes.
-            let error = relationships(&[&text], piece_bytes, 2, small(8))
+            // One thread: nothing after the refused piece reaches the sink.
+            let events = [Events::default()];
+            let error = relationships(&[&text], piece_bytes, 1, small(8), &events)
                 .err()
                 .unwrap();
+            // The rows before the refused one; their piece is ended only if it is not the
+            // refused one.
+            let before: Vec<_> = (0..line - 2).collect();
+            let expected = match (before.is_empty(), piece_bytes) {
+                (true, _) => Vec::new(),
+                (false, 1) => vec![(before, true)],
+                (false, _) => vec![(before, false)],
+            };
+            assert_eq!(
+                pieces(&events[0].lock().unwrap()),
+                expected,
+                "{piece_bytes} {text}"
+            );
             let (file, found, reason) = refusal(error);
             let found_kind = match reason {
                 Reason::RelationshipTooLarge => "size",

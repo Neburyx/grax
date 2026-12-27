@@ -3106,18 +3106,20 @@ fn ascending_node_reads_go_through_one_iterator_which_is_let_go() {
     assert!(!open());
 
     // A record too long to keep, asked for twice before the scan moves on.
-    let text = Value::Str("x".repeat(3000));
-    let long = PropMap::from([(key, text.clone())]);
+    let text = |i: usize| format!("{i}{}", "x".repeat(3000));
     let long: Vec<NodeId> = (0..10)
-        .map(|_| db.create_node(vec![], long.clone()).unwrap())
+        .map(|i| {
+            let props = PropMap::from([(key, Value::Str(text(i)))]);
+            db.create_node(vec![], props).unwrap()
+        })
         .collect();
     let view = db.snapshot_read().unwrap();
     context.reset();
-    for id in long.iter().flat_map(|id| [*id; 2]) {
-        let found = QueryReadProduct::node_property(&view, id, key).unwrap();
+    for (i, id) in long.iter().enumerate().flat_map(|pair| [pair; 2]) {
+        let found = QueryReadProduct::node_property(&view, *id, key).unwrap();
         assert!(
-            matches!(&found, Some(Some(Value::Str(s))) if s.len() == 3000),
-            "{found:?}"
+            matches!(&found, Some(Some(Value::Str(s))) if *s == text(i)),
+            "node {i}"
         );
     }
     assert!(view.record_iterator_open_for_test());

@@ -16,7 +16,9 @@ const OPEN_AFTER: u32 = 3;
 /// Entries stepped over towards a key before seeking to it.
 const STEPS: u32 = 4;
 /// Ids further apart than this are sought at once: a step also passes over every removed record
-/// on its way, so the distance bounds what stepping can cost.
+/// on its way, so the distance bounds what stepping can cost. An id that is itself removed can
+/// still lead over a long removed range: a scan asks only for ids its snapshot holds, a list of
+/// ids crosses such a range once for each iterator, and the scan's own cursor crosses it too.
 const NEAR: u64 = 64;
 /// Seeks, less the cheap moves between them, after which point reads are the cheaper way.
 const SEEKS: u32 = 8;

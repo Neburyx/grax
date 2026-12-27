@@ -72,8 +72,10 @@ bytes, array, or map payload. An over-limit cell is a typed error.
 `MAX_PARAMETER_BYTES`, 16 MiB (`16 << 20`); the whole-request cap, 4 MiB by default, is reached first
 unless it is raised. Every other parameter, and every text, byte value and map key inside a list or
 map, stays within `MAX_VALUE_BYTES`, each measured as it would be on its own, so that a parameter
-cannot bring in a text that no answer can return. A text or byte value over its limit is refused
-before it is copied; a JSON map key is read first and is bounded by the request cap.
+cannot bring in a text that no answer can return. In JSON a text or byte value over its limit, or a
+tag or payload of a tagged value, is refused before it is copied; a map key is read first and is
+bounded by the request cap. Over gRPC the message is already decoded, texts included, when the limit
+is checked, and the check prevents the second copy.
 
 A stored list or map can therefore be larger than one answer value may be: returning it is
 `ResponseBufferOverflow`, and a list is read element by element with

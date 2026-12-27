@@ -95,11 +95,36 @@ fn a_text_bytes_or_key_keeps_the_value_limit_wherever_it_is() {
 }
 
 #[test]
+fn a_long_envelope_is_refused_before_its_tag_or_payload_is_parsed() {
+    // The lone surrogate fails a parse, so the size error shows that none was made.
+    let long = format!("\"{}\\ud800\"", "x".repeat(3 << 20));
+    assert!(matches!(json("\"\\ud800\""), Err(WireError::Codec(_))));
+    for span in [
+        format!("{{\"$grax\":{long},\"v\":1}}"),
+        format!("{{\"$grax\":\"map\",\"v\":{long}}}"),
+        format!("{{\"$grax\":[{long}],\"v\":1}}"),
+        format!("{{\"$grax\":\"map\",\"v\":[{long}]}}"),
+        format!("{{\"$grax\":\"int\",\"v\":{long}}}"),
+        format!("{{\"$grax\":\"map\",\"v\":{long},\"w\":1}}"),
+    ] {
+        assert_eq!(json(&span), TOO_LARGE);
+    }
+}
+
+#[test]
 fn another_limit_can_be_passed_to_the_decoding() {
     let decode = |span: &str, limit| decode_request_with_limit(&body(span), limit).map(drop);
     let limit = 2 * MAX_VALUE_BYTES;
     assert_eq!(decode(&list(limit), limit), Ok(()));
     assert_eq!(decode(&list(limit + 1), limit), TOO_LARGE);
+    assert_eq!(json(&list(limit + 1)), Ok(()));
+    // The protobuf form takes the passed limit too.
+    let over = list_of(vec![string(1_000_000); 3]);
+    assert!(over.encoded_len() > limit);
+    assert_eq!(run(over.clone()), Ok(()));
+    let request = run_of(over);
+    let read = proto::run_request_params_with_limit(&request, limit);
+    assert_eq!(read.map(drop), TOO_LARGE);
     // Below the value limit it acts as the value limit.
     assert_eq!(decode(&text(MAX_VALUE_BYTES), 0), Ok(()));
     assert_eq!(decode(&list(MAX_VALUE_BYTES + 1), 0), TOO_LARGE);
@@ -165,14 +190,17 @@ fn value(kind: Kind) -> proto::Value {
 }
 
 fn run(p: proto::Value) -> Result<(), WireError> {
-    proto::run_request_params(&proto::RunRequest {
+    proto::run_request_params(&run_of(p)).map(drop)
+}
+
+fn run_of(p: proto::Value) -> proto::RunRequest {
+    proto::RunRequest {
         parameters: vec![proto::Parameter {
             name: "p".to_owned(),
             value: Some(p),
         }],
         ..Default::default()
-    })
-    .map(drop)
+    }
 }
 
 /// A protobuf text of `len` bytes encodes, near the value limit, to `len + 4`.

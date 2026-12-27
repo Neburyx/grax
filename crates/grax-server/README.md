@@ -356,7 +356,8 @@ Within that cap, a parameter that is a list or map may take up to 16 MiB encoded
 alike; any other parameter, and each text, byte value and map key inside a list or map, up to 1 MiB.
 A stored list or map can therefore be larger than one answer value may be (1 MiB): returning it fails
 with `RESPONSE_BUFFER_OVERFLOW`, and a list is read element by element with
-`MATCH (n) WITH n.key AS list UNWIND list AS x RETURN x`.
+`MATCH (n) WITH n.key AS list UNWIND list AS x RETURN x`. Decoded, a request can take many times its
+size in memory, so leave room for it before raising the cap.
 
 `bind_listener` **validates before it binds**: a non-loopback address without
 `allow_insecure_remote = true` is rejected before any socket syscall runs — no listening socket is

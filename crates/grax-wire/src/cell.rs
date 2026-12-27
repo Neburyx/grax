@@ -539,19 +539,27 @@ fn decode_envelope(
     depth: usize,
     encoded_len: usize,
 ) -> Result<WireCell, WireError> {
+    // Over one value's limit only the escape of a map is taken. Anything else is refused on its raw
+    // text, before a tag or a payload is copied.
+    let long = encoded_len > MAX_VALUE_BYTES;
     let (Some(tag), Some(payload), 2) = (
         members.get(TAG_KEY),
         members.get(PAYLOAD_KEY),
         members.len(),
     ) else {
-        return Err(WireError::InvalidEnvelope);
+        return Err(if long {
+            WireError::ValueTooLarge
+        } else {
+            WireError::InvalidEnvelope
+        });
     };
+    if tag.get().len() > MAX_VALUE_BYTES || (long && !tag.get().starts_with('"')) {
+        return Err(WireError::ValueTooLarge);
+    }
     let RawJson::Str(tag) = parse_level(tag.get())? else {
         return Err(WireError::InvalidEnvelope);
     };
-    // The escape of a map is the one envelope that may be longer, checked before the payload of
-    // any other is copied.
-    if tag != "map" && encoded_len > MAX_VALUE_BYTES {
+    if long && (tag != "map" || !payload.get().starts_with('{')) {
         return Err(WireError::ValueTooLarge);
     }
     // Checked before the payload is parsed, so an unknown tag wins over any payload fault.

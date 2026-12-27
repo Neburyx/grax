@@ -1,14 +1,16 @@
 //! Writing the rows of an import into a bulk load. One thread cuts the files into pieces; several
 //! parse them and write one table of each.
 
-#[allow(dead_code, reason = "the node stage is not written yet")]
 mod flow;
-#[allow(dead_code, reason = "the node stage is not written yet")]
 mod names;
+mod nodes;
+#[cfg(test)]
+mod tests;
 
 use grax_storage::StorageError;
 
 pub use names::Names;
+pub use nodes::{load_nodes, NodeSink, Nodes, Work};
 
 use crate::Error;
 

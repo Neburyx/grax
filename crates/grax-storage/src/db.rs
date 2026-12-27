@@ -3838,6 +3838,10 @@ impl PointRead for SnapshotLease {
         self.snapshot.point_get(family, key)
     }
 
+    fn check_readable(&self) -> Result<(), StorageError> {
+        self.snapshot.check_readable()
+    }
+
     fn inspect_point<T>(
         &self,
         family: CfId,

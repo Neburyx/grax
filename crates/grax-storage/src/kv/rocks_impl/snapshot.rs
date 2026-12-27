@@ -174,6 +174,10 @@ impl<R> PointRead for RocksSnapshot<R> {
         Ok(value.map(RocksValueGuard))
     }
 
+    fn check_readable(&self) -> Result<(), StorageError> {
+        self.handle().latch().forced_read()
+    }
+
     fn inspect_point<T>(
         &self,
         family: CfId,

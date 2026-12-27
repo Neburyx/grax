@@ -11,8 +11,9 @@ use crate::{
 
 /// Enough for both ends of a relationship and the relationship, with one to spare.
 const SLOTS: usize = 4;
-/// A longer record is not kept, which bounds the slots at 256 KiB.
-const MAX_RECORD_BYTES: usize = 64 * 1024;
+/// A longer record is not kept: copying it costs a scan that reads it once more than about a
+/// tenth of its time. This bounds the slots at 8 KiB.
+const MAX_RECORD_BYTES: usize = 2 * 1024;
 
 struct Slot {
     family: CfId,
@@ -30,6 +31,26 @@ impl RecordSlots {
         self.0.borrow_mut().clear();
     }
 
+    /// `bytes` in the buffer of the slot it will replace, so that a scan does not allocate for
+    /// every record. The buffer is never larger than the longest record it has held.
+    fn copy(&self, bytes: &[u8]) -> Vec<u8> {
+        let mut slots = self.0.borrow_mut();
+        let mut buffer = if slots.len() == SLOTS {
+            slots.remove(0).bytes
+        } else {
+            Vec::new()
+        };
+        buffer.clear();
+        buffer.reserve_exact(bytes.len());
+        buffer.extend_from_slice(bytes);
+        buffer
+    }
+
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(crate) fn len(&self) -> usize {
+        self.0.borrow().len()
+    }
+
     /// As `reader.inspect_point`, from a slot when one holds the record, and filling none: a
     /// whole record is decoded without a second copy of it being made.
     pub(crate) fn lend<T>(
@@ -42,6 +63,7 @@ impl RecordSlots {
         if let LogicalValue::U64(id) = key {
             let slots = self.0.borrow();
             if let Some(slot) = slots.iter().find(|s| s.family == family && s.id == id) {
+                reader.check_readable()?;
                 return inspect(Some(&slot.bytes));
             }
         }
@@ -68,10 +90,17 @@ impl RecordSlots {
         let mut inspect = Some(inspect);
         let mut inspect = |bytes: Option<&[u8]>| (inspect.take().expect("inspects once"))(bytes);
         let slot = match held {
-            Some(slot) => slot,
+            Some(slot) => {
+                let readable = reader.check_readable();
+                if let Err(error) = readable {
+                    self.0.borrow_mut().push(slot);
+                    return Err(error);
+                }
+                slot
+            }
             None => {
                 let read = reader.inspect_point(family, key, |found| match found {
-                    Some(bytes) if bytes.len() <= MAX_RECORD_BYTES => Ok(Err(bytes.to_vec())),
+                    Some(bytes) if bytes.len() <= MAX_RECORD_BYTES => Ok(Err(self.copy(bytes))),
                     other => inspect(other).map(Ok),
                 })?;
                 match read {
@@ -81,11 +110,7 @@ impl RecordSlots {
             }
         };
         let result = inspect(Some(&slot.bytes));
-        let mut slots = self.0.borrow_mut();
-        if slots.len() == SLOTS {
-            slots.remove(0);
-        }
-        slots.push(slot);
+        self.0.borrow_mut().push(slot);
         result
     }
 }

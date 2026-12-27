@@ -123,6 +123,12 @@ impl SnapshotRead {
         }
     }
 
+    /// How many records the slots hold.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn records_held_for_test(&self) -> usize {
+        self.records.len()
+    }
+
     pub(crate) fn forget_records(&self) {
         self.records.clear();
     }

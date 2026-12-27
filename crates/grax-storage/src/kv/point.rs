@@ -19,6 +19,12 @@ pub(crate) trait PointRead {
         key: LogicalValue<'_>,
     ) -> Result<Option<Self::Guard>, StorageError>;
 
+    /// What a point read asks before it goes to the engine, for a caller that answers one from
+    /// bytes it kept. Fails only while a test forces reads to fail.
+    fn check_readable(&self) -> Result<(), StorageError> {
+        Ok(())
+    }
+
     /// Inspect one producer-bounded value without letting its bytes escape the producer.
     ///
     /// Backends whose ordinary guard cannot outlive a locally opened typed table may override this

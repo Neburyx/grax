@@ -2996,3 +2996,41 @@ fn the_integrity_check_fails_on_one_missing_or_extra_row_of_every_derived_family
         owned.close().unwrap();
     }
 }
+
+/// Two properties of a node, and how many gets reached the engine for them.
+fn two_property_reads(view: &SnapshotRead, node: NodeId) -> u64 {
+    use rocksdb::perf::{set_perf_stats, PerfContext, PerfMetric, PerfStatsLevel};
+    set_perf_stats(PerfStatsLevel::EnableCount);
+    let mut context = PerfContext::default();
+    context.reset();
+    for key in [1, 2] {
+        QueryReadProduct::node_property(view, node, grax_core::PropKeyId(key))
+            .unwrap()
+            .unwrap();
+    }
+    context.metric(PerfMetric::GetFromMemtableCount)
+}
+
+#[test]
+fn a_record_up_to_the_limit_is_read_from_the_engine_once() {
+    let owned = owned_db("record-slots", WriteLimits::default());
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    let node_of = |length: usize| {
+        let text = Value::Str("x".repeat(length));
+        db.create_node(vec![], PropMap::from([(grax_core::PropKeyId(1), text)]))
+            .unwrap()
+    };
+    let (kept, long) = (node_of(2_000), node_of(2_048));
+    let view = db.snapshot_read().unwrap();
+    assert_eq!(two_property_reads(&view, kept), 1);
+    assert_eq!(view.records_held_for_test(), 1);
+    assert_eq!(two_property_reads(&view, long), 2);
+    assert_eq!(view.records_held_for_test(), 1);
+
+    // A held record answers no more than the engine would.
+    db.force_read_failures_for_test(true);
+    let read = QueryReadProduct::node_property(&view, kept, grax_core::PropKeyId(1));
+    assert!(matches!(read, Err(StorageError::Io(_))), "{read:?}");
+    assert!(QueryReadProduct::node(&view, kept, db.database_id()).is_err());
+}

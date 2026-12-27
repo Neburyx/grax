@@ -15,10 +15,12 @@ use grax_core::CancellationToken;
 use grax_core::{LabelId, PropKeyId};
 use grax_storage::{BulkLoad, DictKind, StorageError, Stretch};
 
-use crate::join::EDGE_RANGE;
+use crate::duplicates;
+use crate::join::{EndsIn, EDGE_RANGE};
 use crate::load::{check_indexes, name_indexes, IndexName, LoadError, Nodes, Relationships};
 use crate::resolve::{check_memory, resolve, Resolved, Settings};
 use crate::runs::{adjacency_plans, pair_plan};
+use crate::skip;
 use crate::space::{table_percent, Counts, Room};
 use crate::write::{self, Step};
 use crate::{Source, Spaces, StepRoom};
@@ -42,6 +44,34 @@ pub struct ImportSettings<'a> {
     pub room: &'a dyn Fn(&StepRoom),
     /// Whether a step that is expected not to fit is refused.
     pub require_room: bool,
+    /// What may be left out of the database; without it, the first bad id stops the import.
+    pub skip: Option<&'a Skip>,
+}
+
+/// The bad rows an import leaves out instead of stopping at them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skip {
+    /// Nodes whose id an earlier node has.
+    pub duplicate_nodes: bool,
+    /// Relationships with an end that no node has.
+    pub bad_relationships: bool,
+    /// The most rows that are left out, at most [`Skip::MOST`].
+    pub tolerance: u64,
+    /// The file the rows that are left out are listed in; it must not exist.
+    pub report: PathBuf,
+}
+
+impl Skip {
+    pub const DEFAULT_TOLERANCE: u64 = 1_000;
+    pub const MOST: u64 = 10_000_000;
+}
+
+/// What an import left out, and the file that lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    pub duplicate_nodes: u64,
+    pub relationships: u64,
+    pub report: PathBuf,
 }
 
 /// The rows of the files that have been read and written so far.
@@ -55,6 +85,8 @@ pub struct ImportCounts {
     pub database_made: Arc<AtomicBool>,
     /// Set while the folder of the sorts is this import's.
     pub sorts_made: Arc<AtomicBool>,
+    /// Set once the list of the rows left out is this import's; it stays.
+    pub report_made: Arc<AtomicBool>,
 }
 
 /// The steps of an import, in their order.
@@ -96,6 +128,8 @@ pub struct ImportReport {
     pub relationship_types: usize,
     pub property_names: usize,
     pub index_entries: u64,
+    /// Where bad rows were to be left out, what was.
+    pub skipped: Option<Skipped>,
     /// The threads the memory had room for, no more than asked for.
     pub threads: usize,
     /// The sorts that had to merge runs more than once: more memory would have saved that.
@@ -140,9 +174,16 @@ fn import_within<R: Read>(
     // What is asked for is refused before anything is made.
     check_indexes(indexes)?;
     let (nodes, relationships, _) = &sources;
-    check_memory((nodes, relationships), settings.memory, settings.threads)?;
+    if settings.skip.is_some_and(|skip| skip.duplicate_nodes) {
+        duplicates::check(nodes)?;
+    }
+    let files = (&nodes[..], &relationships[..]);
+    check_memory(files, settings.memory, settings.threads, settings.skip)?;
     let elsewhere = settings.temp.map(|temp| sorts_below(temp, database));
     let elsewhere = elsewhere.transpose()?;
+    if let Some(skip) = settings.skip {
+        skip::check(skip, database, elsewhere.as_deref())?;
+    }
     let mut load = BulkLoad::begin(database)?;
     load.publishes_to(Arc::clone(&settings.counts.published));
     settings.counts.database_made.store(true, Ordering::SeqCst);
@@ -150,7 +191,14 @@ fn import_within<R: Read>(
     let sorts_stay = Arc::new(OnceLock::new());
     // Below the work folder, what stays is named when the work folder cannot be removed.
     let elsewhere_stays = || elsewhere.as_ref().and_then(|_| sorts_stay.get().cloned());
-    let said = |sorts: PathBuf| format!("left in place: {}", sorts.display());
+    let said = |path: PathBuf| format!("left in place: {}", path.display());
+    // The list of the rows left out stays, and an error that does not name it says so here.
+    let listed = |error: &LoadError| {
+        let kept = settings.counts.report_made.load(Ordering::SeqCst);
+        let kept = kept && !matches!(error, LoadError::Tolerance { .. });
+        let report = settings.skip.filter(|_| kept);
+        report.map(|skip| skip.report.clone())
+    };
     let sorts = match &elsewhere {
         Some(sorts) => Ok(sorts.clone()),
         None => load.work_path().map(|work| work.join("sorts")),
@@ -179,6 +227,7 @@ fn import_within<R: Read>(
             let mut stays = load.give_up();
             gone(&stays);
             stays.extend(elsewhere_stays().map(said));
+            stays.extend(listed(&error).map(said));
             return Err(left(error, stays));
         }
     };
@@ -193,6 +242,7 @@ fn import_within<R: Read>(
             gone(&stays);
         }
         stays.extend(elsewhere_stays().map(said));
+        stays.extend(listed(&error).map(said));
         left(error, stays)
     })?;
 
@@ -283,6 +333,7 @@ fn write_all<R: Read>(
         folder: sorts,
         folder_left: sorts_stay,
         cancel,
+        skip: settings.skip,
         edge_range,
         begins,
         counts: settings.counts,
@@ -291,6 +342,7 @@ fn write_all<R: Read>(
         at_join: None,
     };
     let Resolved {
+        duplicate_nodes,
         mut nodes,
         mut relationships,
         labels,
@@ -324,7 +376,14 @@ fn write_all<R: Read>(
         places: edge_places,
         ..
     } = relationships;
-    let (node_count, edge_count) = (node_places.count(), edge_places.count());
+    let left_out = ends.left_out().len() as u64;
+    let node_count = node_places.count() - duplicate_nodes;
+    let edge_count = edge_places.count() - left_out;
+    let skipped = settings.skip.map(|skip| Skipped {
+        duplicate_nodes,
+        relationships: left_out,
+        report: skip.report.clone(),
+    });
     drop((node_places, node_keys, edge_places));
 
     room.indexes(percent, labels.bytes(), index.bytes())?;
@@ -381,6 +440,7 @@ fn write_all<R: Read>(
         relationship_types: types.iter().count(),
         property_names: prop_keys.iter().count(),
         index_entries,
+        skipped,
         threads,
         sorts_merged_first: passes,
         times: Vec::new(),

@@ -79,6 +79,7 @@ fn run(folder: &Path, progress: &dyn Fn(ImportStep)) -> Result<ImportReport, Loa
         free: &|_| Ok(u64::MAX),
         room: &|_| {},
         require_room: true,
+        skip: None,
     };
     let database = folder.join("db");
     import(

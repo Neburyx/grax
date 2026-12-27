@@ -11,7 +11,7 @@ use grax_storage::BULK_FILTER_KEYS;
 use grax_storage::{AdjacencyGroup, AdjacencyWriter, BulkLoad, BulkRows, RowsHandle, Stretch};
 use grax_wire::MAX_VALUE_BYTES;
 
-use crate::join::{resolved, Cut, Side};
+use crate::join::{resolved, Cut, EndsIn, Side};
 use crate::load::LoadError;
 use crate::queue::{each_job, range_of, RANGES};
 use crate::row::MAX_ELEMENTS;
@@ -369,10 +369,18 @@ fn edge_stretch(
     let first = range * cut.edge_range;
     let edges = first..cut.edges.min(first.saturating_add(cut.edge_range));
     let mut segments = Segments::new(segments, edges).map_err(sort_error)?;
-    let mut writer = rows.edges(first)?;
-    while let Some((EdgeId(edge), ty, props)) = segments.next()? {
-        let at = (edge - first) as usize;
+    // An edge's id is its row less the rows below it that are left out.
+    let left_out = ends.left_out();
+    let mut below = left_out.partition_point(|&row| row < first);
+    let mut writer = rows.edges(first - below as u64)?;
+    while let Some((EdgeId(row), ty, props)) = segments.next()? {
+        if left_out.get(below) == Some(&row) {
+            below += 1;
+            continue;
+        }
+        let at = (row - first) as usize;
         let (src, dst) = (NodeId(starts[at]), NodeId(destinations[at]));
+        let edge = row - below as u64;
         writer.push(src, dst, ty, props)?;
         runs.push(src, dst, ty, EdgeId(edge)).map_err(sort_error)?;
     }

@@ -211,8 +211,13 @@ fn assert_openers(scratch: &Scratch, database: &Path, state: State, source: &Row
                 let said = error.to_string();
                 assert!(said.contains("no on-disk schema found"), "{said}");
             }
-            (Err(StorageError::Io(_)), State::Absent | State::Refused)
-                if !database.join("CURRENT").exists() => {}
+            (Err(StorageError::Io(said)), State::Absent | State::Refused)
+                if !database.join("CURRENT").exists() =>
+            {
+                // And these a folder the engine made no store in.
+                let store = "not a Grax column-family store";
+                assert!(!database.exists() || said.starts_with(store), "{said}");
+            }
             (opened, _) => panic!("{state:?}: {:?}", opened.err()),
         }
     }

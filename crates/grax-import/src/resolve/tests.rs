@@ -97,6 +97,7 @@ fn run(
         threads,
         folder: &scratch.0.join(format!("runs-{name}")),
         cancel: &CancellationToken::new(),
+        skip: None,
         edge_range: EDGE_RANGE,
         begins: &|_| {},
         folder_left: &Default::default(),
@@ -199,7 +200,8 @@ fn refused_ids_are_the_same_whatever_the_threads() {
         }
         assert_eq!(reported[0], reported[1]);
         assert!(reported[0].contains(file), "{}", reported[0]);
-        assert!(reported[0].ends_with(&format!("(and {} more)", total - 1)));
+        assert_eq!(reported[0].lines().count(), 21, "{}", reported[0]);
+        assert!(reported[0].ends_with(&format!("(and {} more)", total - 20)));
     }
 }
 
@@ -268,6 +270,7 @@ fn an_import_cancelled_at_work_says_so_and_leaves_no_folder() {
             threads: 3,
             folder: &folder,
             cancel: &cancel,
+            skip: None,
             edge_range: EDGE_RANGE,
             begins: &|_| {},
             folder_left: &Default::default(),
@@ -298,7 +301,7 @@ fn the_memory_is_planned_within_what_there_is() {
         (6 << 30, 12),
         (512_usize << 30, 64),
     ] {
-        let plan = Plan::new(memory, threads, piece, 3).unwrap();
+        let plan = Plan::new(memory, threads, piece, 3, 0).unwrap();
         assert!(plan.bytes() <= memory, "{plan:?}");
         assert!(
             plan.stage_bytes >= edge_thread_bytes(EDGE_RANGE),
@@ -310,8 +313,8 @@ fn the_memory_is_planned_within_what_there_is() {
         let sorts: usize = plan.writers.all().iter().sum();
         assert!(plan.threads == 1 || sorts >= 7 * WANTED_WRITER, "{plan:?}");
     }
-    assert_eq!(Plan::new(6 << 30, 12, piece, 3).unwrap().threads, 12);
-    let error = Plan::new(64 << 20, 1, piece, 3).unwrap_err().to_string();
+    assert_eq!(Plan::new(6 << 30, 12, piece, 3, 0).unwrap().threads, 12);
+    let error = Plan::new(64 << 20, 1, piece, 3, 0).unwrap_err().to_string();
     assert!(error.contains("has 67108864"), "{error}");
 }
 
@@ -329,19 +332,41 @@ fn named(error: LoadError) -> usize {
 fn the_memory_a_refusal_names_is_enough() {
     for (piece, sources) in [(4 << 20, 0), (4 << 20, 40), (16 << 20, 3), (200 << 20, 1)] {
         for had in [0, 64 << 20] {
-            let least = named(Plan::new(had, 8, piece, sources).unwrap_err());
-            let plan = Plan::new(least, 8, piece, sources).unwrap();
+            let least = named(Plan::new(had, 8, piece, sources, 0).unwrap_err());
+            let plan = Plan::new(least, 8, piece, sources, 0).unwrap();
             assert!(plan.bytes() <= least, "{plan:?}");
-            assert!(Plan::new(least - (1 << 20), 8, piece, sources).is_err());
+            assert!(Plan::new(least - (1 << 20), 8, piece, sources, 0).is_err());
         }
     }
-    let plan = Plan::new(usize::MAX, usize::MAX, 4 << 20, 1).unwrap();
+    let plan = Plan::new(usize::MAX, usize::MAX, 4 << 20, 1, 0).unwrap();
     assert_eq!(plan.threads, MAX_THREADS);
-    assert!(Plan::new(usize::MAX, 1, usize::MAX, 1).is_err());
+    assert!(Plan::new(usize::MAX, 1, usize::MAX, 1, 0).is_err());
     assert_eq!(
-        Plan::new(1 << 30, usize::MAX, 4 << 20, 1).unwrap().threads,
+        Plan::new(1 << 30, usize::MAX, 4 << 20, 1, 0)
+            .unwrap()
+            .threads,
         3
     );
+}
+
+#[test]
+fn the_most_rows_that_can_be_left_out_have_room_beside_the_sorts() {
+    let skip = Skip {
+        duplicate_nodes: true,
+        bad_relationships: true,
+        tolerance: Skip::MOST,
+        report: "unused".into(),
+    };
+    let held = held_bytes(Some(&skip));
+    assert_eq!(held, 8 * Skip::MOST as usize + *WRITER.start());
+    let plan = Plan::new(1 << 30, 4, 4 << 20, 2, held).unwrap();
+    assert!(
+        plan.bytes() <= 1 << 30 && plan.held_bytes == held,
+        "{plan:?}"
+    );
+    let without = named(Plan::new(0, 1, 4 << 20, 2, 0).unwrap_err());
+    let with = named(Plan::new(0, 1, 4 << 20, 2, held).unwrap_err());
+    assert!(with >= without + held, "{with} {without}");
 }
 
 #[test]
@@ -352,6 +377,7 @@ fn too_many_relationships_for_the_joins_say_what_memory_would_do() {
         threads: 8,
         folder: std::path::Path::new("unused"),
         cancel: &cancel,
+        skip: None,
         edge_range: EDGE_RANGE,
         begins: &|_| {},
         folder_left: &Default::default(),
@@ -359,11 +385,11 @@ fn too_many_relationships_for_the_joins_say_what_memory_would_do() {
         before_joins: &|_, _, _| Ok(()),
         at_join: None,
     };
-    let plan = Plan::new(settings.memory, settings.threads, 4 << 20, 1).unwrap();
+    let plan = Plan::new(settings.memory, settings.threads, 4 << 20, 1, 0).unwrap();
     let edges = 10_000_000_000;
     assert!(join_room(&plan, 4_000_000_000, &settings).is_ok());
     let memory = named(join_room(&plan, edges, &settings).unwrap_err());
-    let more = Plan::new(memory, settings.threads, 4 << 20, 1).unwrap();
+    let more = Plan::new(memory, settings.threads, 4 << 20, 1, 0).unwrap();
     let settings = Settings { memory, ..settings };
     join_room(&more, edges, &settings).unwrap();
     let error = join_room(&more, 100_000_000_000, &settings).unwrap_err();

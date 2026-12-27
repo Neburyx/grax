@@ -40,6 +40,7 @@ fn run_by_hand(leg: RuntimeLeg) -> &'static [&'static str] {
             REPLAY_IMDB_BULK,
             REPLAY_GRAXBENCH_EDGE_BY_EDGE,
             REPLAY_GRAXBENCH_BULK,
+            MANY_RANDOM_IMPORTS,
         ],
         RuntimeLeg::Bench => &[BENCH_NEO4J_DIFFERENTIAL],
         RuntimeLeg::Query | RuntimeLeg::ControlTest => &[],
@@ -61,6 +62,10 @@ const REPLAY_GRAXBENCH_EDGE_BY_EDGE: &str =
     "grax-storage::frozen_replay replay_frozen_prefix_graxbench_edge_by_edge";
 const REPLAY_GRAXBENCH_BULK: &str =
     "grax-storage::frozen_replay replay_frozen_prefix_graxbench_bulk_ingest";
+
+/// The offline import of many random graphs: run by hand, for its length.
+const MANY_RANDOM_IMPORTS: &str =
+    "grax-import import::tests::random::many_random_graphs_are_imported_as_they_are_written_normally";
 
 /// The differential against a live Neo4j server, which the bench leg does not have.
 pub const BENCH_NEO4J_DIFFERENTIAL: &str =
@@ -321,12 +326,13 @@ mod tests {
                 REPLAY_IMDB_BULK,
                 REPLAY_GRAXBENCH_EDGE_BY_EDGE,
                 REPLAY_GRAXBENCH_BULK,
+                MANY_RANDOM_IMPORTS,
             ]
         );
         assert_eq!(run_by_hand(RuntimeLeg::Bench), [BENCH_NEO4J_DIFFERENTIAL]);
         assert!(run_by_hand(RuntimeLeg::Query).is_empty());
         assert!(run_by_hand(RuntimeLeg::ControlTest).is_empty());
-        // Together the legs hold the seven run by hand and every entry of the two named lists, each
+        // Together the legs hold the eight run by hand and every entry of the two named lists, each
         // in one leg and once.
         let mut all = Vec::new();
         for leg in RuntimeLeg::ALL {
@@ -336,7 +342,7 @@ mod tests {
         }
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(unique.len(), all.len());
-        assert_eq!(all.len(), 7 + COPY_CONTRACT.len() + OPEN_DIFFERENCES.len());
+        assert_eq!(all.len(), 8 + COPY_CONTRACT.len() + OPEN_DIFFERENCES.len());
         assert!(expected_ignored(RuntimeLeg::ControlTest).is_empty());
     }
 
@@ -445,6 +451,7 @@ mod tests {
                 REPLAY_IMDB_BULK,
                 REPLAY_GRAXBENCH_EDGE_BY_EDGE,
                 REPLAY_GRAXBENCH_BULK,
+                MANY_RANDOM_IMPORTS,
             ],
             "run by hand",
         ));

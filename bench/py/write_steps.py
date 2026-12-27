@@ -11,10 +11,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import run_shapes
+import write_attempts as wa
 import write_bytes
 import write_collect
 import write_conform
@@ -119,7 +121,7 @@ def _completed(record: dict, run: Run) -> write_bytes.Step:
     )
 
 
-def _step(record: dict, run: Run) -> write_bytes.Step:
+def read_step(record: dict, run: Run) -> write_bytes.Step:
     """One step record, held to every rule of the writer's own check and of what it copies from the
     run."""
     if set(record) != set(write_conform.STEP):
@@ -198,30 +200,63 @@ def named(data: bytes):
         return None
 
 
-def read(folder: Path, runs, unread, attempts=(), machines=None) -> tuple[dict, dict]:
-    """Every step the files give that holds to its run's record, and why for every other, both by
-    record hash. `unread` is `{hash: what named() gives}` of the records the reader turns down."""
+def read(folder: Path, runs, unread, attempts=(), machines=None, dumped={}, began=()) -> tuple[dict, dict]:
+    """Every step the files give that holds to its run's record and to what its attempt's observation names,
+    and why for every other, both by record hash. `unread` is `{hash: what named() gives}` of the records the
+    reader turns down, `dumped` what `dumped()` gives and `began` the ids of the attempts whose step the
+    runner says it started."""
     records, markers = write_collect.compactions(folder)
     held = {**unread, **{run.sha256: run for run in runs}}
     found, unfinished = write_collect.steps_by_run(records, markers, set(held))
+    hashes: dict = {}
+    for data in records.values():
+        of = str(write_collect._object(data).get("run_record_sha256"))
+        hashes.setdefault(of, set()).add(hashlib.sha256(data).hexdigest())
     of_record = {attempt.record_sha256: attempt for attempt in attempts}
     steps, faults = {}, {}
     for sha256 in set(found) | unfinished:
         run, attempt = held[sha256], of_record.get(sha256)
         try:
-            if sha256 not in found:
-                raise Refused("a step began and left no record")
-            if len(found[sha256]) > 1 or sha256 in unfinished:
+            if sha256 in found and (len(found[sha256]) > 1 or sha256 in unfinished):
                 raise Refused("the step evidence of one run contradicts itself")
-            if run is None:
-                raise Refused("its run's record cannot be read, so it cannot be held to it")
-            if attempt and (run.name, run.engine, run.repetition, run.machine) != (
+            if attempt and run and (
+                    run.name, run.engine, run.repetition, run.machine, str(run.session).strip()) != (
                     attempt.cell, attempt.engine, attempt.repetition,
-                    machines.get(attempt.machine)):
+                    machines.get(attempt.machine), attempt.session):
                 raise Refused("its run's record is not of the attempt")
-            steps[sha256] = _step(found[sha256][0], run)
+            if sha256 not in found:
+                # A failed step of unknown cause, if the runner says that it started it.
+                steps[sha256] = write_bytes.Step(failure="other", unanswered=True)
+            elif run is None:
+                raise Refused("its run's record cannot be read, so it cannot be held to it")
+            else:
+                steps[sha256] = read_step(found[sha256][0], run)
         except Refused as why:
             faults[sha256] = str(why)
+    for attempt in attempts:
+        sha256, stated = attempt.record_sha256, dumped.get(attempt.id)
+        there = hashes.get(sha256, ())
+        # Started, and neither file of it is there: it failed, unless the observation names a record.
+        held_run = held.get(sha256)
+        waits = held_run is None or getattr(getattr(held_run, "cell", None), "disk_waits", True)
+        if (sha256 is not None and attempt.id in began and waits
+                and sha256 not in found and sha256 not in unfinished):
+            steps[sha256] = write_bytes.Step(failure="other", unanswered=True)
+        # A run that ended well took its end dump after its step. One whose observation could not be
+        # written, or that something stopped, can have the step's record and no statement of it.
+        due = attempt.state in (wa.FINISHED, "slow step") or (
+            attempt.state == wa.INCOMPLETE and attempt.id in dumped)
+        if stated is not None and stated not in there:
+            why = "its observation names a step's record that is not the one there"
+        elif stated is None and there and due:
+            why = "its observation states no hash of the step's record"
+        else:
+            if stated is None and there and sha256 in steps:
+                steps[sha256] = replace(steps[sha256], tied=False)
+            continue
+        if sha256 is None:
+            raise Refused(f"the step of the attempt {attempt.id}: {why}")
+        faults.setdefault(sha256, why)
     return steps, faults
 
 
@@ -239,13 +274,20 @@ def _observation(path: Path) -> dict:
     return observed
 
 
+def _unpublished(attempt, published) -> bool:
+    """Whether "nothing published" is at odds with the attempt. A damaged record is kept under its
+    hash and was never published; a run with figures was."""
+    return (published is False and attempt.record_sha256 is not None
+            and attempt.state in wa.WITH_FIGURES)
+
+
 def _against(observed: dict, attempt) -> bool:
     """What an observation says of a step, once it is whole and agrees with its attempt."""
     if attempt is None:
         raise Refused(f"an observation of no attempt: {observed['attempt']}")
     published, said = observed.get("record_published"), observed["step_started"]
     contradicts = (
-        attempt.record_sha256 is not None and published is False,
+        _unpublished(attempt, published),
         # A step starts only after its run's record, and one that left a record has started.
         said is True and published is False,
         said is False and observed.get("end_dump_step_sha256") is not None,
@@ -255,19 +297,41 @@ def _against(observed: dict, attempt) -> bool:
     return said
 
 
-def started(folder: Path, attempts) -> dict:
-    """`{attempt id: whether its step started}`, as far as the runner's observations say: `None`
-    for a published record with nothing said of its step."""
-    of_id = {attempt.id: attempt for attempt in attempts}
+def observations(folder: Path) -> dict:
+    """The runner's observations by attempt id."""
     observed = {}
     for path in write_collect.published(folder) if folder.is_dir() else ():
         found = _observation(path)
         if observed.setdefault(found["attempt"], found) != found:
             raise Refused(f"two observations of one attempt disagree: {found['attempt']}")
+    return observed
+
+
+def dumped(observed: dict) -> dict:
+    """`{attempt id: the hash its observation states of the step's record, or None}`."""
     said = {}
     for key, found in observed.items():
+        said[key] = found.get("end_dump_step_sha256")
+        if said[key] is not None and not run_shapes.sha256(said[key]):
+            raise Refused(f"an observation whose step hash is not a hash: {key}")
+    return said
+
+
+def started(folder: Path, attempts, observed=None) -> dict:
+    """`{attempt id: whether its step started}`, as far as the runner's observations say: `None`
+    for a published record with nothing said of its step. `observed` is what `observations()` gave
+    of the folder, so that it is not read again."""
+    of_id = {attempt.id: attempt for attempt in attempts}
+    said = {}
+    for key, found in (observations(folder) if observed is None else observed).items():
+        published = found.get("record_published")
         if "step_started" in found:
             said[key] = _against(found, of_id.get(key))
-        elif found.get("record_published") is True:
+        elif published is True:
             said[key] = None
+        elif published is False:
+            # No record was published, so no step.
+            if key in of_id and _unpublished(of_id[key], published):
+                raise Refused(f"an observation at odds with itself or its attempt: {key}")
+            said[key] = False
     return said

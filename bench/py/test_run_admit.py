@@ -208,13 +208,13 @@ class Stopped(Case):
             with self.subTest(name):
                 self.refused(after=self.edit(name, change))
 
-    def stepped(self, record=True, marker="run", started=True, extra=None):
+    def stepped(self, record=True, marker="run", started=True, extra=None, **said):
         """One finished run, with what its step left and what the runner said of it."""
         world = run_stub.World()
         made = world.run("c")
         if not record:
             made["compaction"] = None
-            made["observed"]["step_started"] = started
+            made["observed"].update(step_started=started, **said)
         folder = self.folder()
         set_file = world.write(folder)
         kept, records = os.path.join(folder, "compactions"), os.path.join(folder, "records")
@@ -287,6 +287,13 @@ class Stopped(Case):
     def test_a_step_that_left_only_its_marker_failed_and_was_started(self):
         self.assertEqual(self.stepped(record=False), ("failed", []))
         self.assertEqual(self.stepped(record=False, marker=None, started=False), ("missing", []))
+        # Started, with neither file and no record named: it began and did not finish.
+        unnamed = self.stepped(record=False, marker=None, end_dump_step_sha256=None)
+        self.assertEqual(unnamed, ("failed", []))
+        # One that the observation names a record of is a record the set lacks.
+        self.assertEqual(
+            self.stepped(record=False, marker=None, end_dump_step_sha256="1" * 64),
+            ("missing", [shapes.STEP_NOT_IN_SET]))
         self.assertEqual(self.stepped(record=False, started=False), ("failed", [shapes.STEP_NOT_STARTED]))
 
     def test_two_copies_of_a_steps_record_are_one_only_byte_for_byte(self):

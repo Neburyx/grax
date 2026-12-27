@@ -15,11 +15,13 @@ from write_records import ENGINES, Refused, load_json
 
 FINISHED = "finished"
 DISK_FILLED = "disk filled by store"
-# The end of a pair's half that lets a decision set the other half aside with it.
+# The machine was lost under the run.
 MACHINE_LOST = "machine lost"
+# The end of a run that published nothing.
+BEFORE_MEASURING = "before measuring"
 # A limit was broken.
 BREACHES = ("limit breach", "slow step")
-# The ends a written decision may exclude.
+# The ends after which a case waits and gets no pass.
 EXCUSABLE = (
     "check failed",
     "crashed",
@@ -31,8 +33,11 @@ EXCUSABLE = (
     "record damaged",
     "interference",
     "wrong run",
-    "before measuring",
+    BEFORE_MEASURING,
 )
+# The ends that the run alone decides. The runner starts a step only after a run with figures, and
+# nothing that happens during or after the step can give it one of these.
+NO_STEP = (BEFORE_MEASURING, "check failed", "crashed", "record damaged", "wrong run")
 # The ends of a run whose figures are whole or in part.
 INCOMPLETE = "evidence incomplete"
 WITH_FIGURES = (FINISHED, INCOMPLETE, "slow step")

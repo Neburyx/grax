@@ -378,7 +378,12 @@ def admit(inputs):
             observed = inputs["observed"].get(key)
             step_sha256, compaction = inputs["compactions"].get(record_sha256, (None, None))
             unfinished = record_sha256 in inputs["unfinished"]
-            step = run_conditions.step(record, attempt, compaction, unfinished)
+            # A step that the runner started, that left neither file and that the observation names no
+            # record of, began and did not finish.
+            began = (compaction is None and observed is not None and observed.get("step_started") is True
+                     and observed.get("end_dump_step_sha256") is None
+                     and run_conditions.has_step(record["cell"]))
+            step = run_conditions.step(record, attempt, compaction, unfinished or began)
             reasons += run_conditions.figures(record)
             reasons += run_conditions.observations(record)
             reasons += run_conditions.base(record, attempt)

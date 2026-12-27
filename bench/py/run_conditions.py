@@ -348,7 +348,7 @@ def whole(record, found):
         driver_source=record.get("driver_source_sha256"), store_mark=record.get("store_mark"),
         settings=record.get("settings"))
     try:
-        write_steps._step(found, run)
+        write_steps.read_step(found, run)
     except write_records.Refused:
         return False
     return True

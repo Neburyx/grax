@@ -101,13 +101,12 @@ def read(text: str) -> Admission:
     )
 
 
-def hold(found: Admission | None, attempts, runs: dict, decisions: dict, steps: dict,
+def hold(found: Admission | None, attempts, runs: dict, steps: dict,
          unread=frozenset()) -> tuple[frozenset, frozenset]:
     """The ids of the attempts whose entry is invalid, and the hashes of the records
     that are there, are not read and are turned down; or a refusal of the whole evidence.
 
-    `decisions` are the lists', by attempt id, and `unread` the hashes of the record files that
-    cannot be read."""
+    `unread` is the hashes of the record files that cannot be read."""
     if found is None:
         raise Refused("there is no admission result")
     if found.reasons:
@@ -121,7 +120,7 @@ def hold(found: Admission | None, attempts, runs: dict, decisions: dict, steps: 
     if unmatched := sorted(set(by_id) ^ {attempt.id for attempt in attempts}):
         raise Refused(f"admission is not of these attempts: {unmatched[0]}")
     # A third run is listed as not taken only where neither engine has one that counts.
-    third = {a.cell for a in attempts if a.repetition == THIRD and a.id not in decisions}
+    third = {a.cell for a in attempts if a.repetition == THIRD}
     for listed in found.third_runs_not_taken:
         parts = listed.rsplit(":", 2)
         if len(parts) != 3 or parts[1] not in ENGINES or parts[2] != str(THIRD):
@@ -142,9 +141,7 @@ def hold(found: Admission | None, attempts, runs: dict, decisions: dict, steps: 
         for name, value in stated:
             if entry[name] != value:
                 raise Refused(f"admission states another {name} for the attempt {attempt.id}")
-        decision = decisions.get(attempt.id)
-        said = [r for r in entry["reasons"] if r.startswith(shapes.EXCLUDED)]
-        if said != ([shapes.EXCLUDED + decision.cause] if decision else []):
+        if any(r.startswith(shapes.EXCLUDED) for r in entry["reasons"]):
             raise Refused(f"admission and the lists disagree on the exclusion of {attempt.id}")
         sha256, reasons = attempt.record_sha256, set(entry["reasons"])
         run, step = runs.get(sha256), steps.get(sha256)

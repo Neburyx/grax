@@ -1160,7 +1160,7 @@ class OneTest(unittest.TestCase):
             binary_sha256=run["binary_sha256"], driver_source=run["driver_source_sha256"],
             stated_cell=json.dumps(run["cell"], sort_keys=True), sha256=made["run_record_sha256"],
             store_mark=run["store_mark"], cell=types.SimpleNamespace(disk_waits=True))
-        self.assertEqual(write_steps._step(made, reads).failure, "out_of_memory")
+        self.assertEqual(write_steps.read_step(made, reads).failure, "out_of_memory")
         # And as admission does.
         self.assertEqual(run_conditions.step(run, {"session": "s"}, made), "failed")
         observed = self.stated()

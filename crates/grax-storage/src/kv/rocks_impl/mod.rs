@@ -6,6 +6,11 @@ mod ascending;
 #[cfg(test)]
 mod auto_traits;
 mod batch;
+#[cfg_attr(
+    not(any(test, feature = "fault-injection")),
+    expect(dead_code, reason = "the import command is not written yet")
+)]
+mod bulk;
 mod checkpoint;
 mod checks;
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
@@ -63,6 +68,11 @@ use super::{
 };
 pub(crate) use ascending::Ascending;
 pub(crate) use batch::RocksMutationBatch;
+pub(crate) use bulk::engine_file_name;
+#[cfg(any(test, feature = "fault-injection"))]
+pub use bulk::BulkEngineSettings;
+pub(crate) use bulk::RocksBulkStore;
+pub use bulk::{FamilyPart, FamilyWriter};
 use definitions::{column_family_name, NativeDb, NativeTxn};
 use lease::LeaseRegistry;
 pub(crate) use lifecycle::RocksDatabaseLifecycle;

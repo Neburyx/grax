@@ -6,6 +6,11 @@
 #![forbid(unsafe_code)]
 
 mod backup;
+#[cfg_attr(
+    not(any(test, feature = "fault-injection")),
+    expect(dead_code, reason = "the import command is not written yet")
+)]
+mod bulk;
 mod catalog;
 mod commit_mark;
 mod conformance;
@@ -31,6 +36,18 @@ mod store_signals;
 pub mod tables;
 
 pub use backup::{BackupCost, BackupLimits, BackupReport};
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
+pub use bulk::{
+    AdjacencyWriter, BulkIndex, BulkRows, EdgeWriter, IndexWriter, LabelIndexWriter, NodeWriter,
+    PairWriter, Stretch,
+};
+#[doc(hidden)]
+#[cfg(any(test, feature = "fault-injection"))]
+pub use bulk::{BulkCounters, BulkLoad, BulkReport};
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
+pub use bulk::{BulkHook, BulkStep};
 pub use catalog::{DictCache, DictKind, RefCatalog, StoreCatalog};
 #[doc(hidden)]
 pub use commit_mark::{watch_commits, CommitMark, CommitWatch};
@@ -86,10 +103,16 @@ pub use kv::lifecycle::{BackupProbe, BackupStep, SpaceCheck, StepHook};
 pub use kv::owner::TableSettingsForTest;
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
+pub use kv::BulkEngineSettings;
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
 pub use kv::{
     closed_store_fingerprint, fabricate_refused_store, mutate_closed_store, RefusedStore,
     StoreEdit, StoreFingerprint,
 };
+#[doc(hidden)]
+#[cfg(any(test, feature = "fault-injection"))]
+pub use kv::{FamilyPart, FamilyWriter};
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
 pub use lock::path_is_claimed_for_test;

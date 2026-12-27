@@ -37,6 +37,7 @@ use crate::kv::traversal::{
 use crate::kv::write::{CommitError, SelectedWriteSession, WriteSession};
 mod maintenance;
 
+use crate::bulk::BulkCounters;
 use crate::lock::{DatabaseAdmission, PathLock};
 #[cfg(any(test, feature = "fault-injection"))]
 use crate::maintenance::MaintenanceLimits;
@@ -552,7 +553,7 @@ impl Default for MemoryConfig {
     }
 }
 
-fn store_options(
+pub(crate) fn store_options(
     memory: &MemoryConfig,
     recovery: &RecoveryConfig,
 ) -> Result<StoreOptions, StorageError> {
@@ -3973,7 +3974,7 @@ impl crate::Storage for Database {
 
 // ---- meta / counter helpers ----------------------------------------------------------------
 
-fn codec_error(error: CodecError) -> StorageError {
+pub(crate) fn codec_error(error: CodecError) -> StorageError {
     StorageError::Codec(format!("{error:?}"))
 }
 
@@ -4199,7 +4200,7 @@ fn intern_neutral(
 /// Resolve the target of a create. A path that is itself a symlink the resolver cannot follow (a
 /// loop) is an existing target, so it gets the same typed refusal as one that resolves; any other
 /// resolution failure is reported unchanged.
-fn resolve_for_create(path: &Path) -> Result<DatabaseTarget, StorageError> {
+pub(crate) fn resolve_for_create(path: &Path) -> Result<DatabaseTarget, StorageError> {
     SelectedDatabaseLifecycle::resolve_target(path).map_err(
         |error| match std::fs::symlink_metadata(path) {
             Ok(metadata) if metadata.file_type().is_symlink() => refuse_unresolved_target(
@@ -4224,7 +4225,7 @@ fn initialize_fresh_database(
     for family in CfId::ALL {
         session.initialize_family(family)?;
     }
-    write_fresh_meta(&session, uuid)?;
+    write_fresh_meta(&session, uuid, 0, &BulkCounters::default())?;
     session.commit()
 }
 
@@ -4261,86 +4262,41 @@ fn validate_metadata_identity(
     }))
 }
 
-/// Write the fresh-database `meta` scalars (schema version, UUID, the selected engine's name, all
-/// counters at 0).
-fn write_fresh_meta(
+/// Write the `meta` scalars of a new database: schema version, UUID, the selected engine's name,
+/// `commit_seq` and the counters.
+pub(crate) fn write_fresh_meta(
     session: &impl InitializationSession,
     uuid: DatabaseId,
+    commit_seq: u64,
+    counters: &BulkCounters,
 ) -> Result<(), StorageError> {
-    session.logical_put(
-        CfId::Meta,
-        LogicalValue::Utf8(M_SCHEMA_VERSION),
-        LogicalValue::Bytes(&(SCHEMA_VERSION as u64).to_be_bytes()),
-    )?;
-    session.logical_put(
-        CfId::Meta,
-        LogicalValue::Utf8(M_UUID),
-        LogicalValue::Bytes(&uuid.0.to_be_bytes()),
-    )?;
-    session.logical_put(
-        CfId::Meta,
-        LogicalValue::Utf8(M_STORAGE_ENGINE),
-        LogicalValue::Bytes(
-            SelectedDatabaseLifecycle::ENGINE
-                .persisted_name()
-                .as_bytes(),
-        ),
-    )?;
-    session.logical_put(
-        CfId::Meta,
-        LogicalValue::Utf8(M_COMMIT_SEQ),
-        LogicalValue::Bytes(&0u64.to_be_bytes()),
-    )?;
-    session.logical_put(
-        CfId::Meta,
-        LogicalValue::Utf8(M_NEXT_NODE),
-        LogicalValue::Bytes(&0u64.to_be_bytes()),
-    )?;
-    session.logical_put(
-        CfId::Meta,
-        LogicalValue::Utf8(M_NEXT_EDGE),
-        LogicalValue::Bytes(&0u64.to_be_bytes()),
-    )?;
-    session.logical_put(
-        CfId::Meta,
-        LogicalValue::Utf8(M_NEXT_LABEL),
-        LogicalValue::Bytes(&0u64.to_be_bytes()),
-    )?;
-    session.logical_put(
-        CfId::Meta,
-        LogicalValue::Utf8(M_NEXT_RELTYPE),
-        LogicalValue::Bytes(&0u64.to_be_bytes()),
-    )?;
-    session.logical_put(
-        CfId::Meta,
-        LogicalValue::Utf8(M_NEXT_PROPKEY),
-        LogicalValue::Bytes(&0u64.to_be_bytes()),
-    )?;
-    session.logical_put(
-        CfId::Meta,
-        LogicalValue::Utf8(M_NEXT_INDEX),
-        LogicalValue::Bytes(&0u64.to_be_bytes()),
-    )?;
-    session.logical_put(
-        CfId::Meta,
-        LogicalValue::Utf8(M_NEXT_INDEX_JOB),
-        LogicalValue::Bytes(&0u64.to_be_bytes()),
-    )?;
-    session.logical_put(
-        CfId::Meta,
-        LogicalValue::Utf8(M_NODE_COUNT),
-        LogicalValue::Bytes(&0u64.to_be_bytes()),
-    )?;
-    session.logical_put(
-        CfId::Meta,
-        LogicalValue::Utf8(M_EDGE_COUNT),
-        LogicalValue::Bytes(&0u64.to_be_bytes()),
-    )?;
-    session.logical_put(
-        CfId::Meta,
-        LogicalValue::Utf8(M_EDGES_CREATED),
-        LogicalValue::Bytes(&0u64.to_be_bytes()),
-    )
+    let put = |name: &str, value: &[u8]| {
+        session.logical_put(
+            CfId::Meta,
+            LogicalValue::Utf8(name),
+            LogicalValue::Bytes(value),
+        )
+    };
+    put(M_SCHEMA_VERSION, &(SCHEMA_VERSION as u64).to_be_bytes())?;
+    put(M_UUID, &uuid.0.to_be_bytes())?;
+    let engine = SelectedDatabaseLifecycle::ENGINE.persisted_name();
+    put(M_STORAGE_ENGINE, engine.as_bytes())?;
+    for (name, value) in [
+        (M_COMMIT_SEQ, commit_seq),
+        (M_NEXT_NODE, counters.next_node),
+        (M_NEXT_EDGE, counters.next_edge),
+        (M_NEXT_LABEL, counters.next_label),
+        (M_NEXT_RELTYPE, counters.next_reltype),
+        (M_NEXT_PROPKEY, counters.next_propkey),
+        (M_NEXT_INDEX, counters.next_index),
+        (M_NEXT_INDEX_JOB, counters.next_index_job),
+        (M_NODE_COUNT, counters.node_count),
+        (M_EDGE_COUNT, counters.edge_count),
+        (M_EDGES_CREATED, counters.edges_created),
+    ] {
+        put(name, &value.to_be_bytes())?;
+    }
+    Ok(())
 }
 
 // ---- ownership ------------------------------------------------------------------------------
@@ -4353,7 +4309,7 @@ fn strip_nulls(mut props: PropMap) -> PropMap {
 }
 
 /// A random 128-bit lineage id from the OS CSPRNG (ADR-043 treats it as a collision-free identity).
-fn random_u128() -> Result<u128, StorageError> {
+pub(crate) fn random_u128() -> Result<u128, StorageError> {
     let mut buf = [0u8; 16];
     getrandom::getrandom(&mut buf).map_err(|e| StorageError::Io(format!("OS RNG: {e}")))?;
     Ok(u128::from_be_bytes(buf))
@@ -5864,6 +5820,27 @@ impl Drop for WriteTxn<'_> {
 
 // ---- coordinator apply functions (operate on an open write txn; no commit) -----------------
 
+/// The record a new node is stored as: labels sorted and without doubles, no null properties.
+pub(crate) fn node_record(labels: &[LabelId], props: PropMap) -> NodeRecord {
+    let mut labels = labels.to_vec();
+    labels.sort_unstable_by_key(|l| l.get());
+    labels.dedup_by_key(|l| l.get());
+    NodeRecord {
+        labels,
+        props: strip_nulls(props),
+    }
+}
+
+/// The record a new edge is stored as.
+pub(crate) fn edge_record(src: NodeId, dst: NodeId, ty: RelTypeId, props: PropMap) -> EdgeRecord {
+    EdgeRecord {
+        src,
+        dst,
+        ty,
+        props: strip_nulls(props),
+    }
+}
+
 /// The one shared implementation for node creation, consumed by both ordinary
 /// `WriteTxn::create_node` and bulk `Batch::create_node` (Phase R Slice 5 sub-slice 5b Story 1) —
 /// same operation order, same cost tally, same maintenance dispatch, over the neutral
@@ -5874,10 +5851,8 @@ fn batch_apply_create_node(
     labels: &[LabelId],
     props: PropMap,
 ) -> Result<(NodeId, WriteCost), StorageError> {
-    let mut labels = labels.to_vec();
-    labels.sort_unstable_by_key(|l| l.get());
-    labels.dedup_by_key(|l| l.get());
-    let props = strip_nulls(props);
+    let rec = node_record(labels, props);
+    let (labels, props) = (&rec.labels, &rec.props);
 
     // Before the id is allocated, so that a refused create stages nothing.
     let pairs: Vec<(u32, u32, &Value)> = labels
@@ -5900,10 +5875,6 @@ fn batch_apply_create_node(
     batch_counter_inc_meta(tables, M_NODE_COUNT)?;
     cost.add(1, 8);
 
-    let rec = NodeRecord {
-        labels: labels.clone(),
-        props: props.clone(),
-    };
     let encoded = encode(&rec)?;
     cost.add(1, 8 + encoded.len() as u64);
     tables.blind_put(
@@ -5912,7 +5883,7 @@ fn batch_apply_create_node(
         LogicalValue::Bytes(&encoded),
     )?;
 
-    for l in &labels {
+    for l in labels {
         let key = k_label(l.get(), node_id);
         tables.blind_put(
             CfId::LabelIndex,
@@ -5921,12 +5892,12 @@ fn batch_apply_create_node(
         )?;
         cost.add(1, 12);
     }
-    for l in &labels {
+    for l in labels {
         batch_stat_inc_u32(tables, CfId::StatLabelCount, l.get())?;
         cost.add(1, 12);
     }
-    for l in &labels {
-        for (k, v) in &props {
+    for l in labels {
+        for (k, v) in props {
             cost.merge(batch_maintain_prop_index_entry(
                 tables,
                 l.get(),
@@ -6023,13 +5994,7 @@ fn batch_apply_create_edge(
     // The id, the live-edge count and the created count, charged together.
     cost.add(1, 24);
 
-    let rec = EdgeRecord {
-        src,
-        dst,
-        ty,
-        props: strip_nulls(props),
-    };
-    let encoded = encode(&rec)?;
+    let encoded = encode(&edge_record(src, dst, ty, props))?;
     cost.add(1, 8 + encoded.len() as u64);
     tables.blind_put(
         CfId::Edges,

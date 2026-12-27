@@ -362,6 +362,108 @@ pub struct OwnedDirectoryTarget {
     registration: Option<PathLock>,
 }
 
+/// A directory made by an exclusive create and pinned, so that a later removal takes only that
+/// directory and never one that replaced it.
+pub(crate) struct OwnedFolder {
+    path: PathBuf,
+    identity: DirectoryIdentity,
+    pin: DirectoryPin,
+}
+
+impl OwnedFolder {
+    /// Fails if anything is at `path`. A directory that cannot be pinned, or that is not empty once
+    /// pinned, is left in place.
+    pub(crate) fn create(path: &Path) -> Result<Self, StorageError> {
+        std::fs::create_dir(path).map_err(|error| {
+            StorageError::Io(format!("cannot create {}: {error}", path.display()))
+        })?;
+        let (pin, identity) = open_directory_pin(path).map_err(|error| {
+            StorageError::Io(format!("{error}; left in place: {}", path.display()))
+        })?;
+        let io = |error| StorageError::Io(format!("cannot list {}: {error}", path.display()));
+        if std::fs::read_dir(path).map_err(io)?.next().is_some() {
+            return Err(StorageError::Io(format!(
+                "new directory is not empty, left in place: {}",
+                path.display()
+            )));
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            identity,
+            pin,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether the path still names the directory that was made.
+    pub(crate) fn verify(&self) -> Result<(), StorageError> {
+        self.pin.verify(self.identity)?;
+        if opened_directory_identity(&self.path)? != self.identity {
+            return Err(StorageError::Io(format!(
+                "directory was replaced: {}",
+                self.path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// What the path holds now.
+    pub(crate) fn now(&self) -> FolderNow {
+        match std::fs::symlink_metadata(&self.path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => FolderNow::Replaced,
+            Ok(metadata) if !metadata.is_dir() => FolderNow::Replaced,
+            Err(_) => FolderNow::Unknown,
+            Ok(_) => match opened_directory_identity(&self.path) {
+                Ok(identity) if identity == self.identity => FolderNow::Ours,
+                Ok(_) => FolderNow::Replaced,
+                Err(_) => FolderNow::Unknown,
+            },
+        }
+    }
+
+    /// Removes the directory and its files, only while it can be verified. A directory that holds
+    /// anything but plain files with names that `ours` accepts is left as it is.
+    pub(crate) fn remove(&self, ours: fn(&str) -> bool) -> Result<(), StorageError> {
+        self.verify()?;
+        let io = |error: std::io::Error| StorageError::Io(error.to_string());
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(&self.path).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            let named = entry.file_name().to_str().is_some_and(ours);
+            if !named || !entry.file_type().map_err(io)?.is_file() {
+                return Err(StorageError::Io("holds what is not the load's".to_owned()));
+            }
+            files.push(entry.path());
+        }
+        self.remove_with(&files)
+    }
+
+    /// Removes `files`, then the directory if that leaves it empty, only while it can be verified.
+    pub(crate) fn remove_with(&self, files: &[PathBuf]) -> Result<(), StorageError> {
+        self.verify()?;
+        let io = |error: std::io::Error| StorageError::Io(error.to_string());
+        for file in files {
+            match std::fs::remove_file(file) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(io(error))
+                }
+                _ => {}
+            }
+        }
+        std::fs::remove_dir(&self.path).map_err(io)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FolderNow {
+    Ours,
+    Replaced,
+    Unknown,
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct DirectoryIdentity {
     volume: u64,

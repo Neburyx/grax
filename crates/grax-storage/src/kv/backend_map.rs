@@ -6,15 +6,16 @@
 //! document's column of types.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use super::{
     batch::{MutationBatch, SelectedMutationBatch},
     family::CfId,
-    lifecycle::{DatabaseLifecycle, SelectedDatabaseLifecycle},
+    lifecycle::{DatabaseLifecycle, OwnedFolder, SelectedDatabaseLifecycle},
     owner::{
         DatabaseOwner, InitializationSession, SelectedDatabaseOwner, SelectedInitializationSession,
-        SelectedSnapshot,
+        SelectedSnapshot, StoreOptions,
     },
     point::{PointRead, ValueGuard},
     traversal::{
@@ -22,7 +23,8 @@ use super::{
         SnapshotTraversal, TraversalBounds,
     },
     write::{SelectedWriteSession, WriteSession},
-    SelectedLocalRead, SelectedLocalTraversal, SelectedOwnedTraversal,
+    FamilyPart, SelectedBulkStore, SelectedLocalRead, SelectedLocalTraversal,
+    SelectedOwnedTraversal,
 };
 use crate::db::SnapshotPin;
 use crate::StorageError;
@@ -88,7 +90,7 @@ fn normalize(name: &str) -> String {
 mod active {
     use super::*;
     use crate::kv::rocks_impl::{
-        RocksBorrowingTraversal, RocksDatabaseLifecycle, RocksDatabaseOwner,
+        RocksBorrowingTraversal, RocksBulkStore, RocksDatabaseLifecycle, RocksDatabaseOwner,
         RocksInitializationSession, RocksLocalRead, RocksMutationBatch, RocksSnapshot,
         RocksTraversal, RocksValueGuard, RocksWriteSession,
     };
@@ -128,6 +130,7 @@ mod active {
             alias_is!(SelectedLocalRead<'static> = RocksLocalRead<'static>),
             alias_is!(SelectedLocalTraversal<'static> = RocksBorrowingTraversal<'static>),
             alias_is!(SelectedOwnedTraversal = RocksTraversal<Arc<SnapshotPin>>),
+            alias_is!(SelectedBulkStore = RocksBulkStore),
         ]
     }
 }
@@ -152,9 +155,30 @@ fn local_cursor(read: &SelectedLocalRead<'_>) -> Result<Option<u64>, StorageErro
     cursor.next_decoded(|entry| Ok(entry.key().len() as u64))
 }
 
+fn bulk_load(
+    path: &Path,
+    options: &StoreOptions,
+    parts: &[FamilyPart],
+    work: &OwnedFolder,
+) -> Result<(), StorageError> {
+    let mut store = SelectedBulkStore::new(path, options);
+    store.create()?;
+    store.owner()?;
+    store.writer(CfId::Nodes, 0, work)?.finish()?;
+    store.made_files();
+    store.check_parts(0, parts)?;
+    store.ingest(CfId::Nodes, parts, work)?;
+    store.close()?;
+    store.reopen()?;
+    store.verify(parts, |_, _: &mut (), _, _| {})?;
+    store.drop_marker()?;
+    store.release();
+    Ok(())
+}
+
 /// One row per inherent method, bound to the type its alias names.
 fn inherent_rows(aliases: &[Binding]) -> Vec<Binding> {
-    let _ = (initialization, snapshot_hand_off, local_cursor);
+    let _ = (initialization, snapshot_hand_off, local_cursor, bulk_load);
     let bound_to = |alias: &str| {
         aliases
             .iter()
@@ -170,6 +194,18 @@ fn inherent_rows(aliases: &[Binding]) -> Vec<Binding> {
         ("SelectedSnapshot", "new"),
         ("SelectedLocalRead", "borrowing_traversal"),
         ("SelectedLocalTraversal", "next_decoded"),
+        ("SelectedBulkStore", "new"),
+        ("SelectedBulkStore", "create"),
+        ("SelectedBulkStore", "reopen"),
+        ("SelectedBulkStore", "owner"),
+        ("SelectedBulkStore", "writer"),
+        ("SelectedBulkStore", "check_parts"),
+        ("SelectedBulkStore", "made_files"),
+        ("SelectedBulkStore", "ingest"),
+        ("SelectedBulkStore", "verify"),
+        ("SelectedBulkStore", "drop_marker"),
+        ("SelectedBulkStore", "close"),
+        ("SelectedBulkStore", "release"),
     ]
     .into_iter()
     .map(|(alias, method)| (format!("{alias}::{method}"), bound_to(alias)))
@@ -263,7 +299,7 @@ fn backend_addition_map_matches_the_compiled_witnesses_for_the_active_selection(
 }
 
 #[test]
-fn backend_addition_map_is_closed_over_12_traits_9_aliases_and_6_inherent_rows() {
+fn backend_addition_map_is_closed_over_12_traits_10_aliases_and_18_inherent_rows() {
     let kinds: Vec<&str> = DOCUMENT
         .lines()
         .skip_while(|line| *line != "## Obligation map")
@@ -279,9 +315,9 @@ fn backend_addition_map_is_closed_over_12_traits_9_aliases_and_6_inherent_rows()
             count("inherent"),
             kinds.len()
         ),
-        (12, 9, 6, 27)
+        (12, 10, 18, 40)
     );
-    assert_eq!(witnessed().len(), 27);
+    assert_eq!(witnessed().len(), 40);
 }
 
 #[test]

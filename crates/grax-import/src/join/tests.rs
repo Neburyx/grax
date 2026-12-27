@@ -63,6 +63,7 @@ impl EndFiles for Files {
 
 /// Ranges of three edges, two entries to a chunk.
 const CUT: Cut = Cut {
+    edges: 20,
     edge_range: 3,
     buffer_bytes: 2 * ENTRY_BYTES,
 };
@@ -120,21 +121,30 @@ fn report(findings: Findings) -> Option<(u64, Vec<String>)> {
 #[test]
 fn ends_resolve_to_their_nodes_by_range_of_edges() {
     // The same text in two spaces is two ids.
-    let (files, findings) = joined(&[
-        (
-            &[(0, "a", 0), (0, "b", 1), (0, "unused", 2)],
-            &[(0, "b", 0), (0, "a", 1), (0, "a", 2), (0, "a", 6)],
-            &[(0, "a", 0), (0, "a", 1), (0, "b", 2), (0, "b", 6)],
-        ),
-        (
-            &[(1, "a", 3)],
-            &[(1, "a", 3), (1, "a", 4), (1, "a", 5)],
-            &[(1, "a", 3), (1, "a", 4), (1, "a", 5)],
-        ),
-    ]);
+    let nodes: Given = &[(0, "a", 0), (0, "b", 1), (0, "unused", 2), (1, "a", 3)];
+    let starts: Given = &[
+        (0, "b", 0),
+        (0, "a", 1),
+        (0, "a", 2),
+        (0, "a", 6),
+        (1, "a", 3),
+        (1, "a", 4),
+        (1, "a", 5),
+    ];
+    let ends: Given = &[
+        (0, "a", 0),
+        (0, "a", 1),
+        (0, "b", 2),
+        (0, "b", 6),
+        (1, "a", 3),
+        (1, "a", 4),
+        (1, "a", 5),
+    ];
+    let (files, findings) = joined(&[(nodes, starts, ends)]);
     assert!(report(findings).is_none());
+    let cut = Cut { edges: 7, ..CUT };
     let side = |side| {
-        let ranges = (0..3).map(|range| resolved(&files, side, range, CUT, 7, 4).unwrap());
+        let ranges = (0..3).map(|range| resolved(&files, side, range, cut, 4).unwrap());
         ranges.collect::<Vec<_>>().concat()
     };
     assert_eq!(side(Side::Start), [1, 0, 0, 3, 3, 3, 0]);
@@ -207,13 +217,19 @@ fn a_node_with_a_great_many_ends_takes_no_more_memory() {
     }
     const ENDS: u64 = 500_000;
     let counted = Mutex::new(Counted(0, 0));
-    let mut ends = Sorted {
-        records: (0..ENDS).map(|edge| record(0, "hub", edge)),
-        current: Default::default(),
-    };
     let cut = Cut {
+        edges: ENDS,
         edge_range: EDGE_RANGE,
         buffer_bytes: 1 << 10,
+    };
+    let chunk = (cut.buffer_bytes / ENTRY_BYTES) as u64;
+    let mut ends = Sorted {
+        records: (0..ENDS).map(|edge| {
+            // A full chunk has gone on before more is read.
+            assert!(edge - counted.lock().unwrap().0 < chunk, "{edge}");
+            record(0, "hub", edge)
+        }),
+        current: Default::default(),
     };
     let mut findings = Findings::new(1);
     let mut nodes = sorted(&[(0, "hub", 0)]);
@@ -226,6 +242,7 @@ fn a_node_with_a_great_many_ends_takes_no_more_memory() {
         &mut findings,
     )
     .unwrap();
+    drop(ends);
     let counted = counted.into_inner().unwrap();
     assert_eq!(counted.0, ENDS);
     assert!(counted.1 <= cut.buffer_bytes);
@@ -237,7 +254,8 @@ fn the_buffers_are_cut_from_the_memory_there_is() {
     let plan = |joins, bytes| Cut::plan(1_000_000_000, EDGE_RANGE, joins, bytes);
     for (joins, bytes) in [(1, 1 << 30), (8, 64 << 20), (16, 256 << 20)] {
         let cut = plan(joins, bytes).unwrap();
-        assert!(239 * joins * cut.buffer_bytes <= bytes, "{cut:?}");
+        let held = cut.buffer_bytes + size_of::<Vec<u8>>();
+        assert!(239 * joins * held <= bytes, "{cut:?}");
         assert_eq!(cut.buffer_bytes % ENTRY_BYTES, 0);
         assert!((MIN_CHUNK..=MAX_CHUNK).contains(&cut.buffer_bytes));
     }
@@ -245,6 +263,12 @@ fn the_buffers_are_cut_from_the_memory_there_is() {
     let error = plan(8, 1 << 20).unwrap_err().to_string();
     assert!(error.contains("have 1048576"), "{error}");
     assert!(Cut::plan(0, EDGE_RANGE, 8, 1 << 20).is_ok());
+    // What says where the buffers are counts too.
+    assert!(plan(1, 239 * MIN_CHUNK).is_err());
+    for width in [0, (1 << 32) + 1] {
+        assert!(Cut::plan(1, width, 1, 1 << 30).is_err(), "{width}");
+    }
+    assert!(Cut::plan(1, 1 << 32, 1, 1 << 30).is_ok());
 }
 
 #[test]
@@ -267,11 +291,26 @@ fn ends_that_are_not_complete_are_refused() {
     }
 }
 
+#[test]
+fn an_edge_id_the_import_does_not_have_is_refused() {
+    let cut = Cut { edges: 1, ..CUT };
+    for edge in [1, u64::MAX] {
+        let files = Files::default();
+        let mut findings = Findings::new(1);
+        let mut nodes = sorted(&[(0, "a", 0)]);
+        let mut ends = sorted(&[(0, "a", edge)]);
+        let joined = join(&mut nodes, &mut ends, Side::End, cut, &files, &mut findings);
+        let error = joined.unwrap_err().to_string();
+        assert!(error.contains("out of range"), "{error}");
+        assert!(files.0.lock().unwrap().is_empty());
+    }
+}
+
 /// The range of three edges and two nodes that `chunks` were kept for.
 fn check(chunks: &[Vec<u8>]) -> Result<Vec<u64>, LoadError> {
     let files = Files::default();
     for chunk in chunks {
         files.append(Side::End, 0, chunk).unwrap();
     }
-    resolved(&files, Side::End, 0, CUT, 3, 2)
+    resolved(&files, Side::End, 0, Cut { edges: 3, ..CUT }, 2)
 }

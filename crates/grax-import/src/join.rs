@@ -68,6 +68,8 @@ const MIN_CHUNK: usize = 340 * ENTRY_BYTES;
 /// How the resolved ends are cut.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Cut {
+    /// The edges of the import; their ids are the numbers below it.
+    pub(crate) edges: u64,
     pub(crate) edge_range: u64,
     /// What is buffered of one range before it is appended.
     pub(crate) buffer_bytes: usize,
@@ -75,22 +77,30 @@ pub(crate) struct Cut {
 
 impl Cut {
     /// The cut for `edges` edges when `joins` joins run at once and their buffers may take
-    /// `bytes` together. A join holds one buffer for each range of edge ids.
+    /// `bytes` together. A join holds, for each range of edge ids, a buffer and what says where
+    /// it is.
     pub(crate) fn plan(
         edges: u64,
         edge_range: u64,
         joins: usize,
         bytes: usize,
     ) -> Result<Self, LoadError> {
+        // A place in its range has four bytes.
+        if edge_range == 0 || edge_range > 1 << 32 {
+            return Err(damaged("a range of edge ids is from 1 to 2^32 wide"));
+        }
         let ranges = edges.div_ceil(edge_range).max(1);
         let buffers = u128::from(ranges) * joins.max(1) as u128;
-        let each = (bytes as u128 / buffers).min(MAX_CHUNK as u128) as usize;
+        let held = size_of::<Vec<u8>>();
+        let each = (bytes as u128 / buffers).saturating_sub(held as u128);
+        let each = each.min(MAX_CHUNK as u128) as usize;
         if each < MIN_CHUNK {
-            let needed = buffers * MIN_CHUNK as u128;
+            let needed = buffers * (MIN_CHUNK + held) as u128;
             let what = format!("the joins need {needed} bytes of memory and have {bytes}");
             return Err(LoadError::Sink(what.into()));
         }
         Ok(Self {
+            edges,
             edge_range,
             buffer_bytes: each - each % ENTRY_BYTES,
         })
@@ -198,14 +208,12 @@ pub(crate) fn join(
         duplicates: (side == Side::Start).then_some(&mut findings.duplicates),
     };
     node.advance()?;
-    let mut out = Buffers {
-        side,
-        cut,
-        files,
-        ranges: Vec::new(),
-    };
+    let mut out = Buffers::new(side, cut, files)?;
     while let Some((key, payload)) = ends.next().map_err(LoadError::Sink)? {
         let edge = id_of(payload)?;
+        if edge >= cut.edges {
+            return Err(damaged("an edge id out of range"));
+        }
         while node.live && node.key.as_slice() < key {
             node.advance()?;
         }
@@ -297,21 +305,29 @@ struct Buffers<'a> {
     side: Side,
     cut: Cut,
     files: &'a dyn EndFiles,
-    /// By range; empty until the range has an entry.
+    /// One for each range; empty until the range has an entry.
     ranges: Vec<Vec<u8>>,
 }
 
-impl Buffers<'_> {
+impl<'a> Buffers<'a> {
+    fn new(side: Side, cut: Cut, files: &'a dyn EndFiles) -> Result<Self, LoadError> {
+        let count = usize::try_from(cut.edges.div_ceil(cut.edge_range));
+        let count = count.map_err(|_| damaged("too many ranges of edge ids"))?;
+        Ok(Self {
+            side,
+            cut,
+            files,
+            ranges: std::iter::repeat_with(Vec::new).take(count).collect(),
+        })
+    }
+
+    /// `edge` is below the number of edges.
     fn push(&mut self, edge: u64, node: u64) -> Result<(), LoadError> {
         let range = edge / self.cut.edge_range;
-        let at = usize::try_from(range).map_err(|_| damaged("an edge id out of range"))?;
-        if at >= self.ranges.len() {
-            self.ranges.resize_with(at + 1, Vec::new);
-        }
-        let buffer = &mut self.ranges[at];
+        let buffer = &mut self.ranges[range as usize];
         // All at once, so that it never takes more than was planned.
         buffer.reserve_exact(self.cut.buffer_bytes.saturating_sub(buffer.len()));
-        // Less than the range, which is far below 2^32.
+        // Below the width of a range, so within 32 bits.
         let offset = (edge % self.cut.edge_range) as u32;
         buffer.extend_from_slice(&offset.to_le_bytes());
         buffer.extend_from_slice(&node.to_le_bytes());
@@ -335,19 +351,18 @@ impl Buffers<'_> {
 }
 
 /// The nodes at one side of the edges of `range`, by their place in it, from what the joins
-/// kept. Refused unless every one of the `edges` of the import that fall in it came once, with
-/// one of the `nodes`.
+/// kept. Refused unless every edge of the import that falls in it came once, with one of the
+/// `nodes`.
 pub(crate) fn resolved(
     files: &dyn EndFiles,
     side: Side,
     range: u64,
     cut: Cut,
-    edges: u64,
     nodes: u64,
 ) -> Result<Vec<u64>, LoadError> {
     const NONE: u64 = u64::MAX;
     let start = range.saturating_mul(cut.edge_range);
-    let count = edges.saturating_sub(start).min(cut.edge_range);
+    let count = cut.edges.saturating_sub(start).min(cut.edge_range);
     let mut ends = vec![NONE; count as usize];
     let mut left = count;
     let mut take = |chunk: &[u8]| -> Result<(), SinkError> {

@@ -71,6 +71,11 @@ fn source(scratch: &Scratch) -> (Rows, BulkCounters) {
             .create_edge(pair[0], pair[1], RelTypeId(0), props(1))
             .unwrap();
     }
+    for _ in 0..2 {
+        database
+            .create_edge(nodes[0], nodes[0], RelTypeId(0), props(1))
+            .unwrap();
+    }
     drop(database);
     let rows = Database::closed_store_rows_for_test(&path).unwrap();
     let counter = |name: &str| {
@@ -754,12 +759,38 @@ fn families_that_disagree_stop_the_load() {
     let row = |name: &'static str, key: Vec<u8>, value: Vec<u8>| -> Change {
         Box::new(move |rows| family(rows, name).push((key.clone(), value.clone())))
     };
+    // Node records as stored: labels, then a count of properties and each key, kind and value.
+    let node = |record: &[u8]| value("nodes", record.to_vec());
+    let repeated = "a record with a repeated key or a null property";
     let changes: Vec<(Change, &str)> = vec![
+        (node(&[1, 0, 2, 0, 2, 0, 0, 2, 0]), repeated),
+        (node(&[1, 0, 1, 0, 0]), repeated),
+        (node(&[1, 0, 1, 9, 2, 0]), "a node outside the totals"),
+        (node(&[2, 0, 0, 0]), "a node record"),
+        // One name that is not text, the same in both directions.
+        (
+            Box::new(|rows| {
+                family(rows, "label_fwd")[1].0 = vec![0xff];
+                family(rows, "label_rev")[1].1 = vec![0xff];
+            }),
+            "a name",
+        ),
+        // One self-loop of two is not counted.
+        (value("self_loop_degree", number(1)), "self-loop counts"),
+        // A relationship counted at another node, with as many in all.
+        (
+            Box::new(move |rows| {
+                let degrees = family(rows, "degree");
+                degrees[0].1 = number(2);
+                degrees.last_mut().unwrap().1 = number(2);
+            }),
+            "degrees",
+        ),
         (value("out_adj", number(5)), "outgoing adjacency"),
         (value("in_adj", number(5)), "incoming adjacency"),
         // Another type, another node: the keys keep their order.
         (
-            Box::new(|rows| family(rows, "out_pair")[0].0[19] = 1),
+            Box::new(|rows| family(rows, "out_pair").last_mut().unwrap().0[19] = 1),
             "pairs",
         ),
         (
@@ -774,7 +805,7 @@ fn families_that_disagree_stop_the_load() {
         (value("degree", number(2)), "degrees"),
         (value("degree", number(0)), "a count of zero"),
         (
-            row("self_loop_degree", t::k_node_ty(0, 0).to_vec(), number(1)),
+            row("self_loop_degree", t::k_node_ty(1, 0).to_vec(), number(1)),
             "self-loop counts",
         ),
         (value("label_rev", b"z".to_vec()), "label names"),

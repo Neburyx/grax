@@ -1,6 +1,6 @@
 //! What the families of a loaded database must agree on, checked from the rows as they are read
 //! back. Each agreement is a keyed sum over both sides, added on one and taken off the other, so
-//! the memory used does not grow with the graph. Sums that come to nothing show that the two sides
+//! the memory used grows with the number of parts and reading threads, not with the graph. Sums that come to nothing show that the two sides
 //! hold the same rows only with high probability, and nothing about whether those rows are right.
 
 use std::collections::hash_map::RandomState;
@@ -14,7 +14,7 @@ use crate::kv::{
     family::CfId,
     lifecycle::{DatabaseLifecycle, SelectedDatabaseLifecycle},
 };
-use crate::record::{decode, EdgeRecord, NodeRecord};
+use crate::record::{probe_edge, probe_node, PropFacts};
 use crate::tables::{self as t, k_degree, k_label, k_node_ty, k_out, k_pair};
 use crate::StorageError;
 
@@ -127,31 +127,33 @@ impl Check {
             }
             CfId::Nodes => {
                 let id = number(family.descriptor().key, key)?;
-                let record: NodeRecord = decode(value).map_err(|_| "a node record")?;
                 let counters = &self.counters;
-                let sorted = record.labels.windows(2).all(|w| w[0].get() < w[1].get());
-                let known = record.labels.iter().map(|l| u64::from(l.get()));
-                if id >= counters.node_count
-                    || !sorted
-                    || !known.into_iter().all(|l| l < counters.next_label)
-                    || !(record.props.keys()).all(|k| u64::from(k.get()) < counters.next_propkey)
-                {
-                    return Err("a node outside the totals");
-                }
-                for label in &record.labels {
+                let (mut previous, mut ascending, mut known) = (None, true, true);
+                let props = probe_node(value, |label| {
+                    ascending &= previous.is_none_or(|previous| previous < label.get());
+                    previous = Some(label.get());
+                    known &= u64::from(label.get()) < counters.next_label;
                     add(tally, Sum::LabelIndex, &k_label(label.get(), id), &[]);
                     add(tally, Sum::LabelCounts, &label.get().to_be_bytes(), &[]);
+                })
+                .map_err(|_| "a node record")?;
+                if !ascending {
+                    return Err("a node record");
+                }
+                if id >= counters.node_count || !known || !self.sound(props)? {
+                    return Err("a node outside the totals");
                 }
             }
             CfId::Edges => {
                 let id = number(family.descriptor().key, key)?;
-                let record: EdgeRecord = decode(value).map_err(|_| "an edge record")?;
+                let (src, dst, ty, props) = probe_edge(value).map_err(|_| "an edge record")?;
                 let counters = &self.counters;
-                let (src, dst, ty) = (record.src.get(), record.dst.get(), record.ty.get());
+                let (src, dst, ty) = (src.get(), dst.get(), ty.get());
+                let known = self.sound(props)?;
                 if id >= counters.edge_count
                     || src.max(dst) >= counters.node_count
                     || u64::from(ty) >= counters.next_reltype
-                    || !(record.props.keys()).all(|k| u64::from(k.get()) < counters.next_propkey)
+                    || !known
                 {
                     return Err("an edge outside the totals");
                 }
@@ -165,20 +167,32 @@ impl Check {
             }
             // A name row and its reverse are one row with the sides swapped.
             CfId::LabelFwd => {
+                name(family.descriptor().key, key)?;
                 self.known(family, value, self.counters.next_label)?;
                 add(tally, Sum::LabelNames, key, value);
             }
             CfId::ReltypeFwd => {
+                name(family.descriptor().key, key)?;
                 self.known(family, value, self.counters.next_reltype)?;
                 add(tally, Sum::ReltypeNames, key, value);
             }
             CfId::PropkeyFwd => {
+                name(family.descriptor().key, key)?;
                 self.known(family, value, self.counters.next_propkey)?;
                 add(tally, Sum::PropkeyNames, key, value);
             }
-            CfId::LabelRev => take(tally, Sum::LabelNames, 1, value, key),
-            CfId::ReltypeRev => take(tally, Sum::ReltypeNames, 1, value, key),
-            CfId::PropkeyRev => take(tally, Sum::PropkeyNames, 1, value, key),
+            CfId::LabelRev => {
+                name(family.descriptor().value, value)?;
+                take(tally, Sum::LabelNames, 1, value, key);
+            }
+            CfId::ReltypeRev => {
+                name(family.descriptor().value, value)?;
+                take(tally, Sum::ReltypeNames, 1, value, key);
+            }
+            CfId::PropkeyRev => {
+                name(family.descriptor().value, value)?;
+                take(tally, Sum::PropkeyNames, 1, value, key);
+            }
             CfId::OutAdj | CfId::InAdj => {
                 let key_of: &[u8; 20] = key.try_into().map_err(|_| "an adjacency key")?;
                 let node = key_of.first_chunk().map(|node| u64::from_be_bytes(*node));
@@ -223,6 +237,15 @@ impl Check {
             | CfId::StatIndexValueCount => return Err("an index row"),
         }
         Ok(())
+    }
+
+    /// Refuses a property map no write makes; false if a key is outside the totals.
+    fn sound(&self, props: PropFacts) -> Result<bool, &'static str> {
+        if !props.ordered || props.null {
+            return Err("a record with a repeated key or a null property");
+        }
+        let count = self.counters.next_propkey;
+        Ok(props.max_key.is_none_or(|key| u64::from(key.get()) < count))
     }
 
     fn known(&self, family: CfId, id: &[u8], count: u64) -> Result<(), &'static str> {
@@ -310,6 +333,11 @@ impl Check {
         rows.sort();
         rows
     }
+}
+
+/// A name is text.
+fn name(codec: Codec, bytes: &[u8]) -> Result<(), &'static str> {
+    codec.decode(bytes).map(drop).map_err(|_| "a name")
 }
 
 /// A `u32` or `u64` read back through its codec.

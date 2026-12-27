@@ -5,10 +5,12 @@ use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rocksdb::{IngestExternalFileOptions, IteratorMode, Options, ReadOptions, SstFileWriter};
+use rocksdb::{
+    DBRawIteratorWithThreadMode, IngestExternalFileOptions, Options, ReadOptions, SstFileWriter,
+};
 
 use super::{
     bound_family,
@@ -149,22 +151,28 @@ fn hash_row(digest: &mut DefaultHasher, key: &[u8], value: &[u8]) {
     }
 }
 
-/// The count and digest of the next `limit` rows.
-fn digest_rows<K: AsRef<[u8]>, V: AsRef<[u8]>>(
-    mut rows: impl Iterator<Item = Result<(K, V), rocksdb::Error>>,
+/// The count and digest of the first `limit` rows, read where the engine holds them.
+fn digest_rows<D: rocksdb::DBAccess>(
+    rows: &mut DBRawIteratorWithThreadMode<'_, D>,
     limit: u64,
     latch: &WriteLatch,
     each: &mut dyn FnMut(&[u8], &[u8]),
 ) -> Result<(u64, u64), StorageError> {
     let mut digest = DefaultHasher::new();
     let mut count = 0;
+    rows.seek_to_first();
     while count < limit {
-        let Some(row) = rows.next() else { break };
-        let (key, value) = row.map_err(|error| latch.engine_status(&error, Site::Read))?;
-        hash_row(&mut digest, key.as_ref(), value.as_ref());
-        each(key.as_ref(), value.as_ref());
+        let Some((key, value)) = rows.item() else {
+            break;
+        };
+        hash_row(&mut digest, key, value);
+        each(key, value);
         count += 1;
+        rows.next();
     }
+    // An iterator that failed looks like one that has ended.
+    rows.status()
+        .map_err(|error| latch.engine_status(&error, Site::Read))?;
     Ok((count, digest.finish()))
 }
 
@@ -247,14 +255,69 @@ fn verify_stretch(
     if let Some(to) = &stretch.to {
         options.set_iterate_upper_bound(to.clone());
     }
-    let rows = owner
-        .inner
-        .iterator_cf_opt(&handle, options, IteratorMode::Start);
-    let seen = digest_rows(rows, u64::MAX, &owner.latch, row)?;
+    let mut rows = owner.inner.raw_iterator_cf_opt(&handle, options);
+    let seen = digest_rows(&mut rows, u64::MAX, &owner.latch, row)?;
     if stretch.written.is_some_and(|written| written != seen) {
         return Err(mismatch(stretch.family.descriptor().name));
     }
     Ok(())
+}
+
+/// Ends the handing out of jobs when the thread that holds it panics.
+struct StopOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Hands `jobs` out to up to `threads` threads, until they are gone or one has failed, and returns
+/// what each thread made of its own. Every thread has ended on return. A panic of any of them
+/// comes before an error.
+fn spread<J: Send + Sync + 'static, T: Default + Send + 'static>(
+    jobs: Vec<J>,
+    threads: usize,
+    work: impl Fn(&J, &mut T) -> Result<(), StorageError> + Send + Sync + 'static,
+) -> std::thread::Result<Result<Vec<T>, StorageError>> {
+    let threads = threads.min(jobs.len());
+    let shared = Arc::new((jobs, AtomicUsize::new(0), AtomicBool::new(false), work));
+    let mut started = Vec::with_capacity(threads);
+    let mut unstarted = None;
+    for _ in 0..threads {
+        let held = Arc::clone(&shared);
+        let run = move || -> Result<T, StorageError> {
+            let (jobs, next, stop, work) = &*held;
+            let _stop = StopOnPanic(stop);
+            let mut made = T::default();
+            while !stop.load(Ordering::Relaxed) {
+                let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                    break;
+                };
+                work(job, &mut made).inspect_err(|_| stop.store(true, Ordering::Relaxed))?;
+            }
+            Ok(made)
+        };
+        match std::thread::Builder::new()
+            .name("grax-bulk-verify".to_owned())
+            .spawn(run)
+        {
+            Ok(thread) => started.push(thread),
+            Err(error) => {
+                shared.2.store(true, Ordering::Relaxed);
+                unstarted = Some(StorageError::Io(format!("a verifying thread: {error}")));
+                break;
+            }
+        }
+    }
+    let ended: Vec<_> = started.into_iter().map(|thread| thread.join()).collect();
+    let ended: std::thread::Result<Vec<_>> = ended.into_iter().collect();
+    ended.map(|ended| match unstarted {
+        Some(error) => Err(error),
+        None => ended.into_iter().collect(),
+    })
 }
 
 /// The store being loaded: the engine handle while it is open, and what every open of it shares.
@@ -470,7 +533,7 @@ impl RocksBulkStore {
         let marker = db
             .cf_handle(UNFINISHED_FAMILY)
             .ok_or_else(|| mismatch(UNFINISHED_FAMILY))?;
-        let mut marked = db.iterator_cf(&marker, IteratorMode::Start);
+        let mut marked = db.raw_iterator_cf(&marker);
         let unused_empty = default_family_is_empty(db)
             .map_err(|error| owner.latch.engine_status(&error, Site::Read))?;
         if !unused_empty || digest_rows(&mut marked, 1, &owner.latch, &mut |_, _| {})?.0 != 0 {
@@ -496,46 +559,20 @@ impl RocksBulkStore {
         stretches: Vec<Stretch>,
         row: impl Fn(CfId, &mut T, &[u8], &[u8]) + Send + Sync + 'static,
     ) -> Result<Vec<T>, StorageError> {
-        self.owner()?;
+        let owner = self
+            .owner
+            .take()
+            .ok_or_else(|| StorageError::Io("the loaded store is not open".to_owned()))?;
+        let owner = Arc::new(owner);
+        let held = Arc::clone(&owner);
         let threads = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
-        let threads = threads.min(stretches.len());
-        let owner = Arc::new(self.owner.take());
-        let shared = Arc::new((stretches, AtomicUsize::new(0), row));
-        let mut started = Vec::with_capacity(threads);
-        let mut unstarted = None;
-        for _ in 0..threads {
-            let (owner, shared) = (Arc::clone(&owner), Arc::clone(&shared));
-            let read = move || -> Result<T, StorageError> {
-                let (stretches, next, row) = &*shared;
-                let mut tally = T::default();
-                let Some(owner) = owner.as_ref() else {
-                    return Ok(tally);
-                };
-                while let Some(stretch) = stretches.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    verify_stretch(owner, stretch, &mut |key, value| {
-                        row(stretch.family, &mut tally, key, value)
-                    })?;
-                }
-                Ok(tally)
-            };
-            match std::thread::Builder::new()
-                .name("grax-bulk-verify".to_owned())
-                .spawn(read)
-            {
-                Ok(thread) => started.push(thread),
-                Err(error) => {
-                    unstarted = Some(StorageError::Io(format!("a verifying thread: {error}")));
-                    break;
-                }
-            }
-        }
-        let ended: Vec<_> = started.into_iter().map(|thread| thread.join()).collect();
-        self.owner = Arc::into_inner(owner).flatten();
-        let tallies = ended
-            .into_iter()
-            .map(|ended| ended.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
-            .collect::<Result<Vec<T>, StorageError>>();
-        unstarted.map_or(tallies, Err)
+        let ended = spread(stretches, threads, move |stretch, tally: &mut T| {
+            verify_stretch(&held, stretch, &mut |key, value| {
+                row(stretch.family, tally, key, value)
+            })
+        });
+        self.owner = Arc::into_inner(owner);
+        ended.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 
     /// Drops the marker, which makes the store one a normal open takes. An error does not mean
@@ -575,5 +612,43 @@ impl RocksBulkStore {
     /// Releases the engine without a flush, for a load that is given up.
     pub(crate) fn release(&mut self) {
         self.owner = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Barrier;
+
+    use super::*;
+
+    fn failed() -> StorageError {
+        StorageError::Io("a job".to_owned())
+    }
+
+    #[test]
+    fn no_job_is_handed_out_after_a_failure() {
+        let done = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&done);
+        let ended = spread((0..1000).collect(), 4, move |&job: &u32, _: &mut ()| {
+            count.fetch_add(1, Ordering::Relaxed);
+            if job == 0 {
+                return Err(failed());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            Ok(())
+        });
+        assert!(ended.unwrap().is_err());
+        assert!(done.load(Ordering::Relaxed) < 1000);
+    }
+
+    #[test]
+    fn a_panic_comes_before_an_error() {
+        let both = Barrier::new(2);
+        let ended = spread(vec![0, 1], 2, move |&job: &u32, _: &mut ()| {
+            both.wait();
+            assert!(job == 0, "a panic");
+            Err(failed())
+        });
+        assert!(ended.is_err());
     }
 }

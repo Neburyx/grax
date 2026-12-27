@@ -385,12 +385,19 @@ mod tests {
 
     #[test]
     fn a_server_that_never_serves_is_ended_at_the_bound() {
-        let bound = Duration::from_millis(300);
-        let started = Instant::now();
-        let said = failure("hangs", "echo waiting >&2; exec sleep 30", bound);
-        assert!(said.contains("did not serve within"), "{said}");
-        assert!(said.contains("waiting"), "{said}");
-        assert!(started.elapsed() < Duration::from_secs(20));
+        // How long a script takes to start is not known, so the bound grows until it has spoken.
+        let mut bound = Duration::from_millis(300);
+        loop {
+            let started = Instant::now();
+            let said = failure("hangs", "echo waiting >&2; exec sleep 30", bound);
+            assert!(said.contains("did not serve within"), "{said}");
+            assert!(started.elapsed() < Duration::from_secs(20));
+            if said.contains("waiting") {
+                break;
+            }
+            bound *= 2;
+            assert!(bound < Duration::from_secs(20), "{said}");
+        }
     }
 
     #[test]

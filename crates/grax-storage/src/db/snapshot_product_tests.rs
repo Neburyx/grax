@@ -3274,6 +3274,93 @@ fn a_shared_iterator_reports_a_failed_read_and_is_let_go_with_its_share() {
 }
 
 #[test]
+fn a_share_used_for_both_directions_gives_each_its_own_rows() {
+    let owned = owned_db("shared-directions", WriteLimits::default());
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    let writing = db.begin_write().unwrap();
+    let [seven, eight, nine] = [(); 3].map(|()| {
+        let props = PropMap::new();
+        writing.create_node(vec![], props).unwrap()
+    });
+    let ty = RelTypeId(0);
+    let out = writing
+        .create_edge(seven, eight, ty, PropMap::new())
+        .unwrap();
+    let inc = writing
+        .create_edge(nine, seven, ty, PropMap::new())
+        .unwrap();
+    writing.commit().unwrap();
+    let view = db.snapshot_read().unwrap();
+    let mut share = AdjShare::default();
+    let mut rows = |outgoing| -> Rows {
+        let cursor = view.shared_cursor(&mut share, outgoing, seven.0, None, None);
+        cursor.unwrap().collect::<Result<_, _>>().unwrap()
+    };
+    let (out, inc) = ([(out.0, eight.0, ty.0)], [(inc.0, nine.0, ty.0)]);
+    for outgoing in [true, true, false, false, true, false] {
+        assert_eq!(rows(outgoing), if outgoing { out } else { inc });
+    }
+}
+
+#[test]
+fn a_source_left_part_read_or_at_the_end_of_the_family_is_read_again_in_full() {
+    let owned = owned_db("shared-again", WriteLimits::default());
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    // The last node: its rows are the last of the family.
+    let (node, edges) = sources(db, &[0, 3]).pop().unwrap();
+    let view = db.snapshot_read().unwrap();
+    // Types alternate, so by key: edges 0 and 2 of type 0, then edge 1 of type 1.
+    let all = [edges[0], edges[2], edges[1]].map(|edge| edge.0);
+    let typed = |ty| own_rows(&view, node, Some(ty));
+    for read in 0..=4 {
+        let mut share = AdjShare::default();
+        // The first source reads through its own iterator: warm the share.
+        shared_rows(&view, &mut share, node, None);
+        for ty in [None, Some(0), Some(1)] {
+            // Dropped before a row, on each row, and after it ran off the family's end.
+            let mut left = view
+                .shared_cursor(&mut share, true, node.0, None, None)
+                .unwrap();
+            for _ in 0..read {
+                left.next();
+            }
+            drop(left);
+            if let Some(ty) = ty {
+                let found = shared_rows(&view, &mut share, node, Some(ty));
+                assert_eq!(found, typed(ty), "after {read} rows, type {ty}");
+            }
+            let found = shared_rows(&view, &mut share, node, None);
+            let found: Vec<u64> = found.iter().map(|row| row.0).collect();
+            assert_eq!(found, all, "after {read} rows, then {ty:?}");
+        }
+    }
+}
+
+#[test]
+fn a_kept_iterator_counts_among_the_open_snapshots() {
+    let limits = WriteLimits {
+        max_open_read_txns: 1,
+        ..WriteLimits::default()
+    };
+    let owned = owned_db("shared-counted", limits);
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    let made = sources(db, &[2, 2]);
+    let view = db.snapshot_read().unwrap();
+    let mut share = AdjShare::default();
+    for (node, _) in &made {
+        shared_rows(&view, &mut share, *node, None);
+    }
+    drop(view);
+    let refused = db.snapshot_read().err();
+    assert!(refused.is_some(), "the kept iterator holds the one place");
+    drop(share);
+    assert!(db.snapshot_read().is_ok());
+}
+
+#[test]
 fn ascending_node_reads_go_through_one_iterator_which_is_let_go() {
     use rocksdb::perf::{set_perf_stats, PerfContext, PerfMetric, PerfStatsLevel};
     let owned = owned_db("ascending-reads", WriteLimits::default());

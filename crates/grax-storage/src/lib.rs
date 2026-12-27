@@ -1025,8 +1025,9 @@ impl TopologyReadProduct for SnapshotRead {
         ty: Option<u32>,
         governor: Option<&MemoryGovernor>,
     ) -> Result<AdjCursor, StorageError> {
-        // For the iterator kept between sources; each cursor charges itself besides.
-        if share.charge.is_none() {
+        // For the iterator kept between sources, which the second source opens; each cursor
+        // charges itself besides.
+        if share.charge.is_none() && share.iterator.used() {
             share.charge = reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?;
         }
         let charge = reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?;

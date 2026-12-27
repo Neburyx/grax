@@ -357,9 +357,12 @@ impl<R: Clone + Send + 'static> RocksSnapshot<R> {
         let unbounded = TraversalBounds::UNBOUNDED;
         let mut scan = Scan::new(family, unbounded, Arc::clone(handle.latch()))?;
         scan.skip_limit = SKIPPED;
-        let shared = match share.take().filter(|shared| shared.iter.reads(handle)) {
+        let shared = match share.take(family, handle) {
             Some(shared) => shared,
-            None => Shared::new(LeasedIter::open(handle, family, &mut scan)?),
+            None => {
+                let iter = LeasedIter::open(handle, family, &mut scan)?;
+                Shared::new(iter, family, self.retention())
+            }
         };
         Ok(RocksTraversal {
             iter: None,

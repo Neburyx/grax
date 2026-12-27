@@ -3,11 +3,15 @@
 //!
 //! It has no upper bound, so the engine could walk any distance over removed records to find
 //! what follows a source's last row. [`SKIPPED`] bounds that: past it the engine gives up, and
-//! the source is read on through a bounded iterator of its own.
+//! the source is read on through a bounded iterator of its own. The limit counts removed and
+//! overwritten keys only, not the work behind a range deletion or a merge chain; the adjacency
+//! families have neither.
 
+use std::any::Any;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::lease::LeasedIter;
+use super::lease::{LeasedIter, RocksSnapshotHandle};
+use crate::kv::family::CfId;
 
 /// Removed records one move of the shared iterator passes over before the engine gives up.
 pub(super) const SKIPPED: u64 = 128;
@@ -46,8 +50,15 @@ impl Share {
         state.sources > 1
     }
 
-    pub(super) fn take(&self) -> Option<Shared> {
-        self.state().idle.take()
+    /// Whether a source has been here before, so that the next one may open the iterator.
+    pub(crate) fn used(&self) -> bool {
+        self.state().sources > 0
+    }
+
+    /// The idle iterator, if it reads `family` at `handle`'s snapshot. Any other is dropped.
+    pub(super) fn take(&self, family: CfId, handle: &RocksSnapshotHandle) -> Option<Shared> {
+        let idle = self.state().idle.take();
+        idle.filter(|shared| shared.family == family && shared.iter.reads(handle))
     }
 
     pub(super) fn give_back(&self, shared: Shared) {
@@ -64,14 +75,20 @@ impl Share {
 /// The iterator and how far it is known to be: no key lies from `floor` up to the one it is on.
 pub(super) struct Shared {
     pub(super) iter: LeasedIter,
+    family: CfId,
     floor: Vec<u8>,
+    /// Holds the snapshot's place among the open ones for as long as `iter` pins it; after
+    /// `iter`, so dropped after it.
+    _retention: Box<dyn Any + Send>,
 }
 
 impl Shared {
-    pub(super) fn new(iter: LeasedIter) -> Self {
+    pub(super) fn new(iter: LeasedIter, family: CfId, retention: impl Any + Send) -> Self {
         Self {
             iter,
+            family,
             floor: Vec::new(),
+            _retention: Box::new(retention),
         }
     }
 

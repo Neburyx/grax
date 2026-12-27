@@ -55,7 +55,9 @@ use crate::bind::{
     BoundRemoveClause, BoundRemoveItem, BoundSetClause, BoundSetItem, BoundValueAnchorSource,
     NodeBinding, Slot,
 };
-use crate::eval::{eval, eval_predicate, pred_eq_cell, property_of, EvalCtx};
+use crate::eval::{
+    eval, eval_predicate, pred_eq_cell, property_of, read_edge_prop, read_node_prop, EvalCtx,
+};
 use crate::explain::render_plan_with_caps;
 use crate::logical::AggregateItem;
 use crate::optimize::{SeekAtom, SeekSource, ValueSource};
@@ -67,6 +69,7 @@ use crate::physical::{
 use crate::profile::{annotate, ProfileOutcome};
 use crate::querylog::{log_query, QueryLogCtx};
 use crate::statement::{OrderItem, ReturnItem};
+use crate::statement_catalog::StatementCatalog;
 use crate::stored_count::{skipped_operators, stored_total, Total};
 
 /// The tabular result of a read query: one column name per `RETURN` item, plus the produced rows
@@ -269,12 +272,9 @@ fn correlated_value<R: QueryReadProduct>(
                 return Ok(None);
             };
             match property {
-                BoundPropKey::Known(property) => {
-                    let snapshot = view
-                        .node(*node, db)?
-                        .ok_or(TraverseError::DanglingNode(*node))?;
-                    snapshot.props.get(property).cloned()
-                }
+                BoundPropKey::Known(property) => view
+                    .node_property(*node, *property)?
+                    .ok_or(TraverseError::DanglingNode(*node))?,
                 BoundPropKey::Unknown(name) => match property_of(cell, name, view, db, writing)? {
                     grax_traverse::EvalCell::Value(value) => Some(value),
                     _ => None,
@@ -1090,6 +1090,7 @@ where
     // `params` at most once for this whole execution -- never once per compile (`ParamCache`'s own
     // doc).
     let param_cache = ParamCache::default();
+    let names = StatementCatalog::new(catalog, writes(physical));
 
     let n_ops = {
         let dummy = NoProfile;
@@ -1098,7 +1099,7 @@ where
             scopes,
             read,
             topology,
-            catalog,
+            &names,
             params,
             &param_cache,
             db,
@@ -1122,7 +1123,7 @@ where
         scopes,
         read,
         topology,
-        catalog,
+        &names,
         params,
         &param_cache,
         db,
@@ -2067,7 +2068,7 @@ where
         rel_count: 0,
         incoming: None,
         writes: Vec::new(),
-        writing: query.segments.iter().any(plan_writes),
+        writing: writes(physical),
         cur_scope: &EMPTY_SCOPE,
         next_scope: None,
         sorted_items: Vec::new(),
@@ -2305,12 +2306,13 @@ where
     // One compile per call, so a call-local cache is sufficient here (see `ParamCache`'s own doc —
     // cross-compile sharing only matters for `execute_profile_inner`'s two independent compiles).
     let param_cache = ParamCache::default();
+    let names = StatementCatalog::new(catalog, writes(physical));
     let compiled = compile_query_product(
         physical,
         scopes,
         read,
         topology,
-        catalog,
+        &names,
         params,
         &param_cache,
         db,
@@ -2460,12 +2462,13 @@ where
     // takes `compile_query`'s typed deferral without mutation. One
     // compile per call, so a call-local cache is sufficient (see `ParamCache`'s own doc).
     let param_cache = ParamCache::default();
+    let names = StatementCatalog::new(catalog, writes(physical));
     let compiled = compile_query_product(
         physical,
         scopes,
         read,
         topology,
-        catalog,
+        &names,
         params,
         &param_cache,
         db,
@@ -3805,8 +3808,7 @@ where
                     }
                     Check::NodeProp { slot, prop, value } => {
                         let id = frame.node_at(*slot)?;
-                        let snap = view.node(id, db)?.ok_or(TraverseError::DanglingNode(id))?;
-                        let actual = snap.props.get(prop).cloned().unwrap_or(Value::Null);
+                        let actual = read_node_prop(id, *prop, view)?;
                         prop_matches(&actual, value, frame, &ectx)?
                     }
                     Check::EdgeProp { slot, prop, value } => {
@@ -3814,10 +3816,7 @@ where
                             .get(*slot)
                             .as_edge()
                             .ok_or(TraverseError::SlotNotNode(*slot))?;
-                        let snap = view
-                            .edge(eid, db)?
-                            .ok_or(TraverseError::DanglingEdge(eid))?;
-                        let actual = snap.props.get(prop).cloned().unwrap_or(Value::Null);
+                        let actual = read_edge_prop(eid, *prop, view)?;
                         prop_matches(&actual, value, frame, &ectx)?
                     }
                     Check::Where { expr } => eval_predicate(expr, frame, &ectx)? == Trilean::True,
@@ -4748,6 +4747,14 @@ fn keys_sorting_by_an_item(input: &PhysicalPlan, keys: &[OrderItem]) -> Vec<Expr
         })
         .map(|key| key.expr.clone())
         .collect()
+}
+
+/// Whether the statement has a write clause.
+fn writes(physical: &PhysicalParsedStatement) -> bool {
+    match &physical.statement {
+        PhysicalStatement::Query(query) => query.segments.iter().any(plan_writes),
+        PhysicalStatement::CreateIndex(_) | PhysicalStatement::DropIndex(_) => false,
+    }
 }
 
 /// Whether `plan` has a write clause.

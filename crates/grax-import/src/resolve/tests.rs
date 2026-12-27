@@ -97,6 +97,7 @@ fn run(
         threads,
         folder: &scratch.0.join(format!("runs-{name}")),
         cancel: &CancellationToken::new(),
+        edge_range: EDGE_RANGE,
         at_join: None,
     };
     resolve(&load, nodes, relationships, &spaces, &[], &settings)
@@ -263,6 +264,7 @@ fn an_import_cancelled_at_work_says_so_and_leaves_no_folder() {
             threads: 3,
             folder: &folder,
             cancel: &cancel,
+            edge_range: EDGE_RANGE,
             at_join: (at == "joins").then_some(at_join),
         };
         let error = resolve(
@@ -290,6 +292,10 @@ fn the_memory_is_planned_within_what_there_is() {
     ] {
         let plan = Plan::new(memory, threads, piece, 3).unwrap();
         assert!(plan.bytes() <= memory, "{plan:?}");
+        assert!(
+            plan.stage_bytes >= edge_thread_bytes(EDGE_RANGE),
+            "{plan:?}"
+        );
         assert!((1..=threads).contains(&plan.threads));
         assert!(plan.writers.all().iter().all(|w| WRITER.contains(w)));
         // Threads are given up before writers are made small.
@@ -338,6 +344,7 @@ fn too_many_relationships_for_the_joins_say_what_memory_would_do() {
         threads: 8,
         folder: std::path::Path::new("unused"),
         cancel: &cancel,
+        edge_range: EDGE_RANGE,
         at_join: None,
     };
     let plan = Plan::new(settings.memory, settings.threads, 4 << 20, 1).unwrap();

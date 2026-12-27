@@ -35,6 +35,9 @@ const LABEL_RECORD: usize = 12;
 const INDEX_RECORD: usize = 8 + MAX_INDEX_KEY_BYTES + 8;
 const SEGMENT_RECORD: usize = SEGMENT_KEY + SEGMENT_HEADER + SEGMENT_BYTES;
 const RESOLVED_RECORD: usize = CHUNK_KEY + MAX_CHUNK;
+/// A node, a type and an edge.
+const ADJACENCY_KEY: usize = 20;
+const ADJACENCY_RECORD: usize = ADJACENCY_KEY + 8;
 
 /// A number for each sort of an import.
 #[derive(Debug, Clone, Copy)]
@@ -425,6 +428,82 @@ fn part<'a>(records: &'a mut Merge<'_>, edge: u64, part: u16) -> Result<&'a [u8]
 
 fn broken(what: &'static str) -> LoadError {
     LoadError::Sink(what.into())
+}
+
+/// The sorts that bring the edges of each node together: `out` by its source, `into` by its
+/// destination. Each record is a node, a type and an edge, with the node at the other end.
+pub(crate) struct AdjacencySorts {
+    out: Sorter,
+    into: Sorter,
+}
+
+/// One thread's part of [`AdjacencySorts`].
+pub(crate) struct AdjacencyRuns {
+    out: RunWriter,
+    into: RunWriter,
+}
+
+/// What [`AdjacencySorts`] gives.
+pub(crate) struct SortedAdjacency {
+    pub(crate) out: Sorted,
+    pub(crate) into: Sorted,
+    pub(crate) passes: Vec<&'static str>,
+}
+
+impl AdjacencySorts {
+    /// Their writers are as large as those of the sorts of the two ends, which are done with.
+    pub(crate) fn new(making: &Making<'_>, grant: &mut Grant) -> Result<Self, SortError> {
+        let (out, into) = (making.bytes.starts, making.bytes.ends);
+        Ok(Self {
+            out: making.sorter("out", ADJACENCY_RECORD, out, grant)?,
+            into: making.sorter("in", ADJACENCY_RECORD, into, grant)?,
+        })
+    }
+
+    /// The bytes the two sorts take.
+    pub(crate) fn bytes(making: &Making<'_>) -> usize {
+        making.writers * (making.bytes.starts + making.bytes.ends)
+    }
+
+    /// For `threads` threads, no more than the sorts were made for.
+    pub(crate) fn sinks(&self, threads: usize) -> Result<Vec<AdjacencyRuns>, SortError> {
+        let sink = |_| {
+            Ok(AdjacencyRuns {
+                out: self.out.writer()?,
+                into: self.into.writer()?,
+            })
+        };
+        (0..threads).map(sink).collect()
+    }
+
+    pub(crate) fn finish(self, sinks: Vec<AdjacencyRuns>) -> Result<SortedAdjacency, LoadError> {
+        let writers = sinks.into_iter().map(|r| [r.out, r.into]);
+        let Finished { sorted, passes } = finish([self.out, self.into], writers.collect())?;
+        let [out, into] = sorted;
+        Ok(SortedAdjacency { out, into, passes })
+    }
+}
+
+impl AdjacencyRuns {
+    pub(crate) fn push(
+        &mut self,
+        src: NodeId,
+        dst: NodeId,
+        ty: RelTypeId,
+        edge: EdgeId,
+    ) -> Result<(), SortError> {
+        let key = |node: NodeId| adjacency_key(node, ty, edge);
+        self.out.push(&key(src), &dst.get().to_be_bytes())?;
+        self.into.push(&key(dst), &src.get().to_be_bytes())
+    }
+}
+
+pub(crate) fn adjacency_key(node: NodeId, ty: RelTypeId, edge: EdgeId) -> [u8; ADJACENCY_KEY] {
+    let mut key = [0; ADJACENCY_KEY];
+    key[..8].copy_from_slice(&node.get().to_be_bytes());
+    key[8..12].copy_from_slice(&ty.get().to_be_bytes());
+    key[12..].copy_from_slice(&edge.get().to_be_bytes());
+    key
 }
 
 /// The sort that brings the resolved ends of each range together.

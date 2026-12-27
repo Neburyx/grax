@@ -20,6 +20,7 @@ use crate::runs::{EdgeRuns, EdgeSorts, EndRuns, EndSorts, Making, NodeRuns, Node
 use crate::runs::{SortedEnds, Writers};
 use crate::sort::{Budget, Grant, SortError, SortFolder, Sorted};
 use crate::source::{parsed_bytes, HEAD_BYTES};
+use crate::write::edge_thread_bytes;
 use crate::{Source, Spaces};
 
 /// What a thread of a stage holds beside the text and parsed rows of its pieces: its table.
@@ -78,6 +79,8 @@ impl Plan {
         // The bytes of a stage, of the joins and of everything.
         let need = |threads: usize, writer: usize| {
             let stage = thread?.checked_mul(threads)?.checked_add(heads?)?;
+            // The edges are written in what the stages leave: at least one thread's part.
+            let stage = stage.max(edge_thread_bytes(EDGE_RANGE));
             let least = threads.checked_mul(*JOIN_BYTES.start())?;
             let most = threads.checked_mul(*JOIN_BYTES.end())?;
             let join = (memory / 16).clamp(least, most);
@@ -130,6 +133,8 @@ pub(crate) struct Settings<'a> {
     /// For the sort files; must not exist, and is gone when the sorts are.
     pub(crate) folder: &'a Path,
     pub(crate) cancel: &'a CancellationToken,
+    /// The edge ids of one range, for [`crate::join::EDGE_RANGE`] except in tests.
+    pub(crate) edge_range: u64,
     /// Run when a join begins.
     #[cfg(test)]
     pub(crate) at_join: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -150,6 +155,11 @@ pub(crate) struct Resolved {
     pub(crate) cut: Cut,
     /// The threads the sorts were made for.
     pub(crate) threads: usize,
+    /// What one writer of each sort holds, the folder and the count of bytes, for the sorts
+    /// of the later steps.
+    pub(crate) writers: Writers,
+    pub(crate) folder: Arc<SortFolder>,
+    pub(crate) budget: Budget,
     /// The sorts that needed a pass of merging, for the command to say.
     pub(crate) passes: Vec<&'static str>,
     /// The ranges of keys that were joined.
@@ -230,7 +240,7 @@ fn stages<R: Read>(
     passes.extend(edge_runs.passes);
     let edges = relationships.places.count();
     join_room(&plan, edges, settings)?;
-    let cut = Cut::plan(edges, EDGE_RANGE, plan.threads, plan.join_bytes)?;
+    let cut = Cut::plan(edges, settings.edge_range, plan.threads, plan.join_bytes)?;
     let sorts = [&node_runs.ids, &edge_runs.starts, &edge_runs.ends];
     let cuts = cuts(sorts, RANGES * plan.threads);
     #[cfg(test)]
@@ -287,6 +297,9 @@ fn stages<R: Read>(
         ends,
         cut,
         threads: plan.threads,
+        writers: plan.writers,
+        folder,
+        budget,
         passes,
         #[cfg(test)]
         ranges,
@@ -296,7 +309,7 @@ fn stages<R: Read>(
 
 /// Refuses more edges than the joins' buffers have room for, saying what would do.
 fn join_room(plan: &Plan, edges: u64, settings: &Settings<'_>) -> Result<(), LoadError> {
-    let least = Cut::least_bytes(edges, EDGE_RANGE, 1);
+    let least = Cut::least_bytes(edges, settings.edge_range, 1);
     if least.saturating_mul(plan.threads as u128) <= plan.join_bytes as u128 {
         return Ok(());
     }
@@ -311,8 +324,8 @@ fn join_room(plan: &Plan, edges: u64, settings: &Settings<'_>) -> Result<(), Loa
             settings.memory
         )
     } else {
-        let ranges = most / Cut::least_bytes(1, EDGE_RANGE, 1);
-        let possible = ranges * u128::from(EDGE_RANGE);
+        let ranges = most / Cut::least_bytes(1, settings.edge_range, 1);
+        let possible = ranges * u128::from(settings.edge_range);
         format!("{edges} relationships are more than the {possible} an import can join")
     };
     Err(LoadError::Sink(what.into()))

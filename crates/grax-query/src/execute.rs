@@ -584,7 +584,8 @@ pub(crate) fn planned_seek(
     })
 }
 
-/// The bytes charged for each value of a list that is sought, beside the bytes of its text.
+/// The bytes charged for each value of a list that is sought, beside the bytes of its text. A
+/// list refused for memory falls back to a label scan, which can then be refused itself.
 const SOUGHT_VALUE_BYTES: usize = 64;
 /// Left free when a list is charged, for the cursor the first seek opens.
 const FIRST_CURSOR_BYTES: usize = 16 * 1024;

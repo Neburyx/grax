@@ -491,8 +491,12 @@ impl BulkLoad {
     }
 }
 
-/// Moves `total` past a stretch of ids, which must begin where the ones before it end.
+/// Moves `total` past a stretch of ids, which must begin where the ones before it end. A stretch
+/// of none begins anywhere.
 fn follow(total: &mut u64, first: u64, count: u64) -> Result<(), StorageError> {
+    if count == 0 {
+        return Ok(());
+    }
     if first != *total {
         return Err(invalid("stretches of ids do not follow on one another"));
     }

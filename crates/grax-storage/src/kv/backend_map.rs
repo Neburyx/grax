@@ -166,7 +166,7 @@ fn bulk_load(
     store.owner()?;
     store.writer(CfId::Nodes, 0, work)?.finish()?;
     store.made_files();
-    SelectedBulkStore::check_parts(0, parts)?;
+    store.check_parts(0, parts)?;
     store.ingest(CfId::Nodes, parts, work)?;
     let meta = store.family_digest(CfId::Meta)?;
     store.close()?;

@@ -220,7 +220,7 @@ impl BulkLoad {
         parts: &[FamilyPart],
         counters: &BulkCounters,
     ) -> Result<BulkReport, StorageError> {
-        SelectedBulkStore::check_parts(self.id, parts)?;
+        self.store.check_parts(self.id, parts)?;
         self.at(BulkStep::BeforeIngest)?;
         for family in CfId::ALL {
             if parts.iter().any(|part| part.family == family) {

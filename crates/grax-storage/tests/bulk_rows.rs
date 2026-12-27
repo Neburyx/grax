@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use grax_core::{LabelId, NodeId, PropKeyId, PropMap, RelTypeId, Value};
 use grax_storage::{
-    BulkEngineSettings, BulkLoad, BulkRows, Database, DictKind, StorageError, Stretch,
+    BulkEngineSettings, BulkLoad, BulkRows, Database, DictKind, EdgeRecord, NodeRecord,
+    StorageError, Stretch,
 };
 use proptest::prelude::*;
 
@@ -32,6 +33,8 @@ impl Drop for Scratch {
     }
 }
 
+/// A NaN that is not the one arithmetic gives.
+const NAN_BITS: u64 = 0x7ff8_0000_0000_0001;
 const LABELS: [&str; 4] = ["b", "a", "", "Z"];
 const TYPES: [&str; 3] = ["KNOWS", "", "AT"];
 const KEYS: [&str; 3] = ["name", "", "age"];
@@ -54,7 +57,12 @@ fn props(picked: &[(u32, u8)]) -> PropMap {
         0 => Value::Null,
         1 => Value::Str(String::new()),
         2 => Value::Str("x".to_owned()),
-        _ => Value::Int(i64::from(pick)),
+        3 => Value::Int(i64::from(pick)),
+        4 => Value::Float(f64::from_bits(NAN_BITS)),
+        5 => Value::Float(-1.5),
+        6 => Value::Bytes(vec![0, 255]),
+        7 => Value::List(vec![Value::Null, Value::Int(1)]),
+        _ => Value::Map([("k".to_owned(), Value::Null)].into()),
     };
     picked
         .iter()
@@ -67,7 +75,7 @@ fn labels(ids: &[u32]) -> Vec<LabelId> {
 }
 
 fn graph() -> impl Strategy<Value = Graph> {
-    let picked = || prop::collection::vec((0..KEYS.len() as u32, 0..5u8), 0..3);
+    let picked = || prop::collection::vec((0..KEYS.len() as u32, 0..9u8), 0..3);
     let node = (
         prop::collection::vec(0..LABELS.len() as u32, 0..4),
         picked(),
@@ -141,6 +149,10 @@ fn run(rows: BulkRows<'_>, jobs: Vec<Job<'_>>, workers: usize) -> Vec<Stretch> {
 
 /// The stretches of the graph, each of at most `size` rows.
 fn stretches(rows: BulkRows<'_>, graph: &Graph, size: usize, workers: usize) -> Vec<Stretch> {
+    run(rows, jobs(graph, size), workers)
+}
+
+fn jobs(graph: &Graph, size: usize) -> Vec<Job<'_>> {
     let mut jobs: Vec<Job<'_>> = vec![
         Box::new(|rows| rows.names(DictKind::Label, &LABELS)),
         Box::new(|rows| rows.names(DictKind::RelType, &TYPES)),
@@ -216,7 +228,7 @@ fn stretches(rows: BulkRows<'_>, graph: &Graph, size: usize, workers: usize) -> 
             writer.finish()
         }));
     }
-    run(rows, jobs, workers)
+    jobs
 }
 
 fn begin(path: &Path) -> BulkLoad {
@@ -294,28 +306,153 @@ fn self_loops_parallel_edges_and_graphs_with_little_in_them() {
     compare(&empty, 2, 2);
 }
 
+const ORDER: &str = "parts of a family overlap or are out of order";
+const IDS: &str = "stretches of ids do not follow on one another";
+const INDEX: &str = "the label index does not match the nodes";
+const ENDS: &str = "the adjacency does not match the edges";
+const NO_PART: &str = "a table file of this load is in no part";
+
+/// What a load of `built` is refused with; nothing may be left of it.
+fn refusal(graph: &Graph, built: impl FnOnce(&BulkLoad, &Graph) -> Vec<Stretch>) -> String {
+    let scratch = Scratch::new();
+    let database = scratch.path("loaded");
+    let load = begin(&database);
+    let built = built(&load, graph);
+    let error = load.finish_rows(built).unwrap_err().to_string();
+    assert!(!database.exists(), "{error}");
+    error
+}
+
 #[test]
 fn a_stretch_left_out_given_twice_or_out_of_order_is_refused() {
     let graph = fixed();
-    // With one row to a stretch: three of names, then nodes, label index, edges, out, in, pairs.
-    let starts = [3, 7, 12, 17, 22, 27];
-    for start in starts {
-        for change in 0..3 {
-            let scratch = Scratch::new();
-            let database = scratch.path("loaded");
-            let load = begin(&database);
-            let mut built = stretches(load.rows().unwrap(), &graph, 1, 1);
-            assert_eq!(built.len(), 32);
-            match change {
-                0 => drop(built.remove(start)),
-                1 => {
-                    let again = stretches(load.rows().unwrap(), &graph, 1, 1).remove(start);
-                    built.insert(start, again);
-                }
-                _ => built.swap(start, start + 1),
-            }
-            let error = load.finish_rows(built).unwrap_err().to_string();
-            assert!(!database.exists(), "{error}");
+    // With one row to a stretch, after three of names: where each family starts, how many
+    // stretches it has, and what is said of one left out, left out at the end, or given twice.
+    let families = [
+        (3, 4, [IDS, INDEX, IDS]),
+        (7, 5, [INDEX, INDEX, INDEX]),
+        (12, 5, [IDS, ENDS, IDS]),
+        (17, 5, [ENDS, ENDS, ENDS]),
+        (22, 5, [ENDS, ENDS, ENDS]),
+        (27, 5, [ENDS, ENDS, ENDS]),
+    ];
+    for (start, count, [left_out, at_end, twice]) in families {
+        for (at, expected) in [(0, left_out), (count / 2, left_out), (count - 1, at_end)] {
+            let error = refusal(&graph, |load, graph| {
+                let mut built = stretches(load.rows().unwrap(), graph, 1, 1);
+                assert_eq!(built.len(), 32);
+                built.remove(start + at);
+                built
+            });
+            assert!(error.contains(expected), "{start}+{at} left out: {error}");
         }
+        let error = refusal(&graph, |load, graph| {
+            let rows = load.rows().unwrap();
+            let mut built = stretches(rows, graph, 1, 1);
+            let again = vec![jobs(graph, 1).remove(start)];
+            built.insert(start, run(rows, again, 1).remove(0));
+            built
+        });
+        assert!(error.contains(twice), "{start} given twice: {error}");
+        let error = refusal(&graph, |load, graph| {
+            let mut built = stretches(load.rows().unwrap(), graph, 1, 1);
+            built.swap(start, start + 1);
+            built
+        });
+        let ids = twice == IDS;
+        let expected = if ids { IDS } else { ORDER };
+        assert!(error.contains(expected), "{start} swapped: {error}");
     }
+}
+
+/// A node without labels or edges at the end shows in no count.
+#[test]
+fn a_last_node_that_nothing_refers_to_is_not_lost_in_silence() {
+    let mut graph = fixed();
+    graph.nodes.push((Vec::new(), Vec::new()));
+    let lost = refusal(&graph, |load, graph| {
+        let mut built = stretches(load.rows().unwrap(), graph, 1, 1);
+        built.remove(3 + graph.nodes.len() - 1);
+        built
+    });
+    assert!(lost.contains(NO_PART), "{lost}");
+    let dropped = refusal(&graph, |load, graph| {
+        let rows = load.rows().unwrap();
+        let mut without = graph.clone();
+        without.nodes.pop();
+        let built = stretches(rows, &without, 1, 1);
+        let mut writer = rows.nodes(without.nodes.len() as u64).unwrap();
+        writer.push(&[], PropMap::new()).unwrap();
+        drop(writer);
+        built
+    });
+    assert!(dropped.contains(NO_PART), "{dropped}");
+}
+
+#[test]
+fn a_stretch_of_no_ids_is_ignored() {
+    let graph = fixed();
+    let scratch = Scratch::new();
+    let database = scratch.path("loaded");
+    let load = begin(&database);
+    let rows = load.rows().unwrap();
+    let mut built = stretches(rows, &graph, 2, 1);
+    built.push(rows.nodes(999).unwrap().finish().unwrap());
+    built.insert(0, rows.edges(999).unwrap().finish().unwrap());
+    load.finish_rows(built).unwrap();
+}
+
+#[test]
+fn records_hold_every_value_and_no_null_of_their_own() {
+    let every: Vec<(u32, u8)> = (0..3).map(|key| (key, 0)).collect();
+    let node = |first: u8| {
+        let picked = vec![(0, first), (1, first + 1), (2, 0)];
+        (vec![1, 0, 1], picked)
+    };
+    let graph = Graph {
+        nodes: vec![
+            node(1),
+            node(3),
+            node(5),
+            node(7),
+            (Vec::new(), every.clone()),
+        ],
+        edges: vec![(0, 1, 0, vec![(0, 4), (1, 0), (2, 7)]), (1, 1, 1, every)],
+    };
+    let scratch = Scratch::new();
+    let database = scratch.path("loaded");
+    let load = begin(&database);
+    let built = stretches(load.rows().unwrap(), &graph, 2, 2);
+    load.finish_rows(built).unwrap();
+    let rows = rows_of(&database);
+    let family = |name: &str| &rows.iter().find(|(family, _)| *family == name).unwrap().1;
+    let nodes: Vec<NodeRecord> = family("nodes")
+        .iter()
+        .map(|(_, value)| postcard::from_bytes(value).unwrap())
+        .collect();
+    let edges: Vec<EdgeRecord> = family("edges")
+        .iter()
+        .map(|(_, value)| postcard::from_bytes(value).unwrap())
+        .collect();
+    let keys = |props: &PropMap| props.keys().map(|key| key.get()).collect::<Vec<_>>();
+    let get = |props: &PropMap, key| props[&PropKeyId(key)].clone();
+    // A value has no equality of its own.
+    let same = |value: Value, expected: &Value| format!("{value:?}") == format!("{expected:?}");
+
+    assert_eq!(nodes[0].labels, labels(&[0, 1]));
+    assert_eq!(keys(&nodes[0].props), [0, 1]);
+    assert!(same(get(&nodes[0].props, 0), &Value::Str(String::new())));
+    assert!(same(get(&nodes[1].props, 0), &Value::Int(3)));
+    assert!(matches!(get(&nodes[1].props, 1), Value::Float(x) if x.to_bits() == NAN_BITS));
+    assert!(matches!(get(&nodes[2].props, 0), Value::Float(x) if x == -1.5));
+    assert!(same(get(&nodes[2].props, 1), &Value::Bytes(vec![0, 255])));
+    let list = Value::List(vec![Value::Null, Value::Int(1)]);
+    let map = Value::Map([("k".to_owned(), Value::Null)].into());
+    assert!(same(get(&nodes[3].props, 0), &list));
+    assert!(same(get(&nodes[3].props, 1), &map));
+    assert!(nodes[4].props.is_empty() && nodes[4].labels.is_empty());
+    assert_eq!(keys(&edges[0].props), [0, 2]);
+    assert!(matches!(get(&edges[0].props, 0), Value::Float(x) if x.to_bits() == NAN_BITS));
+    assert!(same(get(&edges[0].props, 2), &list));
+    assert!(edges[1].props.is_empty());
 }

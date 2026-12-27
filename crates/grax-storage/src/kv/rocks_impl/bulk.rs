@@ -1,6 +1,7 @@
 //! The engine calls of a bulk load: the marked store, sorted table files, their ingest, the
 //! checks on what the engine then holds, and the drop of the marker.
 
+use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -310,8 +311,9 @@ impl RocksBulkStore {
         })
     }
 
-    /// Refuses parts of another load, and parts of one family whose keys overlap or go back.
-    pub(crate) fn check_parts(load: u128, parts: &[FamilyPart]) -> Result<(), StorageError> {
+    /// Refuses parts of another load, parts of one family whose keys overlap or go back, and
+    /// parts that leave out a table file the load has started.
+    pub(crate) fn check_parts(&self, load: u128, parts: &[FamilyPart]) -> Result<(), StorageError> {
         let mut last: [Option<&[u8]>; CfId::ALL.len()] = [None; CfId::ALL.len()];
         for part in parts {
             if part.load != load {
@@ -329,6 +331,13 @@ impl RocksBulkStore {
                 });
             }
             *previous = Some(&part.last);
+        }
+        let given: HashSet<&PathBuf> = parts.iter().flat_map(|part| &part.files).collect();
+        let made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
+        if made.iter().any(|path| !given.contains(path)) {
+            return Err(StorageError::InvalidArgument {
+                reason: "a table file of this load is in no part",
+            });
         }
         Ok(())
     }

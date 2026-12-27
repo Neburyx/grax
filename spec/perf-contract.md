@@ -91,6 +91,15 @@ store cache (fixed)  +  read-executor query reservations  +  output channels
   partly cleaned index generations, the key a cleanup resumes after: one key each, no longer than an
   encoded value's `prop_index` key (the index key bound plus 16 bytes). It is retained state, not
   staging, and is not charged.
+- **Records a snapshot read holds are not charged.** While a statement runs, its read keeps the raw
+  bytes of up to four node or relationship records of at most 2 KiB each: 8 KiB a read. A caller
+  that reads through the storage crate directly, outside a statement, keeps them until it drops
+  the read.
+- **The iterator behind a scan's property reads is not charged.** A statement that reads node records
+  in ascending order may hold one engine iterator, which pins blocks and files; it is dropped when
+  the node scan is seen to end (a `LIMIT` that stops pulling does not), when a read goes to the
+  engine for an earlier node (one served from a kept record does not), and at the end of the
+  statement. While a statement waits for its client, it stays.
 - **Open adjacency cursors are not charged.** An open adjacency cursor's memory (4,096 nominal bytes
   per cursor) is not charged; it follows the number of open cursors, not the amount of data. A known
   limit: the governor is not connected to the topology.

@@ -22,6 +22,7 @@ use crate::kv::lifecycle::{
     database_physical_bytes, flush_parent, DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind,
     MeasurementAvailability, SelectedDatabaseLifecycle,
 };
+use crate::kv::owner::AscendingReads;
 #[cfg(any(test, feature = "fault-injection"))]
 use crate::kv::owner::TableSettingsForTest;
 use crate::kv::owner::{
@@ -3828,6 +3829,18 @@ impl SnapshotLease {
     }
 }
 
+impl SnapshotLease {
+    /// A node record, through `run` when it can serve it.
+    pub(crate) fn inspect_ascending<T>(
+        &self,
+        run: &AscendingReads,
+        key: LogicalValue<'_>,
+        inspect: impl FnOnce(Option<&[u8]>) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        run.inspect(&self.snapshot, key, inspect)
+    }
+}
+
 impl PointRead for SnapshotLease {
     type Guard = <SelectedSnapshot<Arc<SnapshotPin>> as PointRead>::Guard;
 
@@ -3837,6 +3850,10 @@ impl PointRead for SnapshotLease {
         key: LogicalValue<'_>,
     ) -> Result<Option<Self::Guard>, StorageError> {
         self.snapshot.point_get(family, key)
+    }
+
+    fn check_readable(&self) -> Result<(), StorageError> {
+        self.snapshot.check_readable()
     }
 
     fn inspect_point<T>(

@@ -1093,6 +1093,7 @@ where
     // One shared cache across both compiles below, so a statement parameter is resolved from
     // `params` at most once for this whole execution -- never once per compile (`ParamCache`'s own
     // doc).
+    let _records = StatementRecords(read);
     let param_cache = ParamCache::default();
     let names = StatementCatalog::new(catalog, writes(physical));
 
@@ -2309,6 +2310,7 @@ where
 {
     // One compile per call, so a call-local cache is sufficient here (see `ParamCache`'s own doc —
     // cross-compile sharing only matters for `execute_profile_inner`'s two independent compiles).
+    let _records = StatementRecords(read);
     let param_cache = ParamCache::default();
     let names = StatementCatalog::new(catalog, writes(physical));
     let compiled = compile_query_product(
@@ -2465,6 +2467,7 @@ where
     // `write: None` — streaming is strictly read-only (see this function's doc); a write clause or DDL
     // takes `compile_query`'s typed deferral without mutation. One
     // compile per call, so a call-local cache is sufficient (see `ParamCache`'s own doc).
+    let _records = StatementRecords(read);
     let param_cache = ParamCache::default();
     let names = StatementCatalog::new(catalog, writes(physical));
     let compiled = compile_query_product(
@@ -4753,6 +4756,17 @@ fn keys_sorting_by_an_item(input: &PhysicalPlan, keys: &[OrderItem]) -> Vec<Expr
         })
         .map(|key| key.expr.clone())
         .collect()
+}
+
+/// Empties the read's record slots, and lets go of what it holds open, when the statement that
+/// filled them ends: on success, on error and on unwinding. [`execute`] and its kin hold one; a
+/// caller of [`drive_plan_into_sink`] whose plan reads through a snapshot holds its own.
+pub struct StatementRecords<'a, R: QueryReadProduct>(pub &'a R);
+
+impl<R: QueryReadProduct> Drop for StatementRecords<'_, R> {
+    fn drop(&mut self) {
+        self.0.forget_records();
+    }
 }
 
 /// Whether the statement has a write clause.

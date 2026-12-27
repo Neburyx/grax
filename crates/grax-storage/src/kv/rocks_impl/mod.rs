@@ -2,6 +2,7 @@
 //! native create and open, directory lifecycle, the initialization session, and the write path
 //! (write sessions, mutation batches, local reads, borrowing traversal).
 
+mod ascending;
 #[cfg(test)]
 mod auto_traits;
 mod batch;
@@ -65,6 +66,7 @@ use super::{
     lifecycle::{resolve_portable_target, DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind},
     owner::InitializationSession,
 };
+pub(crate) use ascending::Ascending;
 pub(crate) use batch::RocksMutationBatch;
 pub(crate) use bulk::engine_file_name;
 #[cfg(any(test, feature = "fault-injection"))]
@@ -127,16 +129,26 @@ pub(crate) fn deleted_entries_skipped<T>(run: impl FnOnce() -> T) -> (T, u64) {
     (out, skipped)
 }
 
+/// A closed store's native handle for the helpers below. Automatic compaction is off: the engine
+/// rewrites a lone table on its own, and meets a damaged one at a time of its choosing.
+#[cfg(test)]
+fn open_uncompacted_native_for_test(store: &Path) -> definitions::NativeDb {
+    let mut options =
+        crate::kv::owner::StoreOptions::from(crate::MemoryConfig::DEFAULT_STORE_CACHE);
+    options.no_automatic_compaction = true;
+    definitions::open_native(
+        store,
+        definitions::DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
+        &definitions::StoreResources::new(&options),
+    )
+    .unwrap()
+}
+
 /// Writes rows straight into the families of a closed store, bypassing the neutral writers that
 /// reject malformed keys. The store must not be open elsewhere.
 #[cfg(test)]
 pub(crate) fn plant_rows_for_test(store: &Path, rows: &[(CfId, Vec<u8>, Vec<u8>)]) {
-    let native = definitions::open_native(
-        store,
-        definitions::DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
-        &definitions::default_resources(),
-    )
-    .unwrap();
+    let native = open_uncompacted_native_for_test(store);
     for (family, key, value) in rows {
         fixtures::raw_put(&native, *family, key, value);
     }
@@ -145,12 +157,7 @@ pub(crate) fn plant_rows_for_test(store: &Path, rows: &[(CfId, Vec<u8>, Vec<u8>)
 /// [`plant_rows_for_test`] for a row that must be gone.
 #[cfg(test)]
 pub(crate) fn remove_row_for_test(store: &Path, family: CfId, key: &[u8]) {
-    let native = definitions::open_native(
-        store,
-        definitions::DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
-        &definitions::default_resources(),
-    )
-    .unwrap();
+    let native = open_uncompacted_native_for_test(store);
     fixtures::raw_delete(&native, family, key);
 }
 
@@ -221,12 +228,13 @@ fn plant_row_for_test(
 /// later read of a damaged block is a real engine failure. The store must not be open elsewhere.
 #[cfg(test)]
 pub(crate) fn damage_nodes_tables_for_test(store: &Path) {
-    let native = definitions::open_native(
-        store,
-        definitions::DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
-        &definitions::default_resources(),
-    )
-    .unwrap();
+    damage_nodes_tables_at_for_test(store, 50);
+}
+
+/// The same, with the byte at `offset` of each file, so that only the block holding it is damaged.
+#[cfg(test)]
+pub(crate) fn damage_nodes_tables_at_for_test(store: &Path, offset: usize) {
+    let native = open_uncompacted_native_for_test(store);
     let handle = native.cf_handle(column_family_name(CfId::Nodes)).unwrap();
     native.flush_cf(&handle).unwrap();
     let files: Vec<_> = native
@@ -241,7 +249,7 @@ pub(crate) fn damage_nodes_tables_for_test(store: &Path) {
     assert!(!files.is_empty(), "the flush wrote no table file");
     for path in files {
         let mut contents = std::fs::read(&path).unwrap();
-        contents[50] ^= 0xFF;
+        contents[offset] ^= 0xFF;
         std::fs::write(&path, contents).unwrap();
     }
 }

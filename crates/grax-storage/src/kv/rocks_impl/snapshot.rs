@@ -121,7 +121,7 @@ impl<R> RocksSnapshot<R> {
         }
     }
 
-    fn handle(&self) -> &RocksSnapshotHandle {
+    pub(super) fn handle(&self) -> &RocksSnapshotHandle {
         self.handle
             .as_ref()
             .expect("snapshot handle accessed after release")
@@ -172,6 +172,10 @@ impl<R> PointRead for RocksSnapshot<R> {
         let key = family.descriptor().key.encode(key).map_err(codec_error)?;
         let value = self.handle().get(family, key.as_bytes())?;
         Ok(value.map(RocksValueGuard))
+    }
+
+    fn check_readable(&self) -> Result<(), StorageError> {
+        self.handle().latch().forced_read()
     }
 
     fn inspect_point<T>(

@@ -1,6 +1,6 @@
 //! Confinement of the test-only features along the packages that reach `grax-storage`: the consumers
-//! (`grax-testkit`, `grax-index`, `grax-topology`, `grax-traverse`, `grax-query`, `grax`, `grax-cli`,
-//! `grax-server` and the benchmark harness), and `grax-storage`'s own dev edges.
+//! (`grax-testkit`, `grax-index`, `grax-topology`, `grax-traverse`, `grax-query`, `grax-import`,
+//! `grax`, `grax-cli`, `grax-server` and the benchmark harness), and `grax-storage`'s own dev edges.
 //!
 //! A test-only feature (`fault-injection`, `control-test`, `host-selectors`, `occupier-hold`,
 //! `edge-id-skip`) is requested only by a pinned dependency edge, and no feature table turns one on,
@@ -35,7 +35,7 @@ const fn consumer(name: &'static str) -> Consumer {
 }
 
 /// The packages that reach `grax-storage`.
-pub const CONSUMERS: [Consumer; 9] = [
+pub const CONSUMERS: [Consumer; 10] = [
     consumer("grax-testkit"),
     consumer("grax-index"),
     consumer("grax-topology"),
@@ -44,6 +44,7 @@ pub const CONSUMERS: [Consumer; 9] = [
         features: &["control-test"],
     },
     consumer("grax-query"),
+    consumer("grax-import"),
     consumer("grax"),
     consumer("grax-cli"),
     Consumer {
@@ -99,7 +100,7 @@ const fn with_features(
 /// its self-reference, which enables the test-only `fault-injection` feature), and each consumer's
 /// edges to `grax-storage` and to the other consumers. An edge that is not listed fails the rule, so
 /// a new one is a reviewed change.
-pub const EDGES: [Edge; 45] = [
+pub const EDGES: [Edge; 46] = [
     edge(STORAGE, "grax-testkit", DependencyKind::Dev),
     edge(STORAGE, "grax-index", DependencyKind::Dev),
     edge(STORAGE, "grax-topology", DependencyKind::Dev),
@@ -130,6 +131,7 @@ pub const EDGES: [Edge; 45] = [
         DependencyKind::Dev,
         &["control-test"],
     ),
+    edge("grax-import", "grax-query", DependencyKind::Normal),
     edge("grax", "grax-index", DependencyKind::Normal),
     edge("grax", "grax-query", DependencyKind::Normal),
     edge("grax", STORAGE, DependencyKind::Normal),

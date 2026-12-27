@@ -1,12 +1,16 @@
 //! The records a statement keeps: what they save, and that they are dropped when it ends,
 //! however it ends.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 
-use grax_core::{CancellationToken, MemoryGovernor, PropMap, ResultCell, RowBatch, Value};
+use grax_core::{
+    CancellationToken, LabelId, MemoryGovernor, PropKeyId, PropMap, RelTypeId, ResultCell,
+    RowBatch, Value,
+};
 use grax_query::{execute_chunked_into_sink, parse_statement, prepare_statement, Caps, ChunkSink};
-use grax_storage::{Database, RefCatalog};
+use grax_storage::{Catalog, Database, RefCatalog, StorageError};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_topology::StoreProductTopology;
 use grax_traverse::NoProfile;
@@ -19,6 +23,31 @@ impl<F: FnMut(RowBatch)> ChunkSink for During<F> {
 
     fn batch(&mut self, batch: RowBatch) {
         (self.0)(batch);
+    }
+}
+
+/// Counts the label names looked up.
+struct CountingLabels<C: Catalog>(C, Cell<u64>);
+
+impl<C: Catalog> Catalog for CountingLabels<C> {
+    fn label_id(&self, name: &str) -> Result<Option<LabelId>, StorageError> {
+        self.1.set(self.1.get() + 1);
+        self.0.label_id(name)
+    }
+    fn label_name(&self, id: LabelId) -> Result<Option<String>, StorageError> {
+        self.0.label_name(id)
+    }
+    fn reltype_id(&self, name: &str) -> Result<Option<RelTypeId>, StorageError> {
+        self.0.reltype_id(name)
+    }
+    fn reltype_name(&self, id: RelTypeId) -> Result<Option<String>, StorageError> {
+        self.0.reltype_name(id)
+    }
+    fn propkey_id(&self, name: &str) -> Result<Option<PropKeyId>, StorageError> {
+        self.0.propkey_id(name)
+    }
+    fn propkey_name(&self, id: PropKeyId) -> Result<Option<String>, StorageError> {
+        self.0.propkey_name(id)
     }
 }
 
@@ -154,7 +183,7 @@ fn a_node_reached_over_a_relationship_is_read_once_for_its_label_and_property() 
              RETURN person, count(*) AS movies ORDER BY movies DESC, person LIMIT 20",
             10,
         ),
-        // A label tested in `WHERE` keeps the record too.
+        // A label tested in `WHERE` keeps the record too, and its name is looked up once.
         (
             "MATCH (p)-[:ACTED_IN]->(t:Title) WHERE p:Person RETURN count(p.nconst)",
             0,
@@ -165,11 +194,12 @@ fn a_node_reached_over_a_relationship_is_read_once_for_its_label_and_property() 
         let prepared = prepare_statement(&statement, &view).unwrap();
         let mut rows = Vec::new();
         let before = topology.read().node_reads_for_test();
+        let catalog = CountingLabels(RefCatalog::new(&view), Cell::new(0));
         execute_chunked_into_sink(
             &prepared.physical,
             &prepared.scopes,
             &topology,
-            &RefCatalog::new(&view),
+            &catalog,
             &params,
             db.database_id(),
             &governor,
@@ -191,6 +221,8 @@ fn a_node_reached_over_a_relationship_is_read_once_for_its_label_and_property() 
         }
         let reads = topology.read().node_reads_for_test() - before;
         assert_eq!(reads, edges as u64 + titles_read, "{src}");
+        let looked_up = u64::from(src.contains("WHERE p:Person"));
+        assert_eq!(catalog.1.get(), looked_up, "{src}");
     }
     drop(view);
     owned.close().unwrap();

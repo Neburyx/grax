@@ -122,6 +122,9 @@ that cannot be carried out. A line typed in a terminal keeps its error and the s
 `grax open <path>` opens an existing database directory directly. It cannot open a database that a
 running server holds, so stop the server first.
 
+`grax import <new-db>` makes a new database from CSV files in the header format of
+`neo4j-admin database import`: see [`crates/grax-cli/IMPORT.md`](crates/grax-cli/IMPORT.md).
+
 Without the REPL, [`scripts/grax-query.sh`](scripts/grax-query.sh) sends a query to the HTTP server
 (it needs `curl` and `python3`):
 

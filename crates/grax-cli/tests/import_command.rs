@@ -61,29 +61,24 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// The files and the two commands the user guide shows, run by a shell as they stand there.
+/// The files and the two commands of the user guide, taken from its text and run by a shell.
 #[test]
 fn the_example_of_the_guide_imports_and_answers() {
     let scratch = Scratch::new("import-example");
-    scratch.write(
-        "titles.csv",
-        "tconst:ID,title,year:int\ntt0133093,The Matrix,1999\ntt0111257,Speed,1994\n",
-    );
-    scratch.write("people_header.csv", "personId:ID,name,born:int\n");
-    scratch.write(
-        "people.csv",
-        "nm0000206,Keanu Reeves,1964\nnm0005251,Carrie-Anne Moss,1967\n",
-    );
-    scratch.write(
-        "acted_in.csv",
-        ":START_ID,:END_ID,role\nnm0000206,tt0133093,Neo\nnm0005251,tt0133093,Trinity\n\
-         nm0000206,tt0111257,Jack Traven\n",
-    );
-    let import = "grax import movies --nodes=Title=titles.csv \
-                  --nodes=Person:Human=people_header.csv,people.csv \
-                  --relationships=ACTED_IN=acted_in.csv --index ':Title(tconst)'";
-    let query = "grax open movies -c \"MATCH (p:Person)-[r:ACTED_IN]->(t:Title {tconst: \
-                 'tt0133093'}) RETURN p.name, r.role\"";
+    let guide = include_str!("../IMPORT.md");
+    let example = guide.split("\n## A first import\n").nth(1).unwrap();
+    let example = example.split("\n## ").next().unwrap();
+    let mut commands = Vec::new();
+    // Every second part is a block; a file's name stands before its own.
+    let parts: Vec<_> = example.split("```").collect();
+    for pair in parts.as_chunks::<2>().0 {
+        let (language, block) = pair[1].split_once('\n').unwrap();
+        match language {
+            "csv" => scratch.write(pair[0].rsplit('`').nth(1).unwrap(), block),
+            "sh" => commands.push(block),
+            _ => {}
+        }
+    }
     let shell = |line: &str| {
         let binaries = Path::new(GRAX).parent().unwrap().display();
         let path = format!("{binaries}:{}", std::env::var("PATH").unwrap());
@@ -93,6 +88,9 @@ fn the_example_of_the_guide_imports_and_answers() {
         command.output().unwrap()
     };
 
+    let [import, query] = commands[..] else {
+        panic!("an import and a query: {commands:?}");
+    };
     let done = shell(import);
     assert!(done.status.success(), "{}", text(&done.stderr));
     let report = text(&done.stdout);
@@ -103,9 +101,11 @@ fn the_example_of_the_guide_imports_and_answers() {
     assert!(text(&done.stderr).contains("[8/8] publish"));
     let answered = shell(query);
     let rows = text(&answered.stdout);
-    for part in ["\"Keanu Reeves\"", "\"Neo\"", "\"Trinity\"", "Rows: 2"] {
-        assert!(rows.contains(part), "{rows}");
+    let shown = example.split("```text\n").nth(1).unwrap();
+    for row in shown.split("```").next().unwrap().lines() {
+        assert!(rows.contains(row), "{row}: {rows}");
     }
+    assert!(rows.contains("Rows: 2"), "{rows}");
 }
 
 #[test]
@@ -429,4 +429,50 @@ fn a_low_limit_on_open_files_is_raised_or_named() {
         said.contains("table files") && said.contains("`ulimit -n`"),
         "{said}"
     );
+}
+
+/// Writes that the system refuses, here by a limit on the size of a file, at whichever step they
+/// first happen: the import says so and leaves nothing.
+#[test]
+fn a_write_the_system_refuses_ends_the_import_and_leaves_nothing() {
+    let scratch = Scratch::new("import-full");
+    let mut nodes = ":ID,:LABEL,name\n".to_owned();
+    let mut relationships = ":START_ID,:END_ID,:TYPE,note\n".to_owned();
+    for node in 0..20_000 {
+        nodes += &format!("{node},A,name of node {node}\n");
+        for other in [1, 7, 11] {
+            let other = (node * other + 1) % 20_000;
+            relationships += &format!("{node},{other},T,note on {node} and {other}\n");
+        }
+    }
+    scratch.write("n.csv", &nodes);
+    scratch.write("r.csv", &relationships);
+    let mut failed = 0;
+    // In blocks of 512 bytes, or of 1,024 where the shell counts so.
+    for limit in ["16", "1024", "unlimited"] {
+        let mut command = Command::new("sh");
+        // The signal for a file at its limit is ignored, so that the write itself fails.
+        command.arg("-c").arg(format!(
+            "trap '' XFSZ && ulimit -f {limit} && \"$0\" import db --nodes=n.csv \
+             --relationships=r.csv --index ':A(name)'"
+        ));
+        command
+            .arg(GRAX)
+            .current_dir(&scratch.0)
+            .stdin(Stdio::null());
+        let output = command.output().unwrap();
+        let said = text(&output.stderr);
+        if output.status.success() {
+            std::fs::remove_dir_all(scratch.0.join("db")).unwrap();
+        } else {
+            failed += 1;
+            assert_eq!(output.status.code(), Some(1), "{limit}: {said}");
+            assert!(said.contains("error: "), "{limit}: {said}");
+        }
+        assert_eq!(scratch.files(), ["n.csv", "r.csv"], "{limit}: {said}");
+        // The smallest stops the create of the database, the next a sort.
+        assert!(limit != "1024" || said.contains("File too large"), "{said}");
+        assert!(limit != "unlimited" || output.status.success(), "{said}");
+    }
+    assert_eq!(failed, 2);
 }

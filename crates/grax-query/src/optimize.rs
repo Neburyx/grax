@@ -1941,6 +1941,8 @@ fn seek_candidate(
     Ok(best.map(|((estimate, _, _, _), selected, seek)| (selected, seek, estimate)))
 }
 
+/// The estimate of a candidate whose label is scanned, until the label's size stands for it.
+const LABEL_SCANNED: u64 = u64::MAX;
 /// With this few hits no range is counted against them.
 const FEW_HITS: u64 = 100;
 
@@ -1995,8 +1997,8 @@ fn rank_by_hits(
         let average = family_estimate(group, family, selected.key, index)?;
         let estimate = match planned[which].as_ref()? {
             PlannedSeek::Empty => 0,
-            // The whole label is read: the index's own size stands for it.
-            PlannedSeek::Scan => index.cardinality(selected.key, EstimateBasis::Range)?,
+            // The whole label is read, whatever the index holds: behind every real seek.
+            PlannedSeek::Scan => LABEL_SCANNED,
             PlannedSeek::Seek(predicate) if family == CandidateFamily::Eq => index
                 .hits(selected.key, predicate, u64::MAX)
                 .unwrap_or(average),
@@ -2047,7 +2049,10 @@ fn seed_rank(
     catalog: &impl Catalog,
     index: &impl Index,
 ) -> Result<(SeedRank, Option<Winner>), StorageError> {
-    if let Some((selected, seek, estimate)) = seek_candidate(graph, slot, catalog, index)? {
+    if let Some((selected, seek, mut estimate)) = seek_candidate(graph, slot, catalog, index)? {
+        if estimate == LABEL_SCANNED {
+            estimate = stats.label_cardinality(selected.key.label)?;
+        }
         let winner = Winner {
             key: selected.key,
             selected,
@@ -2340,6 +2345,33 @@ mod index_seek_candidate_tests {
         ) -> Result<(u64, u64), StorageError> {
             Ok((self.held.expect("no sample"), 1000))
         }
+    }
+
+    #[test]
+    fn a_candidate_that_only_scans_is_priced_as_its_label() {
+        let slot = Slot(0);
+        let long = "z".repeat(3000);
+        let below = |prop| pushed_string_test(BinaryOp::Lt, prop, string_lit(&long));
+        let g = graph(vec![scan_pushed(
+            slot,
+            &[LabelId(1)],
+            vec![below("a"), below("b")],
+        )]);
+        let catalog = FakeCatalog::new()
+            .with_prop("a", PropKeyId(10))
+            .with_prop("b", PropKeyId(11));
+        // Indexes that no node is in.
+        let index = FakeIndex::new()
+            .with_online(key(1, 10), 0)
+            .with_online(key(1, 11), 0);
+        let stats = FilmStats {
+            persons: 7,
+            titles: 1,
+            acted: 0,
+            held: None,
+        };
+        let ((_, estimate, _), winner) = seed_rank(&g, slot, &stats, &catalog, &index).unwrap();
+        assert_eq!((estimate, winner.map(|w| w.estimate)), (7, Some(7)));
     }
 
     #[test]

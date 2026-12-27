@@ -50,6 +50,15 @@ fn title(write: &WriteTxn<'_>, votes: i64, kind: &str) {
     write.create_node(vec![label], props).unwrap();
 }
 
+fn index_on(db: &Database, label: &str, prop: &str) {
+    let src = format!("CREATE INDEX ON :{label}({prop})");
+    let view = db.snapshot_read().unwrap();
+    let prepared = prepare_statement(&parse_statement(&src).unwrap(), &view).unwrap();
+    drop(view);
+    let job = execute_ddl(&prepared.physical, db).unwrap().job_id;
+    while db.run_index_job_segment(job, 4096).unwrap() == SegmentOutcome::Progressed {}
+}
+
 /// A database of titles with an index on `kind`, `votes` and `name`.
 fn with_titles(name: &str, check: impl FnOnce(&Database)) {
     let authority = TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(name).unwrap());
@@ -60,13 +69,9 @@ fn with_titles(name: &str, check: impl FnOnce(&Database)) {
         title(&write, i, if i < COMMON { "movie" } else { "short" });
     }
     write.commit().unwrap();
-    for index in ["kind", "votes", "name"] {
-        let src = format!("CREATE INDEX ON :Title({index})");
-        let view = db.snapshot_read().unwrap();
-        let prepared = prepare_statement(&parse_statement(&src).unwrap(), &view).unwrap();
-        drop(view);
-        let job = execute_ddl(&prepared.physical, db).unwrap().job_id;
-        while db.run_index_job_segment(job, 4096).unwrap() == SegmentOutcome::Progressed {}
+    // No node has `rare`.
+    for index in ["kind", "votes", "name", "rare"] {
+        index_on(db, "Title", index);
     }
     check(db);
     owned.close().unwrap();
@@ -322,5 +327,46 @@ fn one_budget_bounds_every_count_of_a_statement() {
         // The first range uses the budget up: the second, of one entry, is not counted.
         let (index, walks) = counted(&view, &src, 50);
         assert_eq!((index.as_str(), walks), ("votes", vec![None, None]));
+    });
+}
+
+#[test]
+fn an_index_that_few_nodes_are_in_does_not_make_a_scan_free() {
+    with_titles("index-choice-sparse", |db| {
+        let view = db.snapshot_read().unwrap();
+        let values = HashMap::from([("end".to_owned(), Value::Str("z".repeat(3000)))]);
+        let src = query("t.kind = 'short' AND t.rare < $end");
+        assert_eq!(sought(&view, &src, &values), "kind");
+    });
+}
+
+#[test]
+fn a_property_indexed_under_two_labels_is_sought_under_the_smaller() {
+    with_titles("index-choice-labels", |db| {
+        let write = db.begin_write().unwrap();
+        let labels = vec![
+            write.intern_label("Title").unwrap(),
+            write.intern_label("Extra").unwrap(),
+        ];
+        let kind = write.intern_propkey("kind").unwrap();
+        for _ in 0..5 {
+            let props = PropMap::from([(kind, Value::Str("movie".into()))]);
+            write.create_node(labels.clone(), props).unwrap();
+        }
+        write.commit().unwrap();
+        index_on(db, "Extra", "kind");
+        let view = db.snapshot_read().unwrap();
+        let src = "MATCH (t:Title:Extra) WHERE t.kind = $kind RETURN t.votes";
+        let values = HashMap::from([("kind".to_owned(), Value::Str("movie".into()))]);
+        let parsed = parse_statement(src).unwrap();
+        let prepared = prepare_statement_with_values(&parsed, &view, &values).unwrap();
+        let plan = format!("{:?}", prepared.physical);
+        let extra = grax_storage::Catalog::label_id(&RefCatalog::new(&view), "Extra")
+            .unwrap()
+            .unwrap();
+        let seek = &plan[plan.find("IndexSeekScan").expect("an index seek")..];
+        let under = format!("IndexKey {{ label: LabelId({}),", extra.0);
+        assert!(seek.contains(&under), "{plan}");
+        assert_eq!(answer(db, src, &values).len(), 5);
     });
 }

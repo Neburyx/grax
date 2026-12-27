@@ -455,11 +455,12 @@ impl<R: IndexReadProduct> crate::Index for PropIndex<'_, R> {
         }
         let entries = prop_seek(self.view, key, predicate, None).ok()??;
         let mut found = 0;
-        for entry in entries.take(usize::try_from(limit).unwrap_or(usize::MAX)) {
-            entry.ok()?;
-            found += 1;
-        }
+        let read = entries
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .try_for_each(|entry| entry.map(|_| found += 1));
+        // What was read before an entry failed counts too.
         self.budget.set(self.budget.get() - found);
+        read.ok()?;
         (found < limit).then_some(found)
     }
 

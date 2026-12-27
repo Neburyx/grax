@@ -36,6 +36,12 @@ pub struct SnapshotRead {
     records: RecordSlots,
 }
 
+// Outside `SnapshotRead`, so that the count adds nothing to its size.
+#[cfg(any(test, feature = "fault-injection"))]
+thread_local! {
+    static NODE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 impl SnapshotRead {
     pub(crate) fn new(lease: SnapshotLease) -> Self {
         Self {
@@ -144,6 +150,13 @@ impl SnapshotRead {
         self.records.len()
     }
 
+    /// How many node records, on this thread, the slots did not have and the engine was asked
+    /// for.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn node_reads_for_test(&self) -> u64 {
+        NODE_READS.get()
+    }
+
     pub(crate) fn forget_records(&self) {
         self.run.reset();
         self.records.clear();
@@ -174,6 +187,10 @@ impl PointRead for Running<'_> {
         key: LogicalValue<'_>,
         inspect: impl FnOnce(Option<&[u8]>) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
+        #[cfg(any(test, feature = "fault-injection"))]
+        if family == CfId::Nodes {
+            NODE_READS.set(NODE_READS.get() + 1);
+        }
         match family {
             CfId::Nodes => self.0.lease.inspect_ascending(&self.0.run, key, inspect),
             _ => self.0.lease.inspect_point(family, key, inspect),
@@ -473,6 +490,19 @@ pub(crate) fn read_edge(
             dst: record.dst,
             props: record.props,
         }))
+    })
+}
+
+/// Whether a node has `label`: `None` when the node is absent.
+pub(crate) fn read_node_has_label(
+    reader: &impl PointRead,
+    id: NodeId,
+    label: LabelId,
+) -> Result<Option<bool>, StorageError> {
+    reader.inspect_point(CfId::Nodes, LogicalValue::U64(id.get()), |bytes| {
+        bytes
+            .map(|bytes| record::node_record_has_label(bytes, label))
+            .transpose()
     })
 }
 

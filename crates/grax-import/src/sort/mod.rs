@@ -1,6 +1,7 @@
 //! Sorting more records than memory holds. A record is a key and a short payload; records are
 //! ordered by the bytes of the key, then those of the payload. Each thread fills memory of its
-//! own and writes it, sorted, as a run file. All memory comes from a [`Budget`].
+//! own and writes it, sorted, as a run file. Memory comes from a [`Budget`], except the small entry
+//! kept for each run: a writer holds at least 1 MiB, so there are few of them.
 
 mod budget;
 mod disk;
@@ -12,7 +13,7 @@ use std::io;
 use std::path::PathBuf;
 
 pub use budget::{Budget, Grant};
-pub use disk::{Lent, Run, RunReader, SortFolder};
+pub use disk::{Run, SortFolder};
 pub use run::{RunWriter, SortPlan, Sorter};
 
 #[derive(Debug, thiserror::Error)]

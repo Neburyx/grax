@@ -2,7 +2,8 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 use grax_core::CancellationToken;
 
@@ -197,7 +198,8 @@ fn a_writer_that_panics_takes_its_runs_along() {
         panic!("a writer fails");
     })
     .join();
-    assert!(joined.is_err());
+    let panic = joined.unwrap_err();
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"a writer fails"));
     assert_eq!(files(folder.path()), 1);
     assert!(matches!(sorter.finish(), Err(SortError::Unfinished)));
     assert_eq!(files(folder.path()), 0);
@@ -218,6 +220,7 @@ fn cancel_stops_a_writer_and_leaves_nothing() {
     assert!(matches!(writer.push(b"a", b""), Err(SortError::Cancelled)));
     assert!(matches!(writer.finish(), Err(SortError::Cancelled)));
     assert_eq!(files(folder.path()), 0);
+    assert!(matches!(sorter.finish(), Err(SortError::Cancelled)));
     fs::remove_dir_all(place).unwrap();
 }
 
@@ -315,4 +318,157 @@ fn a_full_disk_is_said_and_leaves_nothing() {
     drop((sorter, full));
     assert!(!place.join("s").exists());
     fs::remove_dir_all(place).unwrap();
+}
+
+/// Cancels at the flush that ends a run.
+struct AtFlush(CancellationToken);
+
+impl Write for AtFlush {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.cancel();
+        Ok(())
+    }
+}
+
+#[test]
+fn a_cancel_during_the_last_flush_is_seen() {
+    let place = place("flush");
+    let cancel = CancellationToken::new();
+    let at_flush = cancel.clone();
+    let folder = SortFolder::with_output(
+        &place.join("s"),
+        Box::new(move |_| Ok(Box::new(AtFlush(at_flush.clone())) as _)),
+    )
+    .unwrap();
+    let sorter = sorter(&folder, 1, &cancel);
+    let mut writer = sorter.writer().unwrap();
+    writer.push(b"k", b"v").unwrap();
+    assert!(matches!(writer.finish(), Err(SortError::Cancelled)));
+    fs::remove_dir_all(place).unwrap();
+}
+
+#[test]
+fn waiters_are_served_in_the_order_they_came() {
+    let budget = Budget::new(100);
+    let cancel = CancellationToken::new();
+    let held = budget.reserve(60, &cancel).unwrap();
+    let served = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        // The second and fourth would fit at once, and must not pass the first. No two that
+        // follow each other fit together, so they note themselves in the order served.
+        for (i, bytes) in [100, 10, 100, 20].into_iter().enumerate() {
+            let (budget, cancel, served) = (&budget, &cancel, &served);
+            scope.spawn(move || {
+                let grant = budget.reserve(bytes, cancel).unwrap();
+                served.lock().unwrap().push(i);
+                drop(grant);
+            });
+            while budget.waiting() <= i && served.lock().unwrap().is_empty() {
+                std::thread::yield_now();
+            }
+        }
+        assert_eq!(budget.waiting(), 4);
+        drop(held);
+    });
+    assert_eq!(served.into_inner().unwrap(), [0, 1, 2, 3]);
+}
+
+#[test]
+fn a_cancelled_head_wakes_the_next_while_nothing_is_given_back() {
+    let budget = Budget::new(100);
+    let (head, rest) = (CancellationToken::new(), CancellationToken::new());
+    let _held = budget.reserve(60, &rest).unwrap();
+    let (served, seen) = mpsc::channel();
+    for (bytes, cancel) in [(100, head.clone()), (30, rest)] {
+        let (other, served, waiting) = (budget.clone(), served.clone(), budget.waiting());
+        std::thread::spawn(move || {
+            let grant = other.reserve(bytes, &cancel);
+            served.send(grant.map(|grant| grant.bytes())).unwrap();
+        });
+        while budget.waiting() <= waiting {
+            std::thread::yield_now();
+        }
+    }
+    head.cancel();
+    let next = || seen.recv_timeout(Duration::from_secs(60)).unwrap();
+    let results = [next(), next()];
+    assert!(results.iter().any(|r| matches!(r, Ok(30))));
+    assert!(results
+        .iter()
+        .any(|r| matches!(r, Err(SortError::Cancelled))));
+}
+
+/// One run of blocks that all have the same size.
+fn even_run(folder: &Arc<SortFolder>) -> Run {
+    let sorter = sorter(folder, 1, &CancellationToken::new());
+    let mut writer = sorter.writer().unwrap();
+    for i in 0..15u32 {
+        writer.push(&i.to_be_bytes(), &[1; 30]).unwrap();
+    }
+    writer.finish().unwrap();
+    sorter.finish().unwrap().remove(0)
+}
+
+#[test]
+fn a_reader_stays_failed_after_an_error() {
+    let place = place("failed");
+    let folder = SortFolder::create(&place.join("s")).unwrap();
+    let run = even_run(&folder);
+    let whole = fs::read(run.path()).unwrap();
+    let block = 16 + u32::from_le_bytes(*whole.first_chunk().unwrap()) as usize;
+    for at in [20, block + 20, 2 * block] {
+        let mut bytes = whole.clone();
+        bytes[at] ^= 1;
+        fs::write(run.path(), bytes).unwrap();
+        let mut reader = run.reader();
+        while reader.next().is_ok_and(|record| record.is_some()) {}
+        fs::write(run.path(), &whole).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(reader.next(), Err(SortError::Damaged { .. })));
+        }
+    }
+    drop(run);
+    fs::remove_dir_all(place).unwrap();
+}
+
+#[test]
+fn moved_blocks_and_bytes_after_the_last_are_found() {
+    let place = place("moved");
+    let folder = SortFolder::create(&place.join("s")).unwrap();
+    let run = even_run(&folder);
+    let whole = fs::read(run.path()).unwrap();
+    let block = 16 + u32::from_le_bytes(*whole.first_chunk().unwrap()) as usize;
+    let (first, rest) = whole.split_at(block);
+    let (second, last) = rest.split_at(block);
+    assert!(read(&run).is_ok() && !last.is_empty());
+    let cases = [
+        ([second, first, last].concat(), "checksum"),
+        ([first, first, last].concat(), "checksum"),
+        ([&whole[..], b"x"].concat(), "does not end"),
+    ];
+    for (bytes, what) in cases {
+        fs::write(run.path(), bytes).unwrap();
+        let error = read(&run).unwrap_err().to_string();
+        assert!(error.contains(what), "{error}");
+    }
+    drop(run);
+    fs::remove_dir_all(place).unwrap();
+}
+
+#[test]
+fn a_folder_is_absolute_and_a_name_cannot_leave_it() {
+    let relative = format!("grax-sort-{}-relative", std::process::id());
+    let folder = SortFolder::create(Path::new(&relative)).unwrap();
+    assert!(folder.path().is_absolute() && folder.path().ends_with(&relative));
+    let cancel = CancellationToken::new();
+    for name in ["", "../t", "a/b", "a\\b", "t.x"] {
+        let grant = Budget::new(4096).reserve(4096, &cancel).unwrap();
+        let plan = SortPlan { name, ..plan(1) };
+        let refused = Sorter::new(&folder, plan, grant, cancel.clone());
+        assert!(matches!(refused, Err(SortError::Plan(_))), "{name}");
+    }
 }

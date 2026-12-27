@@ -11,11 +11,13 @@ use super::{Grant, Run, SortError, SortFolder};
 const ENTRY: usize = 16;
 /// Keeps offsets in 32 bits and the time one sort cannot be cancelled to seconds.
 const MAX_WRITER_BYTES: usize = 512 << 20;
+/// Keeps the runs, and so what is held for each outside the budget, few.
+const MIN_WRITER_BYTES: usize = if cfg!(test) { 1 } else { 1 << 20 };
 
 /// What a sort will hold, decided before it starts.
 #[derive(Debug, Clone, Copy)]
 pub struct SortPlan {
-    /// Begins the names of the run files.
+    /// Begins the names of the run files: ASCII letters, digits, `-` and `_`.
     pub name: &'static str,
     pub writers: usize,
     /// All the memory of one writer.
@@ -43,15 +45,27 @@ impl SortPlan {
                 "a sort needs a writer and records below 64 KiB",
             ));
         }
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+        if self.name.is_empty() || !self.name.bytes().all(plain) {
+            return Err(SortError::Plan("the name of a sort is not a plain word"));
+        }
+        if !(MIN_WRITER_BYTES..=MAX_WRITER_BYTES).contains(&self.writer_bytes) {
+            return Err(SortError::Plan("a writer holds from 1 MiB to 512 MiB"));
+        }
+        if self.writers.checked_mul(self.writer_bytes).is_none() {
+            return Err(SortError::Plan("more memory than can be addressed"));
+        }
+        if self.block_bytes > self.writer_bytes {
+            return Err(SortError::Plan(
+                "a block is at most as large as the memory of a writer",
+            ));
+        }
         let least = self.block_limit() + 2 * (self.max_record + ENTRY);
         if self.writer_bytes < least {
             return Err(SortError::Budget {
                 needed: least.saturating_mul(self.writers),
                 available: self.bytes(),
             });
-        }
-        if self.writer_bytes > MAX_WRITER_BYTES {
-            return Err(SortError::Plan("a writer may hold at most 512 MiB"));
         }
         Ok(())
     }
@@ -62,7 +76,7 @@ struct Shared {
     plan: SortPlan,
     cancel: CancellationToken,
     done: Mutex<Done>,
-    /// Held as long as any writer can hold memory.
+    /// Held as long as any writer can hold memory, so it is last.
     _grant: Grant,
 }
 
@@ -111,17 +125,20 @@ impl Sorter {
         done.started += 1;
         let arena = plan.writer_bytes - plan.block_limit();
         Ok(RunWriter {
-            shared: Arc::clone(&self.0),
             arena: vec![0; arena],
             data: 0,
             entries: arena,
             block: Vec::with_capacity(plan.block_limit()),
             runs: Vec::new(),
+            shared: Arc::clone(&self.0),
         })
     }
 
     /// The runs of all writers. Refused if one was dropped, since its records would be lost.
     pub fn finish(self) -> Result<Vec<Run>, SortError> {
+        if self.0.cancel.is_cancelled() {
+            return Err(SortError::Cancelled);
+        }
         let mut done = self.0.done.lock().unwrap_or_else(PoisonError::into_inner);
         if done.finished != done.started {
             return Err(SortError::Unfinished);
@@ -132,12 +149,13 @@ impl Sorter {
 
 /// Records from the front of the arena, their index entries from the back.
 pub struct RunWriter {
-    shared: Arc<Shared>,
     arena: Vec<u8>,
     data: usize,
     entries: usize,
     block: Vec<u8>,
     runs: Vec<Run>,
+    /// Holds the grant: last, so that the memory above is freed before it is given back.
+    shared: Arc<Shared>,
 }
 
 impl RunWriter {
@@ -209,6 +227,8 @@ impl RunWriter {
     pub fn finish(mut self) -> Result<(), SortError> {
         self.check_cancel()?;
         self.write_run()?;
+        // Cancelled during the last flush still means cancelled.
+        self.check_cancel()?;
         let mut done = self
             .shared
             .done

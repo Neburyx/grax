@@ -45,8 +45,8 @@ use grax_traverse::{
     IntoTarget, ItemFn, LabelScan, Limit, MaterializeResults, NoProfile, NodesByIds, OpId,
     Operator, Predicate as KeepFn, ProfileSink, Project, ProjectFn, Remove, RemoveItemSpec,
     ResultRow, ScopeMark, SeekCandidates, SeekOpenFn, SetItemSpec, SetProp, SingleRow, Skip, Sort,
-    SortColumn, Timed, TraverseError, UnwindExpr, UnwindSource, VarLengthExpand, VarTarget,
-    WriteClause,
+    SortColumn, StoredCount, Timed, TotalFn, TraverseError, UnwindExpr, UnwindSource,
+    VarLengthExpand, VarTarget, WriteClause,
 };
 
 use crate::ast::{Expr, ExprKind};
@@ -67,6 +67,7 @@ use crate::physical::{
 use crate::profile::{annotate, ProfileOutcome};
 use crate::querylog::{log_query, QueryLogCtx};
 use crate::statement::{OrderItem, ReturnItem};
+use crate::stored_count::{skipped_operators, stored_total, Total};
 
 /// The tabular result of a read query: one column name per `RETURN` item, plus the produced rows
 /// (owned, snapshot-free [`grax_core::ResultCell`]s — `Send + 'static`, from `MaterializeResults`).
@@ -2855,8 +2856,15 @@ where
                 ..
             } => {
                 let group = self.begin_node();
-                let child = self.compile_plan(input)?;
-                let (op, slots) = self.compile_aggregate(group, child, items)?;
+                // A later segment's rows each drive its pattern again.
+                let total = stored_total(input, items).filter(|_| self.incoming.is_none());
+                let (op, slots) = match total {
+                    Some(total) => self.compile_stored_count(group, total, items)?,
+                    None => {
+                        let child = self.compile_plan(input)?;
+                        self.compile_aggregate(group, child, items)?
+                    }
+                };
                 Ok(self.maybe_distinct(group, op, *distinct, slots))
             }
             PhysicalPlan::OrderBy { input, items, .. } => {
@@ -4002,26 +4010,13 @@ where
         child: BoxedOp<'t, P>,
         items: &[AggregateItem],
     ) -> Result<(BoxedOp<'t, P>, Vec<usize>), ExecError> {
-        let next = if self.terminal {
-            None
-        } else {
-            Some(
-                self.next_scope
-                    .expect("a non-terminal segment has a successor"),
-            )
-        };
         let mut groups: Vec<GroupColumn<'t>> = Vec::new();
         let mut aggs: Vec<AggColumn<'t>> = Vec::new();
         let mut out_slots: Vec<usize> = Vec::with_capacity(items.len());
         let mut columns: Vec<String> = Vec::with_capacity(items.len());
         let sorted = std::mem::take(&mut self.sorted_items);
         for item in items {
-            let slot = match next {
-                None => self.fresh_slot(),
-                Some(scope) => agg_target_slot(item, scope).ok_or(ExecError::Unsupported(
-                    "WITH aggregate item without a carried alias",
-                ))?,
-            };
+            let slot = self.aggregate_slot(item)?;
             out_slots.push(slot);
             columns.push(agg_column_name(item));
             if item.is_aggregate {
@@ -4049,6 +4044,54 @@ where
             Box::new(Aggregate::new(id, child, groups, aggs, self.db)),
         );
         Ok((op, out_slots))
+    }
+
+    /// Where an aggregation writes `item`: a fresh slot, or the next segment's for a `WITH`.
+    fn aggregate_slot(&mut self, item: &AggregateItem) -> Result<usize, ExecError> {
+        if self.terminal {
+            return Ok(self.fresh_slot());
+        }
+        let scope = self
+            .next_scope
+            .expect("a non-terminal segment has a successor");
+        agg_target_slot(item, scope).ok_or(ExecError::Unsupported(
+            "WITH aggregate item without a carried alias",
+        ))
+    }
+
+    /// [`Compiler::compile_aggregate`] for counts that one stored total answers.
+    fn compile_stored_count(
+        &mut self,
+        group: usize,
+        total: Total,
+        items: &[AggregateItem],
+    ) -> Result<(BoxedOp<'t, P>, Vec<usize>), ExecError> {
+        // PROFILE matches these groups to the plan's operators by position.
+        for _ in 0..skipped_operators(total) {
+            self.begin_node();
+        }
+        self.sorted_items.clear();
+        let slots = items
+            .iter()
+            .map(|item| self.aggregate_slot(item))
+            .collect::<Result<Vec<_>, _>>()?;
+        if self.terminal {
+            self.outputs = slots.clone();
+            self.columns = items.iter().map(agg_column_name).collect();
+        }
+        let view = self.view;
+        let read: TotalFn<'t> = Box::new(move || {
+            Ok(match total {
+                Total::Nodes => view.node_count(),
+                Total::Label(label) => view.label_cardinality(label),
+                Total::Relationships => view.edge_count(),
+                Total::RelType(ty) => view.reltype_count(ty),
+            }?)
+        });
+        let id = self.fresh_id_for(group);
+        let op: BoxedOp<'t, P> =
+            self.maybe_timed(id, Box::new(StoredCount::new(id, read, slots.clone())));
+        Ok((op, slots))
     }
 
     /// Classify a single aggregate item's expression, which must be a **top-level** aggregate call

@@ -110,6 +110,8 @@ const V8_ITEMS: [&str; 2] = ["AfterWrites", "WriteClause"];
 
 const V9_ITEMS: [&str; 3] = ["IndexSeek", "SeekCandidates", "SeekOpenFn"];
 
+const STORED_COUNT_ITEMS: [&str; 2] = ["StoredCount", "TotalFn"];
+
 /// The root's test-only names, each under `CONTROL_GATE`.
 const GATED_ITEMS: [&str; 2] = ["control_test", "cursor_liveness"];
 
@@ -1026,16 +1028,17 @@ fn every_root_export_is_mirrored() {
         .chain(V7_ITEMS.iter())
         .chain(V8_ITEMS.iter())
         .chain(V9_ITEMS.iter())
+        .chain(STORED_COUNT_ITEMS.iter())
         .map(|s| s.to_string())
         .collect();
     assert_eq!(
         exports, expected,
-        "the crate root is exactly the §1a surface plus the V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7, V8 and V9 names"
+        "the crate root is exactly the §1a surface plus the V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7, V8, V9 and stored-count names"
     );
     assert_eq!(
         exports.len(),
-        64,
-        "V1, V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7, V8 and V9 do not overlap"
+        66,
+        "V1, V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7, V8, V9 and stored-count names do not overlap"
     );
 }
 

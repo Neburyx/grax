@@ -30,6 +30,7 @@ mod querylog;
 mod redact;
 mod span;
 mod statement;
+mod stored_count;
 
 pub use ast::{BinaryOp, Expr, ExprKind, UnaryOp};
 pub use bind::{

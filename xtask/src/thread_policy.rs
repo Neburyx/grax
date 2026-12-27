@@ -526,6 +526,7 @@ mod tests {
         assert_eq!(
             others,
             [
+                "grax-bulk-verify",
                 "grax-index-scheduler",
                 "grax-log-closer",
                 "grax-log-writer",
@@ -593,6 +594,7 @@ mod tests {
         assert_eq!(
             names,
             [
+                "grax-bulk-verify",
                 "grax-host-worker",
                 "grax-index-scheduler",
                 "grax-log-closer",

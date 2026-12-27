@@ -1,6 +1,7 @@
 //! A bulk load into a new database. Rows go into sorted table files which the engine takes over
 //! whole; until the last step the store carries a marker that keeps every open from accepting it.
 
+mod check;
 mod rows;
 
 #[cfg(any(test, feature = "fault-injection"))]
@@ -8,7 +9,9 @@ pub use rows::{
     AdjacencyWriter, BulkRows, EdgeWriter, LabelIndexWriter, NodeWriter, PairWriter, Stretch,
 };
 
+use check::{Check, Tally};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use grax_core::DatabaseId;
 
@@ -230,9 +233,9 @@ impl BulkLoad {
         }
         self.at(BulkStep::BeforeMeta)?;
         let session = SelectedInitializationSession::begin(self.store.owner()?)?;
-        write_fresh_meta(&session, DatabaseId(random_u128()?), 1, counters)?;
+        let uuid = DatabaseId(random_u128()?);
+        write_fresh_meta(&session, uuid, 1, counters)?;
         session.commit()?;
-        let meta = self.store.family_digest(CfId::Meta)?;
         self.at(BulkStep::AfterMeta)?;
         self.at(BulkStep::BeforeClose)?;
         self.store.close()?;
@@ -242,7 +245,14 @@ impl BulkLoad {
         self.store.reopen()?;
         self.unheld = false;
         self.at(BulkStep::BeforeVerify)?;
-        self.store.verify(parts, meta)?;
+        let check = Arc::new(Check::new(*counters, uuid));
+        let rows = Arc::clone(&check);
+        let tallies = self
+            .store
+            .verify(parts, move |family, tally: &mut Tally, key, value| {
+                rows.row(family, tally, key, value)
+            })?;
+        check.finish(tallies)?;
         self.at(BulkStep::AfterVerify)?;
         self.at(BulkStep::BeforeDrop)?;
         self.verify_folder()?;

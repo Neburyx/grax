@@ -3,11 +3,12 @@
 
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use rocksdb::{IngestExternalFileOptions, IteratorMode, Options, SstFileWriter};
+use rocksdb::{IngestExternalFileOptions, IteratorMode, Options, ReadOptions, SstFileWriter};
 
 use super::{
     bound_family,
@@ -150,9 +151,10 @@ fn hash_row(digest: &mut DefaultHasher, key: &[u8], value: &[u8]) {
 
 /// The count and digest of the next `limit` rows.
 fn digest_rows<K: AsRef<[u8]>, V: AsRef<[u8]>>(
-    rows: &mut impl Iterator<Item = Result<(K, V), rocksdb::Error>>,
+    mut rows: impl Iterator<Item = Result<(K, V), rocksdb::Error>>,
     limit: u64,
     latch: &WriteLatch,
+    each: &mut dyn FnMut(&[u8], &[u8]),
 ) -> Result<(u64, u64), StorageError> {
     let mut digest = DefaultHasher::new();
     let mut count = 0;
@@ -160,6 +162,7 @@ fn digest_rows<K: AsRef<[u8]>, V: AsRef<[u8]>>(
         let Some(row) = rows.next() else { break };
         let (key, value) = row.map_err(|error| latch.engine_status(&error, Site::Read))?;
         hash_row(&mut digest, key.as_ref(), value.as_ref());
+        each(key.as_ref(), value.as_ref());
         count += 1;
     }
     Ok((count, digest.finish()))
@@ -183,6 +186,75 @@ pub(crate) fn engine_file_name(name: &str) -> bool {
 
 fn mismatch(what: &str) -> StorageError {
     StorageError::Corrupt(format!("{what}: not what the load wrote"))
+}
+
+/// A range of one family's keys, and what was written there.
+struct Stretch {
+    family: CfId,
+    /// The rows and digest of the part that should be all the range holds; `meta` has none.
+    written: Option<(u64, u64)>,
+    /// The first key of the part, unless the range starts with the family.
+    from: Option<Vec<u8>>,
+    /// The first key of the next part.
+    to: Option<Vec<u8>>,
+}
+
+/// Every family cut at the first keys of its parts, which are in key order.
+fn stretches(parts: &[FamilyPart]) -> Vec<Stretch> {
+    let empty = (0, DefaultHasher::new().finish());
+    let mut all = Vec::new();
+    for family in CfId::ALL {
+        let mut own = parts
+            .iter()
+            .filter(|part| part.family == family && part.rows > 0)
+            .peekable();
+        let mut from = None;
+        loop {
+            let part = own.next();
+            let to = own.peek().map(|next| next.first.clone());
+            let written = match part {
+                Some(part) => Some((part.rows, part.digest)),
+                None => (family != CfId::Meta).then_some(empty),
+            };
+            all.push(Stretch {
+                family,
+                written,
+                from,
+                to: to.clone(),
+            });
+            if to.is_none() {
+                break;
+            }
+            from = to;
+        }
+    }
+    all
+}
+
+/// Reads one range and compares it with what was written there.
+fn verify_stretch(
+    owner: &RocksDatabaseOwner,
+    stretch: &Stretch,
+    row: &mut dyn FnMut(&[u8], &[u8]),
+) -> Result<(), StorageError> {
+    let handle = bound_family(&owner.inner, stretch.family)?;
+    let mut options = ReadOptions::default();
+    options.fill_cache(false);
+    options.set_total_order_seek(true);
+    if let Some(from) = &stretch.from {
+        options.set_iterate_lower_bound(from.clone());
+    }
+    if let Some(to) = &stretch.to {
+        options.set_iterate_upper_bound(to.clone());
+    }
+    let rows = owner
+        .inner
+        .iterator_cf_opt(&handle, options, IteratorMode::Start);
+    let seen = digest_rows(rows, u64::MAX, &owner.latch, row)?;
+    if stretch.written.is_some_and(|written| written != seen) {
+        return Err(mismatch(stretch.family.descriptor().name));
+    }
+    Ok(())
 }
 
 /// The store being loaded: the engine handle while it is open, and what every open of it shares.
@@ -383,50 +455,25 @@ impl RocksBulkStore {
         Ok(())
     }
 
-    /// The count and digest of every row of `family` as the engine reads it now.
-    pub(crate) fn family_digest(&self, family: CfId) -> Result<(u64, u64), StorageError> {
-        let owner = self.owner()?;
-        let handle = bound_family(&owner.inner, family)?;
-        let mut rows = owner.inner.iterator_cf(&handle, IteratorMode::Start);
-        digest_rows(&mut rows, u64::MAX, &owner.latch)
-    }
-
-    /// Checks every family against what was written: its parts in order, or for `meta` the digest
-    /// taken after its commit. `default` and the marker must be empty, and every ingested file
-    /// must sit in the bottom level.
-    pub(crate) fn verify(
-        &self,
+    /// Reads every row of every family once, on several threads, and hands each to `row` with
+    /// the tally of its thread. A family with parts must hold them, byte for byte, and nothing
+    /// else; `meta` has none and is left to `row`; any other family must be empty. `default` and
+    /// the marker must be empty, and every ingested file must sit in the bottom level.
+    pub(crate) fn verify<T: Default + Send + 'static>(
+        &mut self,
         parts: &[FamilyPart],
-        meta: (u64, u64),
-    ) -> Result<(), StorageError> {
+        row: impl Fn(CfId, &mut T, &[u8], &[u8]) + Send + Sync + 'static,
+    ) -> Result<Vec<T>, StorageError> {
+        let tallies = self.read_stretches(stretches(parts), row)?;
         let owner = self.owner()?;
         let db = &owner.inner;
-        for family in CfId::ALL {
-            let name = family.descriptor().name;
-            if family == CfId::Meta {
-                if self.family_digest(family)? != meta {
-                    return Err(mismatch(name));
-                }
-                continue;
-            }
-            let handle = bound_family(db, family)?;
-            let mut rows = db.iterator_cf(&handle, IteratorMode::Start);
-            for part in parts.iter().filter(|part| part.family == family) {
-                if digest_rows(&mut rows, part.rows, &owner.latch)? != (part.rows, part.digest) {
-                    return Err(mismatch(name));
-                }
-            }
-            if digest_rows(&mut rows, 1, &owner.latch)?.0 != 0 {
-                return Err(mismatch(name));
-            }
-        }
         let marker = db
             .cf_handle(UNFINISHED_FAMILY)
             .ok_or_else(|| mismatch(UNFINISHED_FAMILY))?;
         let mut marked = db.iterator_cf(&marker, IteratorMode::Start);
         let unused_empty = default_family_is_empty(db)
             .map_err(|error| owner.latch.engine_status(&error, Site::Read))?;
-        if !unused_empty || digest_rows(&mut marked, 1, &owner.latch)?.0 != 0 {
+        if !unused_empty || digest_rows(&mut marked, 1, &owner.latch, &mut |_, _| {})?.0 != 0 {
             return Err(mismatch("a family that must be empty"));
         }
         let files = db
@@ -439,7 +486,56 @@ impl RocksBulkStore {
         {
             return Err(mismatch("a table file above the bottom level"));
         }
-        Ok(())
+        Ok(tallies)
+    }
+
+    /// Reads the ranges on several threads. They share the engine handle, which the store has
+    /// again once every one of them has ended.
+    fn read_stretches<T: Default + Send + 'static>(
+        &mut self,
+        stretches: Vec<Stretch>,
+        row: impl Fn(CfId, &mut T, &[u8], &[u8]) + Send + Sync + 'static,
+    ) -> Result<Vec<T>, StorageError> {
+        self.owner()?;
+        let threads = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        let threads = threads.min(stretches.len());
+        let owner = Arc::new(self.owner.take());
+        let shared = Arc::new((stretches, AtomicUsize::new(0), row));
+        let mut started = Vec::with_capacity(threads);
+        let mut unstarted = None;
+        for _ in 0..threads {
+            let (owner, shared) = (Arc::clone(&owner), Arc::clone(&shared));
+            let read = move || -> Result<T, StorageError> {
+                let (stretches, next, row) = &*shared;
+                let mut tally = T::default();
+                let Some(owner) = owner.as_ref() else {
+                    return Ok(tally);
+                };
+                while let Some(stretch) = stretches.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    verify_stretch(owner, stretch, &mut |key, value| {
+                        row(stretch.family, &mut tally, key, value)
+                    })?;
+                }
+                Ok(tally)
+            };
+            match std::thread::Builder::new()
+                .name("grax-bulk-verify".to_owned())
+                .spawn(read)
+            {
+                Ok(thread) => started.push(thread),
+                Err(error) => {
+                    unstarted = Some(StorageError::Io(format!("a verifying thread: {error}")));
+                    break;
+                }
+            }
+        }
+        let ended: Vec<_> = started.into_iter().map(|thread| thread.join()).collect();
+        self.owner = Arc::into_inner(owner).flatten();
+        let tallies = ended
+            .into_iter()
+            .map(|ended| ended.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            .collect::<Result<Vec<T>, StorageError>>();
+        unstarted.map_or(tallies, Err)
     }
 
     /// Drops the marker, which makes the store one a normal open takes. An error does not mean

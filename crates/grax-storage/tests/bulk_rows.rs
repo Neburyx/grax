@@ -62,6 +62,8 @@ fn props(picked: &[(u32, u8)]) -> PropMap {
         5 => Value::Float(-1.5),
         6 => Value::Bytes(vec![0, 255]),
         7 => Value::List(vec![Value::Null, Value::Int(1)]),
+        8 => Value::Bool(false),
+        9 => Value::Bool(true),
         _ => Value::Map([("k".to_owned(), Value::Null)].into()),
     };
     picked
@@ -75,7 +77,7 @@ fn labels(ids: &[u32]) -> Vec<LabelId> {
 }
 
 fn graph() -> impl Strategy<Value = Graph> {
-    let picked = || prop::collection::vec((0..KEYS.len() as u32, 0..9u8), 0..3);
+    let picked = || prop::collection::vec((0..KEYS.len() as u32, 0..11u8), 0..3);
     let node = (
         prop::collection::vec(0..LABELS.len() as u32, 0..4),
         picked(),
@@ -393,13 +395,15 @@ fn a_last_node_that_nothing_refers_to_is_not_lost_in_silence() {
 fn a_stretch_of_no_ids_is_ignored() {
     let graph = fixed();
     let scratch = Scratch::new();
-    let database = scratch.path("loaded");
+    let (normal, database) = (scratch.path("normal"), scratch.path("loaded"));
+    normal_load(&normal, &graph);
     let load = begin(&database);
     let rows = load.rows().unwrap();
     let mut built = stretches(rows, &graph, 2, 1);
     built.push(rows.nodes(999).unwrap().finish().unwrap());
     built.insert(0, rows.edges(999).unwrap().finish().unwrap());
     load.finish_rows(built).unwrap();
+    assert_eq!(rows_of(&database), rows_of(&normal));
 }
 
 #[test]
@@ -414,10 +418,15 @@ fn records_hold_every_value_and_no_null_of_their_own() {
             node(1),
             node(3),
             node(5),
-            node(7),
+            (vec![1, 0, 1], vec![(0, 7), (1, 10), (2, 0)]),
             (Vec::new(), every.clone()),
+            (Vec::new(), vec![(0, 8), (1, 9)]),
         ],
-        edges: vec![(0, 1, 0, vec![(0, 4), (1, 0), (2, 7)]), (1, 1, 1, every)],
+        edges: vec![
+            (0, 1, 0, vec![(0, 4), (1, 0), (2, 7)]),
+            (1, 1, 1, every),
+            (0, 0, 0, vec![(0, 8), (1, 9)]),
+        ],
     };
     let scratch = Scratch::new();
     let database = scratch.path("loaded");
@@ -455,4 +464,40 @@ fn records_hold_every_value_and_no_null_of_their_own() {
     assert!(matches!(get(&edges[0].props, 0), Value::Float(x) if x.to_bits() == NAN_BITS));
     assert!(same(get(&edges[0].props, 2), &list));
     assert!(edges[1].props.is_empty());
+    for props in [&nodes[5].props, &edges[2].props] {
+        assert!(same(get(props, 0), &Value::Bool(false)));
+        assert!(same(get(props, 1), &Value::Bool(true)));
+    }
+}
+
+type Change = fn(&mut Graph);
+
+/// The families agree with each other, but not with the totals.
+#[test]
+fn a_reference_past_the_totals_stops_the_load() {
+    let changes: [(Change, &str); 6] = [
+        (|graph| graph.edges[0].1 = 4, "an edge outside the totals"),
+        (|graph| graph.edges[0].0 = 4, "an edge outside the totals"),
+        (|graph| graph.edges[0].2 = 3, "an edge outside the totals"),
+        (
+            |graph| graph.edges[0].3 = vec![(3, 2)],
+            "an edge outside the totals",
+        ),
+        (
+            |graph| graph.nodes[0].0 = vec![4],
+            "a node outside the totals",
+        ),
+        (
+            |graph| graph.nodes[0].1 = vec![(3, 2)],
+            "a node outside the totals",
+        ),
+    ];
+    for (change, expected) in changes {
+        let mut graph = fixed();
+        change(&mut graph);
+        let error = refusal(&graph, |load, graph| {
+            stretches(load.rows().unwrap(), graph, 2, 2)
+        });
+        assert!(error.contains(expected), "{expected}: {error}");
+    }
 }

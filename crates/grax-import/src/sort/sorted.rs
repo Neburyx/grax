@@ -43,6 +43,8 @@ impl Sorted {
     /// and before the first and after the last, hold every record once, and all records of
     /// one key are in one of them. The same keys can cut another sort. Where what belongs
     /// together is a prefix of the keys, of one length, cut at the cuts' prefixes.
+    /// Finding them takes memory outside the budget, at most about the share of the indexes,
+    /// and the cuts returned are the caller's.
     pub fn boundaries(&self, ranges: usize) -> Vec<Vec<u8>> {
         let mut keys: Vec<_> = self.runs.iter().flat_map(|run| run.index.keys()).collect();
         keys.sort_unstable();

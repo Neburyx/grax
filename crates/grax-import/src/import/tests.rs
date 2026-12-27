@@ -706,8 +706,11 @@ fn the_sorts_go_below_a_folder_that_is_given_and_leave_nothing_there() {
     assert!(seen.get());
     assert_eq!(fs::read_dir(&temp).unwrap().count(), 0);
 
-    // One that cannot be removed is named by the import that made it.
-    let kept = temp.join("stays.import-sorts");
+    // One that cannot be removed is named by the import that made it, by the folder that the
+    // caller's link led to.
+    let link = temp.with_extension("link");
+    std::os::unix::fs::symlink(&temp, &link).unwrap();
+    let kept = fs::canonicalize(&temp).unwrap().join("stays.import-sorts");
     let strange = |step| {
         if step == ImportStep::Pairs {
             fs::write(kept.join("not-mine"), "x").unwrap();
@@ -715,7 +718,7 @@ fn the_sorts_go_below_a_folder_that_is_given_and_leave_nothing_there() {
     };
     let cancel = CancellationToken::new();
     let settings = ImportSettings {
-        temp: Some(&temp),
+        temp: Some(&link),
         ..settings(1600 << 20, 2, &cancel, &strange)
     };
     let report = scratch.import(&graph(300, 3000, true), "stays", &INDEXES, &settings);

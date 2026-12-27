@@ -51,6 +51,8 @@ pub use import::{import, ImportCounts, ImportReport, ImportSettings, ImportStep}
 pub use load::{IndexName, LoadError, SinkError};
 pub use places::Place;
 pub use source::{FileReader, Source};
+#[doc(hidden)]
+pub use space::same_volume;
 pub use space::{StepRoom, VolumeRoom};
 
 pub(crate) use header::{Header, SpaceId};

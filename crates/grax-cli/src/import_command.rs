@@ -8,19 +8,20 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use grax_core::CancellationToken;
 use grax_import::{
-    import, GroupKind, ImportCounts, ImportReport, ImportSettings, ImportStep, LoadError, Options,
-    Source, Spaces, StepRoom,
+    import, same_volume, GroupKind, ImportCounts, ImportReport, ImportSettings, ImportStep,
+    LoadError, Options, Source, Spaces, StepRoom,
 };
 
 use crate::{Interruption, OutputSink, SigintInstaller};
 use arguments::{Command, Group};
+use grax_storage::bulk_work_folder;
 
 /// Between two lines of progress within a step.
 const PROGRESS: Duration = Duration::from_secs(5);
@@ -58,12 +59,12 @@ enum Event {
 }
 
 fn run(
-    command: Command,
+    mut command: Command,
     out: &mut dyn OutputSink,
     install_sigint: SigintInstaller<'_>,
 ) -> Result<(), String> {
     let database = &command.database.clone();
-    let work = beside(database, ".import-tmp");
+    let work = bulk_work_folder(database);
     if database.symlink_metadata().is_ok() {
         return Err(format!(
             "{} already exists; import only makes new databases",
@@ -75,6 +76,11 @@ fn run(
             "{} is already there, and the import does not know what it holds",
             work.display()
         ));
+    }
+    // Once: a link that is moved later moves nothing of this import.
+    if let Some(temp) = &mut command.temp {
+        *temp =
+            std::fs::canonicalize(&temp).map_err(|error| format!("{}: {error}", temp.display()))?;
     }
     let node_bytes = input_bytes(&command.nodes)?;
     let relationship_bytes = input_bytes(&command.relationships)?;
@@ -109,11 +115,13 @@ fn run(
         open(&group.files, GroupKind::Relationships { rel_type })
     });
     let relationships = relationships.collect::<Result<Vec<_>, _>>()?;
-    warn_of_room(&command, node_bytes, relationship_bytes, out);
-
     let cancel = CancellationToken::new();
-    install_sigint(interrupts(cancel.clone(), &command))?;
     let counts = ImportCounts::default();
+    let begun = Arc::new(AtomicBool::new(false));
+    // Before anything is written, which may wait for a reader that never comes.
+    install_sigint(interrupts(cancel.clone(), &command, &counts, &begun))?;
+    out.write_line_err(&chosen(&command, threads, memory));
+    warn_of_room(&command, node_bytes, relationship_bytes, out);
     let started = Instant::now();
     let (events, told) = mpsc::channel();
     let importing = {
@@ -121,6 +129,7 @@ fn run(
         let counts = ImportCounts {
             nodes: Arc::clone(&counts.nodes),
             relationships: Arc::clone(&counts.relationships),
+            published: Arc::clone(&counts.published),
         };
         // Named for the panic hook, and given the stack of a thread that works on a database.
         std::thread::Builder::new()
@@ -128,6 +137,7 @@ fn run(
             .stack_size(grax_core::STATEMENT_THREAD_STACK_BYTES)
             .spawn(move || {
                 let progress = |step| {
+                    begun.store(true, Ordering::SeqCst);
                     let _ = events.send(Event::Step(step));
                 };
                 let room = |room: &StepRoom| {
@@ -171,6 +181,18 @@ fn explained(error: &LoadError) -> String {
     }
 }
 
+/// What was chosen, so that a wrong guess of the machine is seen.
+fn chosen(command: &Command, threads: usize, memory: usize) -> String {
+    let mut line = format!("{threads} threads, {} of memory", size(memory as u64));
+    if let Some(temp) = &command.temp {
+        line += &format!(", sort files below {}", temp.display());
+    }
+    if !command.space_check {
+        line += ", room is not checked";
+    }
+    line
+}
+
 /// `path` with `suffix` added to its last name.
 fn beside(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
@@ -204,12 +226,10 @@ fn warn_of_room(command: &Command, nodes: u64, relationships: u64, out: &mut dyn
     // up to the node files or one and a half times the relationship files.
     let tables = (nodes / 10).saturating_mul(6);
     let sorts = nodes.max(relationships.saturating_add(relationships / 2));
+    let parent = parent.unwrap_or(Path::new("."));
     let places = match &command.temp {
-        Some(temp) => vec![(parent.unwrap_or(Path::new(".")), tables), (temp, sorts)],
-        None => vec![(
-            parent.unwrap_or(Path::new(".")),
-            tables.saturating_add(sorts),
-        )],
+        Some(temp) if !same_volume(parent, temp) => vec![(parent, tables), (temp, sorts)],
+        _ => vec![(parent, tables.saturating_add(sorts))],
     };
     for (folder, need) in places {
         match machine::free_bytes(folder) {
@@ -229,20 +249,29 @@ fn warn_of_room(command: &Command, nodes: u64, relationships: u64, out: &mut dyn
 fn interrupts(
     cancel: CancellationToken,
     command: &Command,
+    counts: &ImportCounts,
+    begun: &Arc<AtomicBool>,
 ) -> Arc<dyn Fn() -> Interruption + Send + Sync> {
     let database = command.database.clone();
-    let mut made = vec![database.clone(), beside(&database, ".import-tmp")];
-    if let (Some(temp), Some(name)) = (&command.temp, database.file_name()) {
-        made.push(beside(&temp.join(name), ".import-sorts"));
-    }
+    let made = [database.clone(), bulk_work_folder(&database)];
+    let sorts = command.temp.as_ref().zip(database.file_name());
+    let sorts = sorts.map(|(temp, name)| beside(&temp.join(name), ".import-sorts"));
+    let published = Arc::clone(&counts.published);
+    let begun = Arc::clone(begun);
     let presses = AtomicUsize::new(0);
     Arc::new(move || {
         if presses.fetch_add(1, Ordering::SeqCst) == 0 {
             cancel.cancel();
-            let said = "cancelling; press Ctrl-C again to stop without cleaning up";
+            let said = match published.load(Ordering::SeqCst) {
+                true => "the database is complete and the import is finishing",
+                false => "cancelling; press Ctrl-C again to stop without cleaning up",
+            };
             return Interruption::Tell(said.to_owned());
         }
-        let left = made.iter().filter(|path| path.symlink_metadata().is_ok());
+        // Before the first step, a folder of sorts that is there is not this import's.
+        let sorts = sorts.as_ref().filter(|_| begun.load(Ordering::SeqCst));
+        let left = made.iter().chain(sorts);
+        let left = left.filter(|path| path.symlink_metadata().is_ok());
         let left: Vec<_> = left.map(|path| path.display().to_string()).collect();
         Interruption::Stop(format!(
             "stopped without cleaning up; left: {}. If {} opens, it is complete",
@@ -386,6 +415,35 @@ fn size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_interrupt_names_only_what_the_import_made_and_knows_when_it_is_late() {
+        let folder = std::env::temp_dir().join(format!("grax-presses-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("db.import-sorts")).unwrap();
+        let database = folder.join("db").display().to_string();
+        let temp = format!("--temp={}", folder.display());
+        let args = [database, temp, "--nodes=n.csv".to_owned()];
+        let command = arguments::parse(args.map(OsString::from).into()).unwrap();
+        let counts = ImportCounts::default();
+        let begun = Arc::default();
+        let cancel = CancellationToken::new();
+        let pressed = || interrupts(cancel.clone(), &command, &counts, &begun);
+        let lines =
+            |pressed: Arc<dyn Fn() -> Interruption + Send + Sync>| match (pressed(), pressed()) {
+                (Interruption::Tell(first), Interruption::Stop(second)) => (first, second),
+                _ => panic!("told, then stopped"),
+            };
+
+        let (first, second) = lines(pressed());
+        assert!(first.starts_with("cancelling"), "{first}");
+        assert!(!second.contains("import-sorts"), "{second}");
+        begun.store(true, Ordering::SeqCst);
+        counts.published.store(true, Ordering::SeqCst);
+        let (first, second) = lines(pressed());
+        assert!(first.contains("finishing"), "{first}");
+        assert!(second.contains("db.import-sorts"), "{second}");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn a_step_without_room_says_how_to_go_on() {

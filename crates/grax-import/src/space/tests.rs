@@ -79,6 +79,10 @@ fn a_sort_that_is_merged_is_counted_twice_and_each_of_two_is() {
     };
     let adjacencies = need(|room| room.adjacencies(60, 0, counts, &one));
     assert_eq!(adjacencies, 2 * 130_000 * 32);
+    // Two writers, fed unevenly, can make a run more than their records fill: 3 runs' worth
+    // and a little for one, the rest for the other.
+    let two = plan(2, 28);
+    assert!(two.merges(6 * 19_362, 28) && !two.merges(5 * 19_362 + 1, 28));
     // 8 writers have at least a run each, which is more than a merge of theirs reads.
     assert!(plan(8, 28).merges(8, 28));
     // 2,600,000 bytes of ends in records of 1,200 are 2,167: 685 to a run, so 4 runs; with

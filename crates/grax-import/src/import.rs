@@ -7,7 +7,7 @@ mod tests;
 use std::cell::RefCell;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -49,6 +49,8 @@ pub struct ImportSettings<'a> {
 pub struct ImportCounts {
     pub nodes: Arc<AtomicU64>,
     pub relationships: Arc<AtomicU64>,
+    /// Set once the database is complete; what is left to do then cannot be cancelled.
+    pub published: Arc<AtomicBool>,
 }
 
 /// The steps of an import, in their order.
@@ -137,7 +139,8 @@ fn import_within<R: Read>(
     check_memory((nodes, relationships), settings.memory, settings.threads)?;
     let elsewhere = settings.temp.map(|temp| sorts_below(temp, database));
     let elsewhere = elsewhere.transpose()?;
-    let load = BulkLoad::begin(database)?;
+    let mut load = BulkLoad::begin(database)?;
+    load.publishes_to(Arc::clone(&settings.counts.published));
     // Set by the folder of the sorts itself, if it stays when it is let go.
     let sorts_stay = Arc::new(OnceLock::new());
     // Below the work folder, what stays is named when the work folder cannot be removed.
@@ -202,8 +205,8 @@ fn left(error: LoadError, left: Vec<String>) -> LoadError {
 fn sorts_below(temp: &Path, database: &Path) -> Result<PathBuf, LoadError> {
     let refused = |what: String| LoadError::Sink(what.into());
     let failed = |path: &Path, error: io::Error| refused(format!("{}: {error}", path.display()));
-    // Once, so that a change of the working folder cannot move it.
-    let temp = std::path::absolute(temp).map_err(|error| failed(temp, error))?;
+    // Once, so that neither a change of the working folder nor a link can move it.
+    let temp = std::fs::canonicalize(temp).map_err(|error| failed(temp, error))?;
     match std::fs::metadata(&temp) {
         Ok(data) if data.is_dir() => {}
         Ok(_) => return Err(refused(format!("{} is not a folder", temp.display()))),

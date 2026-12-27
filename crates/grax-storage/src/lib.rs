@@ -35,12 +35,12 @@ pub use backup::{BackupCost, BackupLimits, BackupReport};
 #[doc(hidden)]
 pub use bulk::largest_edge_record_bytes;
 #[doc(hidden)]
+pub use bulk::{bulk_work_folder, BulkCounters, BulkFailure, BulkLoad, BulkReport};
+#[doc(hidden)]
 pub use bulk::{
     AdjacencyGroup, AdjacencyWriter, BulkIndex, BulkRows, DegreeWriter, EdgeWriter, IndexWriter,
     LabelIndexWriter, LoopWriter, NodeWriter, PairWriter, RowsHandle, Stretch,
 };
-#[doc(hidden)]
-pub use bulk::{BulkCounters, BulkFailure, BulkLoad, BulkReport};
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
 pub use bulk::{BulkHook, BulkStep};

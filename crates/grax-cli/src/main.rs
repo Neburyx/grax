@@ -10,6 +10,8 @@
 use std::io::{IsTerminal, Write as _};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 // Phase 6 Slice 7, sub-slice 7a, Pass P2 REVISE round 2: the three entry points are called through
 // their fully qualified `grax_cli::` path, not brought into this module's own namespace by `use`.
@@ -52,6 +54,37 @@ impl OutputSink for ProcessOutput {
     }
 }
 
+/// The output of an import, which must go on when what it says cannot be read: a line of
+/// progress that stderr does not take is dropped.
+struct ImportOutput;
+
+impl OutputSink for ImportOutput {
+    fn write_line_out(&mut self, text: &str) -> std::io::Result<()> {
+        ProcessOutput.write_line_out(text)
+    }
+
+    fn write_line_err(&mut self, text: &str) {
+        say(text);
+    }
+
+    fn write_err_raw(&mut self, text: &str) {
+        let _ = write!(std::io::stderr(), "{text}");
+    }
+}
+
+fn say(line: &str) {
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+/// [`say`] on a thread of its own, so that a stderr nobody reads holds up no Ctrl-C.
+fn say_apart(line: String) -> Option<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("grax-say".to_owned())
+        .stack_size(grax_core::STATEMENT_THREAD_STACK_BYTES)
+        .spawn(move || say(&line))
+        .ok()
+}
+
 /// Write `result` and a newline to `w` as it formats itself, then flush.
 fn write_result_to(w: impl std::io::Write, result: &dyn std::fmt::Display) -> std::io::Result<()> {
     let mut out = std::io::BufWriter::new(w);
@@ -83,15 +116,21 @@ fn run() -> ExitCode {
     if args.next_if(|first| first == "import").is_some() {
         let mut install = |pressed: Arc<dyn Fn() -> grax_cli::Interruption + Send + Sync>| {
             let handle = move || match pressed() {
-                grax_cli::Interruption::Tell(line) => ProcessOutput.write_line_err(&line),
+                grax_cli::Interruption::Tell(line) => drop(say_apart(line)),
                 grax_cli::Interruption::Stop(line) => {
-                    ProcessOutput.write_line_err(&line);
+                    let said = say_apart(line);
+                    let until = Instant::now() + Duration::from_secs(1);
+                    while said.as_ref().is_some_and(|said| !said.is_finished())
+                        && Instant::now() < until
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
                     std::process::exit(130);
                 }
             };
             ctrlc::set_handler(handle).map_err(|error| error.to_string())
         };
-        return grax_cli::execute_import(args.collect(), &mut out, &mut install);
+        return grax_cli::execute_import(args.collect(), &mut ImportOutput, &mut install);
     }
 
     let parsed = parse_args(args);

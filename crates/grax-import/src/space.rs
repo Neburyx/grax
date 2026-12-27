@@ -198,8 +198,10 @@ impl Room<'_> {
 }
 
 /// Where the system cannot say, two folders are taken to be on one volume, which asks for more.
+/// Whether the two folders are on one volume, taken to be so where it cannot be found out.
 #[cfg(unix)]
-fn same_volume(one: &Path, other: &Path) -> bool {
+#[doc(hidden)]
+pub fn same_volume(one: &Path, other: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let volume = |path: &Path| std::fs::metadata(path).map(|data| data.dev());
     match (volume(one), volume(other)) {
@@ -209,7 +211,7 @@ fn same_volume(one: &Path, other: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn same_volume(_: &Path, _: &Path) -> bool {
+pub fn same_volume(_: &Path, _: &Path) -> bool {
     true
 }
 

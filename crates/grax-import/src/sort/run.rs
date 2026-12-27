@@ -62,13 +62,20 @@ impl SortPlan {
         self.writer_bytes - self.block_limit() - self.index_bytes()
     }
 
+    /// The records of `length` bytes of key and payload that one run holds.
+    fn run_records(&self, length: usize) -> u64 {
+        (self.arena_bytes() / (length + ENTRY)).max(1) as u64
+    }
+
     /// Whether `records` of `length` bytes of key and payload, spread over the writers, make
     /// more runs than one merge reads, so that the sort is written again when it is finished.
     pub fn merges(&self, records: u64, length: usize) -> bool {
-        let per_run = (self.arena_bytes() / (length + ENTRY)).max(1) as u64;
+        let per_run = self.run_records(length);
         let writers = self.writers.max(1) as u64;
-        let runs = records.div_ceil(writers).div_ceil(per_run);
-        runs.saturating_mul(writers) > self.fan_in() as u64
+        // The most runs any spread gives: each writer ends on one it has only begun.
+        let writers = writers.min(records);
+        let runs = writers.saturating_add((records - writers) / per_run);
+        runs > self.fan_in() as u64
     }
 
     fn check(&self) -> Result<(), SortError> {

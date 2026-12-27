@@ -15,6 +15,7 @@ Usage: grax import <new-db> --nodes[=Label:Label]=<file>,... [options]
   --threads n  --memory n[K|M|G]                     all cores, half of the memory
   --temp folder                  where the sort files go
   --no-space-check               go on where the estimate says there is no room
+A file whose name holds a comma cannot be given.
 ";
 
 /// One `--nodes` or `--relationships`.
@@ -76,6 +77,12 @@ pub(super) fn parse(args: Vec<OsString>) -> Result<Command, String> {
         }
         let value = joined.map(OsStr::to_owned).or_else(|| args.next());
         let value = value.ok_or_else(|| format!("{name} needs a value"))?;
+        // Most likely the option that was meant to follow.
+        if joined.is_none() && value.as_bytes().starts_with(b"--") {
+            return Err(format!(
+                "{name} needs a value; one that begins with -- is written {name}=value"
+            ));
+        }
         match &*name {
             "--nodes" => nodes.push(group(&name, &value)?),
             "--relationships" => {
@@ -101,6 +108,8 @@ pub(super) fn parse(args: Vec<OsString>) -> Result<Command, String> {
     }
     let database = database.filter(|path| !path.as_os_str().is_empty());
     let database = database.ok_or("no database is named")?;
+    // `db/` is `db`: what is added to the name must go to its last part.
+    let database: PathBuf = database.components().collect();
     if database.file_name().is_none() {
         return Err("the database path has no name".to_owned());
     }

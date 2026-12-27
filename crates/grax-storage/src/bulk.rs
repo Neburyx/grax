@@ -151,6 +151,16 @@ pub struct BulkLoad {
     path_lock: Arc<PathLock>,
     /// Looked at while the load is being published, until the marker goes.
     cancel: CancellationToken,
+    /// Set once the marker is gone, for whoever waits on another thread.
+    published: Arc<AtomicBool>,
+}
+
+/// The folder a load into `database` keeps its work files in.
+#[doc(hidden)]
+pub fn bulk_work_folder(database: &Path) -> PathBuf {
+    let mut work = database.as_os_str().to_owned();
+    work.push(".import-tmp");
+    PathBuf::from(work)
 }
 
 impl BulkLoad {
@@ -158,6 +168,12 @@ impl BulkLoad {
     /// `<path>.import-tmp`.
     pub fn begin(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         Self::begin_hooked(path.as_ref(), None, |_| {})
+    }
+
+    /// Has `flag` set when the database is published.
+    #[doc(hidden)]
+    pub fn publishes_to(&mut self, flag: Arc<AtomicBool>) {
+        self.published = flag;
     }
 
     #[cfg(any(test, feature = "fault-injection"))]
@@ -196,6 +212,7 @@ impl BulkLoad {
             #[cfg(any(test, feature = "fault-injection"))]
             after_given_up: None,
             publishing: false,
+            published: Arc::default(),
             unheld: false,
             path_lock: Arc::new(admission.into_path_lock()),
             cancel: CancellationToken::new(),
@@ -212,9 +229,8 @@ impl BulkLoad {
         self.verify_folder()?;
         self.store_mut()?.create()?;
         self.at(BulkStep::Created)?;
-        let mut work = self.path.clone().into_os_string();
-        work.push(".import-tmp");
-        self.work = Some(Arc::new(OwnedFolder::create(Path::new(&work))?));
+        let work = bulk_work_folder(&self.path);
+        self.work = Some(Arc::new(OwnedFolder::create(&work)?));
         self.at(BulkStep::WorkFolderMade)
     }
 
@@ -328,6 +344,7 @@ impl BulkLoad {
         self.check_cancel()?;
         self.publishing = true;
         self.store.drop_marker()?;
+        self.published.store(true, Ordering::SeqCst);
         self.at(BulkStep::AfterDrop)?;
         self.at(BulkStep::BeforeFinalClose)?;
         self.store_mut()?.close()?;

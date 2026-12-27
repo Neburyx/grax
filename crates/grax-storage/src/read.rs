@@ -3,7 +3,8 @@
 use std::{marker::PhantomData, rc::Rc};
 
 use grax_core::{
-    DatabaseId, EdgeId, EdgeSnapshot, LabelId, NodeId, NodeSnapshot, RelTypeId, Reservation,
+    DatabaseId, EdgeId, EdgeSnapshot, LabelId, NodeId, NodeSnapshot, PropKeyId, RelTypeId,
+    Reservation, Value,
 };
 
 use crate::{
@@ -363,6 +364,33 @@ pub(crate) fn read_edge(
             dst: record.dst,
             props: record.props,
         }))
+    })
+}
+
+/// One property of a node, decoding no other: `None` when the node is absent, `Some(None)` when it
+/// has no such property.
+pub(crate) fn read_node_property(
+    reader: &impl PointRead,
+    id: NodeId,
+    key: PropKeyId,
+) -> Result<Option<Option<Value>>, StorageError> {
+    reader.inspect_point(CfId::Nodes, LogicalValue::U64(id.get()), |bytes| {
+        bytes
+            .map(|bytes| record::node_record_property(bytes, key))
+            .transpose()
+    })
+}
+
+/// As [`read_node_property`], for an edge.
+pub(crate) fn read_edge_property(
+    reader: &impl PointRead,
+    id: EdgeId,
+    key: PropKeyId,
+) -> Result<Option<Option<Value>>, StorageError> {
+    reader.inspect_point(CfId::Edges, LogicalValue::U64(id.get()), |bytes| {
+        bytes
+            .map(|bytes| record::edge_record_property(bytes, key))
+            .transpose()
     })
 }
 

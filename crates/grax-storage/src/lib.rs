@@ -158,7 +158,7 @@ use crate::kv::{
 };
 use grax_core::{
     DatabaseId, EdgeId, EdgeSnapshot, LabelId, MemoryGovernor, MemoryOwner, NodeId, NodeSnapshot,
-    PropKeyId, RelTypeId, Reservation,
+    PropKeyId, RelTypeId, Reservation, Value,
 };
 
 /// Storage-layer errors.
@@ -660,6 +660,18 @@ pub trait QueryReadProduct:
 {
     fn node(&self, id: NodeId, db: DatabaseId) -> Result<Option<NodeSnapshot>, StorageError>;
     fn edge(&self, id: EdgeId, db: DatabaseId) -> Result<Option<EdgeSnapshot>, StorageError>;
+    /// One property of a node: `None` when the node is absent, `Some(None)` when it has no such
+    /// property.
+    fn node_property(
+        &self,
+        id: NodeId,
+        key: PropKeyId,
+    ) -> Result<Option<Option<Value>>, StorageError>;
+    fn edge_property(
+        &self,
+        id: EdgeId,
+        key: PropKeyId,
+    ) -> Result<Option<Option<Value>>, StorageError>;
     fn peek_node_extra_bytes(
         &self,
         id: NodeId,
@@ -1127,6 +1139,22 @@ impl QueryReadProduct for SnapshotRead {
         SnapshotRead::edge(self, id, db)
     }
 
+    fn node_property(
+        &self,
+        id: NodeId,
+        key: PropKeyId,
+    ) -> Result<Option<Option<Value>>, StorageError> {
+        read::read_node_property(self.lease(), id, key)
+    }
+
+    fn edge_property(
+        &self,
+        id: EdgeId,
+        key: PropKeyId,
+    ) -> Result<Option<Option<Value>>, StorageError> {
+        read::read_edge_property(self.lease(), id, key)
+    }
+
     fn peek_node_extra_bytes(
         &self,
         id: NodeId,
@@ -1179,6 +1207,24 @@ impl QueryReadProduct for LocalRead<'_> {
 
     fn edge(&self, id: EdgeId, db: DatabaseId) -> Result<Option<EdgeSnapshot>, StorageError> {
         LocalRead::edge(self, id, db)
+    }
+
+    fn node_property(
+        &self,
+        id: NodeId,
+        key: PropKeyId,
+    ) -> Result<Option<Option<Value>>, StorageError> {
+        self.check_ingest_policy()?;
+        read::read_node_property(self.selected(), id, key)
+    }
+
+    fn edge_property(
+        &self,
+        id: EdgeId,
+        key: PropKeyId,
+    ) -> Result<Option<Option<Value>>, StorageError> {
+        self.check_ingest_policy()?;
+        read::read_edge_property(self.selected(), id, key)
     }
 
     fn peek_node_extra_bytes(

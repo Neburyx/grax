@@ -19,7 +19,7 @@ use crate::order_key;
 use crate::prop_index::{
     CatalogRow, Generation, IndexId, IndexJobId, IndexState, JobKind, JobRecord, JobStatus,
 };
-use crate::record::{decode, encode, probe_edge, probe_node, NodeRecord, PropFacts};
+use crate::record::{encode, node_record_picked, probe_edge, probe_node, PropFacts};
 use crate::tables::{
     self as t, k_degree, k_gen, k_index_def, k_label, k_node_ty, k_out, k_pair, k_prop_index,
 };
@@ -76,6 +76,8 @@ pub(super) struct Tally {
     meta: Vec<(Vec<u8>, Vec<u8>)>,
     /// The rows that say which indexes there are.
     catalog: Vec<CatalogRows>,
+    /// The indexes whose label the node being read has.
+    applying: Vec<u32>,
     /// The highest node of each indexed label.
     highest: BTreeMap<u32, u64>,
     /// What was wrong with a row by itself.
@@ -89,6 +91,7 @@ impl Default for Tally {
             sums: [0; SUMS.len()],
             meta: Vec::new(),
             catalog: Vec::new(),
+            applying: Vec::new(),
             highest: BTreeMap::new(),
             bad: None,
         }
@@ -159,12 +162,17 @@ impl Check {
                 let id = number(family.descriptor().key, key)?;
                 let counters = &self.counters;
                 let (mut previous, mut ascending, mut known) = (None, true, true);
+                let mut applying = std::mem::take(&mut tally.applying);
+                applying.clear();
                 let props = probe_node(value, |label| {
                     ascending &= previous.is_none_or(|previous| previous < label.get());
                     previous = Some(label.get());
                     known &= u64::from(label.get()) < counters.next_label;
                     add(tally, Sum::LabelIndex, &k_label(label.get(), id), &[]);
                     add(tally, Sum::LabelCounts, &label.get().to_be_bytes(), &[]);
+                    let indexes = (0u32..).zip(&self.indexes);
+                    let of_label = indexes.filter(|(_, index)| index.0 == label);
+                    applying.extend(of_label.map(|(number, _)| number));
                 })
                 .map_err(|_| "a node record")?;
                 if !ascending {
@@ -173,7 +181,8 @@ impl Check {
                 if id >= counters.node_count || !known || !self.sound(props)? {
                     return Err("a node outside the totals");
                 }
-                self.indexed(tally, id, value)?;
+                self.indexed(tally, id, &applying, value)?;
+                tally.applying = applying;
             }
             CfId::Edges => {
                 let id = number(family.descriptor().key, key)?;
@@ -295,23 +304,39 @@ impl Check {
         Ok(())
     }
 
-    /// Adds the entries a node has in the indexes, and notes it for their watermarks.
-    fn indexed(&self, tally: &mut Tally, id: u64, value: &[u8]) -> Result<(), &'static str> {
-        if self.indexes.is_empty() {
+    /// Adds the entries a node has in the indexes of its labels, and notes it for their
+    /// watermarks.
+    fn indexed(
+        &self,
+        tally: &mut Tally,
+        id: u64,
+        applying: &[u32],
+        record: &[u8],
+    ) -> Result<(), &'static str> {
+        if applying.is_empty() {
             return Ok(());
         }
-        let record: NodeRecord = decode(value).map_err(|_| "a node record")?;
-        for (number, &(label, prop)) in (0u32..).zip(&self.indexes) {
-            if !record.labels.contains(&label) {
-                continue;
-            }
-            let highest = tally.highest.entry(label.get()).or_default();
+        let index = |number: u32| self.indexes[number as usize];
+        for &number in applying {
+            let highest = tally.highest.entry(index(number).0.get()).or_default();
             *highest = id.max(*highest);
-            if let Some(value) = record.props.get(&prop) {
-                let value = order_key::encode(value).map_err(|_| "a value no index holds")?;
+        }
+        let mut refused = false;
+        let wanted = |key| applying.iter().any(|&number| index(number).1 == key);
+        node_record_picked(record, wanted, |key, value| {
+            let Ok(value) = order_key::encode(&value) else {
+                refused = true;
+                return;
+            };
+            for &number in applying.iter().filter(|&&number| index(number).1 == key) {
+                let expected = self.hash(&k_prop_index(number, 0, &value, id), &[]);
                 let at = &mut tally.sums[Sum::IndexEntries as usize];
-                *at = at.wrapping_add(self.hash(&k_prop_index(number, 0, &value, id), &[]));
+                *at = at.wrapping_add(expected);
             }
+        })
+        .map_err(|_| "a node record")?;
+        if refused {
+            return Err("a value no index holds");
         }
         Ok(())
     }

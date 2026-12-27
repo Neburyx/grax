@@ -29,8 +29,8 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 
 use grax_core::cmp::{self, Trilean};
-use grax_core::{DatabaseId, NodeId, PropKeyId, Value};
-use grax_storage::{Catalog, QueryReadProduct, RefCatalog};
+use grax_core::{DatabaseId, EdgeId, NodeId, PropKeyId, Value};
+use grax_storage::{Catalog, QueryReadProduct};
 use grax_traverse::{EvalCell, Frame, TraverseError};
 
 use crate::ast::{BinaryOp, Expr, ExprKind, UnaryOp};
@@ -210,18 +210,29 @@ fn from_trilean(t: Trilean) -> EvalCell {
 // Entity hydration + property/label/function access.
 // --------------------------------------------------------------------------------------------
 
-/// One property of a hydrated node, or `NULL` if absent (missing ≡ null, ADR-069 / value-semantics
+/// One property of a stored node, or `NULL` if absent (missing ≡ null, ADR-069 / value-semantics
 /// §3). `prop` must be an interned id; an un-interned key is definitely absent.
-fn read_node_prop<R: QueryReadProduct>(
+pub(crate) fn read_node_prop<R: QueryReadProduct>(
     id: NodeId,
     prop: PropKeyId,
-    ctx: &EvalCtx<'_, R>,
+    view: &R,
 ) -> Result<Value, TraverseError> {
-    let snap = ctx
-        .view
-        .node(id, ctx.db)?
+    let value = view
+        .node_property(id, prop)?
         .ok_or(TraverseError::DanglingNode(id))?;
-    Ok(snap.props.get(&prop).cloned().unwrap_or(Value::Null))
+    Ok(value.unwrap_or(Value::Null))
+}
+
+/// As [`read_node_prop`], for a relationship.
+pub(crate) fn read_edge_prop<R: QueryReadProduct>(
+    id: EdgeId,
+    prop: PropKeyId,
+    view: &R,
+) -> Result<Value, TraverseError> {
+    let value = view
+        .edge_property(id, prop)?
+        .ok_or(TraverseError::DanglingEdge(id))?;
+    Ok(value.unwrap_or(Value::Null))
 }
 
 /// `base.key` as an expression reads it, for a caller that holds no expression. The name is looked
@@ -230,12 +241,13 @@ pub(crate) fn property_of<R: QueryReadProduct>(
     base: &EvalCell,
     key: &str,
     view: &R,
+    catalog: &dyn Catalog,
     db: DatabaseId,
     strict_properties: bool,
 ) -> Result<EvalCell, TraverseError> {
     let ctx = EvalCtx {
         view,
-        catalog: &RefCatalog::new(view),
+        catalog,
         params: &HashMap::new(),
         scope: &BTreeMap::new(),
         db,
@@ -269,20 +281,19 @@ fn read_property<R: QueryReadProduct>(
         EvalCell::NodeRef(id) => {
             let prop = ctx.catalog.propkey_id(key)?;
             match prop {
-                Some(pk) => Ok(EvalCell::Value(read_node_prop(*id, pk, ctx)?)),
+                Some(pk) => Ok(EvalCell::Value(read_node_prop(*id, pk, ctx.view)?)),
                 None => Ok(null()),
             }
         }
         EvalCell::EdgeRef(e) => {
-            let prop = ctx.catalog.propkey_id(key)?;
-            let snap = ctx
-                .view
+            if let Some(pk) = ctx.catalog.propkey_id(key)? {
+                return Ok(EvalCell::Value(read_edge_prop(*e, pk, ctx.view)?));
+            }
+            // A key no record has still reads the relationship, which may be gone.
+            ctx.view
                 .edge(*e, ctx.db)?
                 .ok_or(TraverseError::DanglingEdge(*e))?;
-            Ok(EvalCell::Value(
-                prop.and_then(|pk| snap.props.get(&pk).cloned())
-                    .unwrap_or(Value::Null),
-            ))
+            Ok(null())
         }
         // A map value's `.key` path reads the surface-name key (e.g. `properties(n).name`).
         EvalCell::Value(Value::Map(m)) => {

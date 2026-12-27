@@ -41,7 +41,8 @@ use grax_topology::{StoreProductTopology, Topology, TopologyImpl};
 use grax_traverse::{
     aggregate_over, AggColumn, AggKind, Aggregate, AllNodesScan, Caps, CollectProfile, Distinct,
     EvalCell, ExecCtx, Expand, Frame, GroupColumn, MaterializeResults, NoProfile, OpId, Operator,
-    ProfileSink, Project, ProjectFn, ScopeMark, SingleRow, Sort, SortColumn, Timed, TraverseError,
+    ProfileSink, Project, ProjectFn, ScopeMark, SingleRow, Sort, SortColumn, StoredCount, Timed,
+    TotalFn, TraverseError,
 };
 
 type BoxedOp<'t, P> = Box<dyn Operator<P> + 't>;
@@ -509,4 +510,16 @@ fn breaker_then_expand_flow_runs_over_both_backings() {
         Flow::BreakerThenExpand { mark: false },
         &[],
     );
+}
+
+/// `execute.rs`'s `compile_stored_count`: a boxed read of one total and the slots it fills.
+#[test]
+fn stored_count_flow() {
+    let governor = MemoryGovernor::new(1 << 20);
+    let ctx = ExecCtx::new(&NoProfile, &governor, Caps::default());
+    let read: TotalFn<'_> = Box::new(|| Ok(3));
+    let mut op = StoredCount::new(OpId(0), read, vec![0]);
+    let mut frame = Frame::new(1, 0);
+    assert!(op.next(&mut frame, &ctx).unwrap());
+    assert!(!op.next(&mut frame, &ctx).unwrap());
 }

@@ -45,8 +45,8 @@ use grax_traverse::{
     IntoTarget, ItemFn, LabelScan, Limit, MaterializeResults, NoProfile, NodesByIds, OpId,
     Operator, Predicate as KeepFn, ProfileSink, Project, ProjectFn, Remove, RemoveItemSpec,
     ResultRow, ScopeMark, SeekCandidates, SeekOpenFn, SetItemSpec, SetProp, SingleRow, Skip, Sort,
-    SortColumn, Timed, TraverseError, UnwindExpr, UnwindSource, VarLengthExpand, VarTarget,
-    WriteClause,
+    SortColumn, StoredCount, Timed, TotalFn, TraverseError, UnwindExpr, UnwindSource,
+    VarLengthExpand, VarTarget, WriteClause,
 };
 
 use crate::ast::{Expr, ExprKind};
@@ -55,7 +55,9 @@ use crate::bind::{
     BoundRemoveClause, BoundRemoveItem, BoundSetClause, BoundSetItem, BoundValueAnchorSource,
     NodeBinding, Slot,
 };
-use crate::eval::{eval, eval_predicate, pred_eq_cell, property_of, EvalCtx};
+use crate::eval::{
+    eval, eval_predicate, pred_eq_cell, property_of, read_edge_prop, read_node_prop, EvalCtx,
+};
 use crate::explain::render_plan_with_caps;
 use crate::logical::AggregateItem;
 use crate::optimize::{SeekAtom, SeekSource, ValueSource};
@@ -67,6 +69,8 @@ use crate::physical::{
 use crate::profile::{annotate, ProfileOutcome};
 use crate::querylog::{log_query, QueryLogCtx};
 use crate::statement::{OrderItem, ReturnItem};
+use crate::statement_catalog::StatementCatalog;
+use crate::stored_count::{skipped_operators, stored_total, Total};
 
 /// The tabular result of a read query: one column name per `RETURN` item, plus the produced rows
 /// (owned, snapshot-free [`grax_core::ResultCell`]s — `Send + 'static`, from `MaterializeResults`).
@@ -248,6 +252,7 @@ fn correlated_value<R: QueryReadProduct>(
     source: &BoundValueAnchorSource,
     frame: &Frame,
     view: &R,
+    catalog: &dyn Catalog,
     db: DatabaseId,
     writing: bool,
 ) -> Result<Option<Value>, TraverseError> {
@@ -257,7 +262,7 @@ fn correlated_value<R: QueryReadProduct>(
             _ => None,
         },
         BoundValueAnchorSource::OtherField { slot, field } => {
-            match property_of(frame.get(slot.0), field, view, db, writing)? {
+            match property_of(frame.get(slot.0), field, view, catalog, db, writing)? {
                 grax_traverse::EvalCell::Value(value) => Some(value),
                 _ => None,
             }
@@ -268,16 +273,15 @@ fn correlated_value<R: QueryReadProduct>(
                 return Ok(None);
             };
             match property {
-                BoundPropKey::Known(property) => {
-                    let snapshot = view
-                        .node(*node, db)?
-                        .ok_or(TraverseError::DanglingNode(*node))?;
-                    snapshot.props.get(property).cloned()
+                BoundPropKey::Known(property) => view
+                    .node_property(*node, *property)?
+                    .ok_or(TraverseError::DanglingNode(*node))?,
+                BoundPropKey::Unknown(name) => {
+                    match property_of(cell, name, view, catalog, db, writing)? {
+                        grax_traverse::EvalCell::Value(value) => Some(value),
+                        _ => None,
+                    }
                 }
-                BoundPropKey::Unknown(name) => match property_of(cell, name, view, db, writing)? {
-                    grax_traverse::EvalCell::Value(value) => Some(value),
-                    _ => None,
-                },
             }
         }
     };
@@ -288,12 +292,13 @@ fn correlated_equality_value<R: QueryReadProduct>(
     sources: &[BoundValueAnchorSource],
     frame: &Frame,
     view: &R,
+    catalog: &dyn Catalog,
     db: DatabaseId,
     writing: bool,
 ) -> Result<Option<Value>, TraverseError> {
     let mut equality = None;
     for source in sources {
-        let Some(value) = correlated_value(source, frame, view, db, writing)? else {
+        let Some(value) = correlated_value(source, frame, view, catalog, db, writing)? else {
             return Ok(None);
         };
         match &equality {
@@ -1089,6 +1094,7 @@ where
     // `params` at most once for this whole execution -- never once per compile (`ParamCache`'s own
     // doc).
     let param_cache = ParamCache::default();
+    let names = StatementCatalog::new(catalog, writes(physical));
 
     let n_ops = {
         let dummy = NoProfile;
@@ -1097,7 +1103,7 @@ where
             scopes,
             read,
             topology,
-            catalog,
+            &names,
             params,
             &param_cache,
             db,
@@ -1121,7 +1127,7 @@ where
         scopes,
         read,
         topology,
-        catalog,
+        &names,
         params,
         &param_cache,
         db,
@@ -2066,7 +2072,7 @@ where
         rel_count: 0,
         incoming: None,
         writes: Vec::new(),
-        writing: query.segments.iter().any(plan_writes),
+        writing: writes(physical),
         cur_scope: &EMPTY_SCOPE,
         next_scope: None,
         sorted_items: Vec::new(),
@@ -2304,12 +2310,13 @@ where
     // One compile per call, so a call-local cache is sufficient here (see `ParamCache`'s own doc —
     // cross-compile sharing only matters for `execute_profile_inner`'s two independent compiles).
     let param_cache = ParamCache::default();
+    let names = StatementCatalog::new(catalog, writes(physical));
     let compiled = compile_query_product(
         physical,
         scopes,
         read,
         topology,
-        catalog,
+        &names,
         params,
         &param_cache,
         db,
@@ -2459,12 +2466,13 @@ where
     // takes `compile_query`'s typed deferral without mutation. One
     // compile per call, so a call-local cache is sufficient (see `ParamCache`'s own doc).
     let param_cache = ParamCache::default();
+    let names = StatementCatalog::new(catalog, writes(physical));
     let compiled = compile_query_product(
         physical,
         scopes,
         read,
         topology,
-        catalog,
+        &names,
         params,
         &param_cache,
         db,
@@ -2855,8 +2863,15 @@ where
                 ..
             } => {
                 let group = self.begin_node();
-                let child = self.compile_plan(input)?;
-                let (op, slots) = self.compile_aggregate(group, child, items)?;
+                // A later segment's rows each drive its pattern again.
+                let total = stored_total(input, items).filter(|_| self.incoming.is_none());
+                let (op, slots) = match total {
+                    Some(total) => self.compile_stored_count(group, total, items)?,
+                    None => {
+                        let child = self.compile_plan(input)?;
+                        self.compile_aggregate(group, child, items)?
+                    }
+                };
                 Ok(self.maybe_distinct(group, op, *distinct, slots))
             }
             PhysicalPlan::OrderBy { input, items, .. } => {
@@ -3359,12 +3374,14 @@ where
                     .flatten();
                 if let Some(sources) = correlated_sources {
                     let status = selected_index_status(view, selected)?;
+                    let catalog = self.catalog;
                     let db = self.db;
                     let writing = self.writing;
                     let seek: AppliedSeekFn<'t, P> =
                         Box::new(move |frame, ctx: &ExecCtx<'_, P>| {
-                            let Some(value) =
-                                correlated_equality_value(&sources, frame, view, db, writing)?
+                            let Some(value) = correlated_equality_value(
+                                &sources, frame, view, catalog, db, writing,
+                            )?
                             else {
                                 return Ok(
                                     Box::new(std::iter::empty()) as Box<dyn Iterator<Item = _>>
@@ -3797,8 +3814,7 @@ where
                     }
                     Check::NodeProp { slot, prop, value } => {
                         let id = frame.node_at(*slot)?;
-                        let snap = view.node(id, db)?.ok_or(TraverseError::DanglingNode(id))?;
-                        let actual = snap.props.get(prop).cloned().unwrap_or(Value::Null);
+                        let actual = read_node_prop(id, *prop, view)?;
                         prop_matches(&actual, value, frame, &ectx)?
                     }
                     Check::EdgeProp { slot, prop, value } => {
@@ -3806,10 +3822,7 @@ where
                             .get(*slot)
                             .as_edge()
                             .ok_or(TraverseError::SlotNotNode(*slot))?;
-                        let snap = view
-                            .edge(eid, db)?
-                            .ok_or(TraverseError::DanglingEdge(eid))?;
-                        let actual = snap.props.get(prop).cloned().unwrap_or(Value::Null);
+                        let actual = read_edge_prop(eid, *prop, view)?;
                         prop_matches(&actual, value, frame, &ectx)?
                     }
                     Check::Where { expr } => eval_predicate(expr, frame, &ectx)? == Trilean::True,
@@ -4002,26 +4015,13 @@ where
         child: BoxedOp<'t, P>,
         items: &[AggregateItem],
     ) -> Result<(BoxedOp<'t, P>, Vec<usize>), ExecError> {
-        let next = if self.terminal {
-            None
-        } else {
-            Some(
-                self.next_scope
-                    .expect("a non-terminal segment has a successor"),
-            )
-        };
         let mut groups: Vec<GroupColumn<'t>> = Vec::new();
         let mut aggs: Vec<AggColumn<'t>> = Vec::new();
         let mut out_slots: Vec<usize> = Vec::with_capacity(items.len());
         let mut columns: Vec<String> = Vec::with_capacity(items.len());
         let sorted = std::mem::take(&mut self.sorted_items);
         for item in items {
-            let slot = match next {
-                None => self.fresh_slot(),
-                Some(scope) => agg_target_slot(item, scope).ok_or(ExecError::Unsupported(
-                    "WITH aggregate item without a carried alias",
-                ))?,
-            };
+            let slot = self.aggregate_slot(item)?;
             out_slots.push(slot);
             columns.push(agg_column_name(item));
             if item.is_aggregate {
@@ -4049,6 +4049,54 @@ where
             Box::new(Aggregate::new(id, child, groups, aggs, self.db)),
         );
         Ok((op, out_slots))
+    }
+
+    /// Where an aggregation writes `item`: a fresh slot, or the next segment's for a `WITH`.
+    fn aggregate_slot(&mut self, item: &AggregateItem) -> Result<usize, ExecError> {
+        if self.terminal {
+            return Ok(self.fresh_slot());
+        }
+        let scope = self
+            .next_scope
+            .expect("a non-terminal segment has a successor");
+        agg_target_slot(item, scope).ok_or(ExecError::Unsupported(
+            "WITH aggregate item without a carried alias",
+        ))
+    }
+
+    /// [`Compiler::compile_aggregate`] for counts that one stored total answers.
+    fn compile_stored_count(
+        &mut self,
+        group: usize,
+        total: Total,
+        items: &[AggregateItem],
+    ) -> Result<(BoxedOp<'t, P>, Vec<usize>), ExecError> {
+        // PROFILE matches these groups to the plan's operators by position.
+        for _ in 0..skipped_operators(total) {
+            self.begin_node();
+        }
+        self.sorted_items.clear();
+        let slots = items
+            .iter()
+            .map(|item| self.aggregate_slot(item))
+            .collect::<Result<Vec<_>, _>>()?;
+        if self.terminal {
+            self.outputs = slots.clone();
+            self.columns = items.iter().map(agg_column_name).collect();
+        }
+        let view = self.view;
+        let read: TotalFn<'t> = Box::new(move || {
+            Ok(match total {
+                Total::Nodes => view.node_count(),
+                Total::Label(label) => view.label_cardinality(label),
+                Total::Relationships => view.edge_count(),
+                Total::RelType(ty) => view.reltype_count(ty),
+            }?)
+        });
+        let id = self.fresh_id_for(group);
+        let op: BoxedOp<'t, P> =
+            self.maybe_timed(id, Box::new(StoredCount::new(id, read, slots.clone())));
+        Ok((op, slots))
     }
 
     /// Classify a single aggregate item's expression, which must be a **top-level** aggregate call
@@ -4705,6 +4753,14 @@ fn keys_sorting_by_an_item(input: &PhysicalPlan, keys: &[OrderItem]) -> Vec<Expr
         })
         .map(|key| key.expr.clone())
         .collect()
+}
+
+/// Whether the statement has a write clause.
+fn writes(physical: &PhysicalParsedStatement) -> bool {
+    match &physical.statement {
+        PhysicalStatement::Query(query) => query.segments.iter().any(plan_writes),
+        PhysicalStatement::CreateIndex(_) | PhysicalStatement::DropIndex(_) => false,
+    }
 }
 
 /// Whether `plan` has a write clause.

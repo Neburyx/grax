@@ -100,11 +100,20 @@ fn sought_in<R: QueryReadProduct>(view: &R, plan: &str) -> String {
 }
 
 fn answer(db: &Database, src: &str, values: &HashMap<String, Value>) -> Vec<String> {
+    answer_within(db, 1 << 24, src, values)
+}
+
+fn answer_within(
+    db: &Database,
+    bytes: usize,
+    src: &str,
+    values: &HashMap<String, Value>,
+) -> Vec<String> {
     let view = db.snapshot_read().unwrap();
     let prepared =
         prepare_statement_with_values(&parse_statement(src).unwrap(), &view, values).unwrap();
     let topology = StoreProductTopology::new(db.snapshot_read().unwrap());
-    let governor = MemoryGovernor::new(1 << 24);
+    let governor = MemoryGovernor::new(bytes);
     let mut rows = Rows::default();
     execute_chunked_into_sink(
         &prepared.physical,
@@ -421,6 +430,10 @@ fn a_list_the_index_cannot_serve_leaves_the_other_filters_sought() {
             let alone = plan_of(&view, &query("t.votes IN $votes"), &values);
             assert!(!alone.contains("IndexSeekScan"));
         }
+        // The keys do not fit, so the label is scanned.
+        let refused = given([("votes", ints(0..2000))]);
+        let src = query("t.votes IN $votes");
+        assert_eq!(answer_within(db, 1 << 17, &src, &refused).len(), 1000);
         let longest = given([("votes", ints(0..100_000))]);
         assert!(plan_of(&view, &query("t.votes IN $votes"), &longest).contains("In("));
     });

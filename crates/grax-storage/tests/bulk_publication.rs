@@ -359,7 +359,7 @@ fn a_failure_before_publication_removes_both_folders_and_one_after_it_removes_ne
         assert_eq!(database.exists(), published || left, "{step:?}");
         assert_eq!(
             error.to_string().contains("left in place"),
-            left,
+            left || published,
             "{step:?}"
         );
         if left {
@@ -687,4 +687,41 @@ fn a_folder_that_cannot_be_checked_is_named_as_such() {
         assert!(error.contains("could not be checked"), "{error}");
     }
     std::fs::set_permissions(&database, mode(0o700)).unwrap();
+}
+
+#[test]
+fn a_file_saved_in_the_database_folder_survives_a_failed_load() {
+    let reference = Scratch::new();
+    let source = source(&reference);
+    let scratch = Scratch::new();
+    let database = scratch.path("loaded");
+    let hook: BulkHook = Box::new(|step, path| {
+        if step != BulkStep::BeforeMeta {
+            return Ok(());
+        }
+        std::fs::write(path.join("people.csv"), b"name").unwrap();
+        Err(StorageError::Io("injected".to_owned()))
+    });
+    let error = run(&database, &source, hook, small_files()).unwrap_err();
+    assert!(error.to_string().contains("left in place"), "{error}");
+    assert_eq!(std::fs::read(database.join("people.csv")).unwrap(), b"name");
+    assert!(database.join("CURRENT").exists());
+}
+
+#[test]
+fn a_replaced_work_folder_is_not_reported_as_left_over() {
+    let scratch = Scratch::new();
+    let database = scratch.path("loaded");
+    let work = work_folder(&database);
+    let hook: BulkHook = Box::new(move |step, _| {
+        if step == BulkStep::AfterDrop {
+            std::fs::rename(&work, work.with_extension("moved")).unwrap();
+            std::fs::create_dir(&work).unwrap();
+        }
+        Ok(())
+    });
+    let load = BulkLoad::begin_for_test(&database, hook, small_files()).unwrap();
+    let report = load.finish(Vec::new(), BulkCounters::default()).unwrap();
+    assert_eq!(report.work_folder_left, None);
+    assert!(work_folder(&database).exists());
 }

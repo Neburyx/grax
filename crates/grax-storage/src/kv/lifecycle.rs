@@ -377,7 +377,9 @@ impl OwnedFolder {
         std::fs::create_dir(path).map_err(|error| {
             StorageError::Io(format!("cannot create {}: {error}", path.display()))
         })?;
-        let (pin, identity) = open_directory_pin(path)?;
+        let (pin, identity) = open_directory_pin(path).map_err(|error| {
+            StorageError::Io(format!("{error}; left in place: {}", path.display()))
+        })?;
         let io = |error| StorageError::Io(format!("cannot list {}: {error}", path.display()));
         if std::fs::read_dir(path).map_err(io)?.next().is_some() {
             return Err(StorageError::Io(format!(
@@ -423,15 +425,16 @@ impl OwnedFolder {
     }
 
     /// Removes the directory and its files, only while it can be verified. A directory that holds
-    /// anything but plain files is left as it is.
-    pub(crate) fn remove(&self) -> Result<(), StorageError> {
+    /// anything but plain files with names that `ours` accepts is left as it is.
+    pub(crate) fn remove(&self, ours: fn(&str) -> bool) -> Result<(), StorageError> {
         self.verify()?;
         let io = |error: std::io::Error| StorageError::Io(error.to_string());
         let mut files = Vec::new();
         for entry in std::fs::read_dir(&self.path).map_err(io)? {
             let entry = entry.map_err(io)?;
-            if !entry.file_type().map_err(io)?.is_file() {
-                return Err(StorageError::Io("not only files".to_owned()));
+            let named = entry.file_name().to_str().is_some_and(ours);
+            if !named || !entry.file_type().map_err(io)?.is_file() {
+                return Err(StorageError::Io("holds what is not the load's".to_owned()));
             }
             files.push(entry.path());
         }

@@ -7,6 +7,7 @@ use grax_core::DatabaseId;
 
 use crate::db::{random_u128, resolve_for_create, store_options, write_fresh_meta};
 use crate::kv::{
+    engine_file_name,
     family::CfId,
     lifecycle::{
         flush_parent, DatabaseLifecycle, FolderNow, OwnedFolder, SelectedDatabaseLifecycle,
@@ -34,7 +35,8 @@ pub struct BulkCounters {
 
 #[derive(Debug, Default)]
 pub struct BulkReport {
-    /// The work folder, if it could not be removed after the database was complete.
+    /// The work folder, if it is still the load's, or cannot be checked, and could not be removed
+    /// after the database was complete.
     pub work_folder_left: Option<PathBuf>,
 }
 
@@ -249,6 +251,7 @@ impl BulkLoad {
             .work
             .take()
             .filter(|work| work.remove_with(&self.store.made_files()).is_err())
+            .filter(|work| work.now() != FolderNow::Replaced)
             .map(|work| work.path().to_path_buf());
         Ok(BulkReport { work_folder_left })
     }
@@ -265,6 +268,9 @@ impl BulkLoad {
                 .folder
                 .as_ref()
                 .map_or(FolderNow::Ours, OwnedFolder::now);
+            let work = self.work.as_ref();
+            let work = work.map_or_else(String::new, |work| format!("; {}", said(work)));
+            let error = format!("{error}{work}");
             return StorageError::Io(match now {
                 FolderNow::Ours => format!(
                     "the load failed while publishing {path}: open it; if it opens, it is complete: \
@@ -294,24 +300,28 @@ impl BulkLoad {
         let work = self.work.take();
         let work = work.filter(|work| work.remove_with(&self.store.made_files()).is_err());
         let folder = self.folder.take();
-        let folder = folder.filter(|folder| self.unheld || folder.remove().is_err());
+        let folder =
+            folder.filter(|folder| self.unheld || folder.remove(engine_file_name).is_err());
         [work, folder]
             .into_iter()
             .flatten()
-            .map(|folder| {
-                let says = match folder.now() {
-                    FolderNow::Ours => "left in place",
-                    FolderNow::Replaced => "no longer ours",
-                    FolderNow::Unknown => "could not be checked",
-                };
-                format!("{says}: {}", folder.path().display())
-            })
+            .map(|folder| said(&folder))
             .collect()
     }
 
     fn at(&mut self, step: BulkStep) -> Result<(), StorageError> {
         at(&mut self.hook, step, &self.path)
     }
+}
+
+/// A folder that stays, in the words a failure names it with.
+fn said(folder: &OwnedFolder) -> String {
+    let says = match folder.now() {
+        FolderNow::Ours => "left in place",
+        FolderNow::Replaced => "no longer ours",
+        FolderNow::Unknown => "could not be checked",
+    };
+    format!("{says}: {}", folder.path().display())
 }
 
 fn at(hook: &mut Option<BulkHook>, step: BulkStep, path: &Path) -> Result<(), StorageError> {

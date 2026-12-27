@@ -66,6 +66,7 @@ use super::{
     owner::InitializationSession,
 };
 pub(crate) use batch::RocksMutationBatch;
+pub(crate) use bulk::engine_file_name;
 #[cfg(any(test, feature = "fault-injection"))]
 pub use bulk::BulkEngineSettings;
 pub(crate) use bulk::RocksBulkStore;

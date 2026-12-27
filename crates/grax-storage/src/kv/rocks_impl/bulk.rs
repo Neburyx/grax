@@ -164,6 +164,22 @@ fn digest_rows<K: AsRef<[u8]>, V: AsRef<[u8]>>(
     Ok((count, digest.finish()))
 }
 
+/// Whether the pinned engine gives a file of its folder this name.
+pub(crate) fn engine_file_name(name: &str) -> bool {
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let after = |prefix: &str| name.strip_prefix(prefix);
+    matches!(name, "CURRENT" | "IDENTITY" | "LOCK" | "LOG")
+        || ["LOG.old.", "MANIFEST-", "OPTIONS-"]
+            .into_iter()
+            .any(|prefix| after(prefix).is_some_and(digits))
+        || after("OPTIONS-")
+            .and_then(|rest| rest.strip_suffix(".dbtmp"))
+            .is_some_and(digits)
+        || name
+            .split_once('.')
+            .is_some_and(|(number, kind)| digits(number) && matches!(kind, "sst" | "log" | "dbtmp"))
+}
+
 fn mismatch(what: &str) -> StorageError {
     StorageError::Corrupt(format!("{what}: not what the load wrote"))
 }

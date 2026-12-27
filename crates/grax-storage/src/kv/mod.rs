@@ -21,6 +21,7 @@ mod rocks_impl;
 pub(crate) mod traversal;
 pub(crate) mod write;
 
+pub(crate) use rocks_impl::engine_file_name;
 #[cfg(any(test, feature = "fault-injection"))]
 pub use rocks_impl::BulkEngineSettings;
 #[cfg(any(test, feature = "fault-injection"))]

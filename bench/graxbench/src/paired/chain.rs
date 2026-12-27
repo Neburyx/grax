@@ -1,6 +1,7 @@
-//! The stores of the space measurement, all written through ingest: a base, the interval written on
-//! it, the deletion of the selected edges from that store, and the control, built from the survivors
-//! alone with the same nodes, names and payloads, every edge under the id it had.
+//! The stores of the space measurement: a base, the interval written on it, the deletion of the
+//! selected edges from that store, and the control, built from the survivors alone with the same
+//! nodes, names and payloads, every edge under the id it had. Nodes and edges are written through
+//! ingest; the deletion is not.
 //!
 //! The sizes are taken in steps: the restored base, the store after the interval, after the delete,
 //! and the control, the last only in a build with the call that skips edge ids, which a measuring
@@ -49,8 +50,9 @@ use crate::arm;
 /// Rows to a commit, of nodes, of edges and of deletions.
 pub(super) const PER_COMMIT: usize = 10_000;
 
-/// Makes at `path`, which must not exist, the names where the input's store has them, `input`'s nodes and its first `loaded` edges,
-/// and returns the store open.
+/// Makes a new store at `path`, which must not exist, with the names where
+/// the input's store has them, `input`'s nodes and its first `loaded` edges,
+/// and returns it open.
 fn base(path: &Path, settings: &Requested, input: &Input) -> Outcome<Database> {
     // Refuses a grouping of nothing and a base longer than the stream before a store is made.
     input.loaded(&input.stream()?)?;
@@ -1911,13 +1913,12 @@ mod tests {
             );
         }
 
-        /// The id a new relationship type would get, were the name new to the store.
-        /// The stub go-ahead on a tiny store: what a measured record must hold, and no figure.
         #[test]
         fn a_control_that_writes_nothing_is_refused() {
             assert_eq!(idle_run("control"), "edge 0 is missing");
         }
 
+        /// The stub go-ahead on a tiny store: what a measured record must hold, and no figure.
         #[test]
         fn a_measured_chain_needs_every_step_and_its_evidence() {
             let scratch = Scratch::new("run-measure");
@@ -2181,6 +2182,7 @@ mod tests {
             }
         }
 
+        /// The id a new relationship type would get, were the name new to the store.
         fn first_free_reltype(database: &Database) -> RelTypeId {
             let write = database.begin_write().unwrap();
             write.intern_reltype("a name no store has").unwrap()

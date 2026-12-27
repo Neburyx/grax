@@ -171,6 +171,13 @@ pub(super) fn refused_in_validation(kind: &ErrorKind, message: &str) -> bool {
     }
 }
 
+/// Whether an iterator gave up because it passed over more removed records than it was allowed.
+/// No other incomplete read carries this text.
+pub(super) fn is_skip_limit(kind: &ErrorKind, message: &str) -> bool {
+    *kind == ErrorKind::Incomplete
+        && message == "Result incomplete: Too many internal keys skipped."
+}
+
 pub(super) fn engine_status(error: &rocksdb::Error, site: Site) -> StorageError {
     classify(&error.kind(), error.as_ref(), site)
 }
@@ -285,6 +292,21 @@ mod tests {
     use grax_core::ErrorCode;
 
     use super::*;
+
+    #[test]
+    fn only_the_skip_limit_is_taken_for_it() {
+        let text = "Result incomplete: Too many internal keys skipped.";
+        assert!(is_skip_limit(&ErrorKind::Incomplete, text));
+        for other in [
+            "Result incomplete: ",
+            "Result incomplete: No space left on device",
+            "Result incomplete: Insufficient capacity",
+            "Result incomplete: Write stall",
+        ] {
+            assert!(!is_skip_limit(&ErrorKind::Incomplete, other), "{other}");
+        }
+        assert!(!is_skip_limit(&ErrorKind::IOError, text));
+    }
 
     const SENTINEL: &str = "SECRET-engine-detail-4c1f";
     const SITES: [Site; 2] = [Site::Commit, Site::InitCommit];

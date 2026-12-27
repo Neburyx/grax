@@ -26,8 +26,9 @@ use crate::kv::{
     write::WriteSession,
 };
 use crate::{
-    prop_index::IndexState, tables, GraphStats, IndexReadProduct, RefCatalog, SegmentOutcome,
-    SnapshotRead, StorageError, StoreGraphStats, TopologyReadProduct, TraversalScanProduct,
+    prop_index::IndexState, tables, AdjShare, GraphStats, IndexReadProduct, RefCatalog,
+    SegmentOutcome, SnapshotRead, StorageError, StoreGraphStats, TopologyReadProduct,
+    TraversalScanProduct,
 };
 use crate::{Catalog, QueryReadProduct};
 
@@ -3065,6 +3066,211 @@ fn a_label_test_keeps_the_record_for_the_property_read_after_it() {
     db.force_read_failures_for_test(true);
     let read = QueryReadProduct::node_has_label(&view, node, label);
     assert!(matches!(read, Err(StorageError::Io(_))), "{read:?}");
+}
+
+#[test]
+fn a_write_answers_a_label_test_from_what_it_has_changed() {
+    let owned = owned_db("label-pending", WriteLimits::default());
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    let label = grax_core::LabelId(1);
+    let relabelled = db.create_node(vec![label], PropMap::new()).unwrap();
+    let deleted = db.create_node(vec![label], PropMap::new()).unwrap();
+    let writing = db.begin_write().unwrap();
+    let has = |node| {
+        let read = writing.local_read();
+        QueryReadProduct::node_has_label(&read, node, label).unwrap()
+    };
+    assert_eq!((has(relabelled), has(deleted)), (Some(true), Some(true)));
+    writing.remove_label(relabelled, label).unwrap();
+    writing.delete_node(deleted).unwrap();
+    assert_eq!((has(relabelled), has(deleted)), (Some(false), None));
+}
+
+type Rows = Vec<(u64, u64, u32)>;
+
+/// The outgoing rows of `node` through the iterator `share` holds.
+fn shared_rows(view: &SnapshotRead, share: &mut AdjShare, node: NodeId, ty: Option<u32>) -> Rows {
+    view.shared_cursor(share, true, node.0, ty, None)
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// The same through an iterator of its own.
+fn own_rows(view: &SnapshotRead, node: NodeId, ty: Option<u32>) -> Rows {
+    let cursor = view.out_cursor(node.0, ty, None).unwrap();
+    cursor.collect::<Result<_, _>>().unwrap()
+}
+
+/// How often `read` sought, and how many removed records it passed over.
+fn moves(read: impl FnOnce()) -> (u64, u64) {
+    use rocksdb::perf::{set_perf_stats, PerfContext, PerfMetric, PerfStatsLevel};
+    set_perf_stats(PerfStatsLevel::EnableCount);
+    let mut context = PerfContext::default();
+    context.reset();
+    read();
+    (
+        context.metric(PerfMetric::SeekOnMemtableCount),
+        context.metric(PerfMetric::InternalDeleteSkippedCount),
+    )
+}
+
+/// Nodes with the given numbers of outgoing relationships, their types alternating.
+fn sources(db: &Database, degrees: &[usize]) -> Vec<(NodeId, Vec<EdgeId>)> {
+    let writing = db.begin_write().unwrap();
+    let to = writing.create_node(vec![], PropMap::new()).unwrap();
+    let made = degrees
+        .iter()
+        .map(|degree| {
+            let from = writing.create_node(vec![], PropMap::new()).unwrap();
+            let edges = (0..*degree).map(|i| {
+                let ty = RelTypeId(i as u32 % 2);
+                writing.create_edge(from, to, ty, PropMap::new()).unwrap()
+            });
+            (from, edges.collect())
+        })
+        .collect();
+    writing.commit().unwrap();
+    made
+}
+
+#[test]
+fn sources_share_one_iterator_in_any_order_and_get_their_own_rows() {
+    let owned = owned_db("shared-adjacency", WriteLimits::default());
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    let degrees: Vec<usize> = (0..40).map(|i| i % 4).collect();
+    let nodes: Vec<NodeId> = sources(db, &degrees).iter().map(|s| s.0).collect();
+    let view = db.snapshot_read().unwrap();
+    let absent = NodeId(nodes[39].0 + 9);
+    let ascending = || nodes.iter().copied();
+    for ty in [None, Some(0), Some(1)] {
+        let mut share = AdjShare::default();
+        let order = ascending()
+            .chain([absent, absent])
+            .chain(ascending().rev())
+            .chain(ascending().flat_map(|node| [node, node]))
+            .chain(ascending().step_by(7));
+        for node in order {
+            let found = shared_rows(&view, &mut share, node, ty);
+            assert_eq!(found, own_rows(&view, node, ty), "{node} {ty:?}");
+        }
+    }
+
+    // One seek at the start of the shared iterator and one for the first source's own.
+    let mut share = AdjShare::default();
+    let shared = moves(|| {
+        for node in ascending() {
+            shared_rows(&view, &mut share, node, None);
+        }
+    });
+    let own = moves(|| {
+        for node in ascending() {
+            own_rows(&view, node, None);
+        }
+    });
+    assert_eq!(own.0, 40);
+    assert!(shared.0 <= 3, "{shared:?}");
+}
+
+#[test]
+fn removed_relationships_neither_end_a_source_early_nor_cost_more_than_a_bounded_walk() {
+    let owned = owned_db("shared-removed", WriteLimits::default());
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    // A source, a long range to remove, one more source; then two sources to remove from.
+    let made = sources(db, &[4, 4, 1000, 4, 600, 600]);
+    let writing = db.begin_write().unwrap();
+    let removed = made[2].1.iter();
+    // Edge ids ascend within a type, so these are runs of keys: the first 200 and a middle 200.
+    let by_key = |of: usize| {
+        let mut edges = made[of].1.clone();
+        edges.sort_by_key(|edge| {
+            (
+                made[of].1.iter().position(|e| e == edge).unwrap() % 2,
+                edge.0,
+            )
+        });
+        edges
+    };
+    let (front, middle) = (by_key(4), by_key(5));
+    for edge in removed.chain(&front[..200]).chain(&middle[200..400]) {
+        writing.delete_edge(*edge).unwrap();
+    }
+    writing.commit().unwrap();
+    let view = db.snapshot_read().unwrap();
+    let node = |of: usize| made[of].0;
+
+    // Between two sources: the first's end is found through a bounded iterator.
+    let mut share = AdjShare::default();
+    shared_rows(&view, &mut share, node(0), None);
+    let mut found = Vec::new();
+    let shared = moves(|| {
+        for of in [1, 3] {
+            found.push(shared_rows(&view, &mut share, node(of), None));
+        }
+    });
+    let own = moves(|| {
+        for of in [1, 3] {
+            own_rows(&view, node(of), None);
+        }
+    });
+    assert_eq!(
+        found,
+        [
+            own_rows(&view, node(1), None),
+            own_rows(&view, node(3), None)
+        ]
+    );
+    assert!(shared.1 > 0, "{shared:?}");
+    assert!(shared.1 <= own.1 + 129, "{shared:?} {own:?}");
+
+    // Inside a source's rows, before its first and between two.
+    for of in [4, 5] {
+        let mut share = AdjShare::default();
+        shared_rows(&view, &mut share, node(0), None);
+        let mut found = Vec::new();
+        let skipped = moves(|| found = shared_rows(&view, &mut share, node(of), None));
+        assert_eq!(found.len(), 400, "source {of}");
+        assert_eq!(found, own_rows(&view, node(of), None), "source {of}");
+        assert!(skipped.1 > 128, "it gave up: {skipped:?}");
+    }
+}
+
+#[test]
+fn a_shared_iterator_reports_a_failed_read_and_is_let_go_with_its_share() {
+    let owned = owned_db("shared-release", WriteLimits::default());
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    let made = sources(db, &[2, 2]);
+    let governor = MemoryGovernor::new(1 << 20);
+    let held = || governor.in_use_by(MemoryOwner::Query);
+    let view = db.snapshot_read().unwrap();
+    let mut share = AdjShare::default();
+    let mut open = |node: NodeId| {
+        view.shared_cursor(&mut share, true, node.0, None, Some(&governor))
+            .unwrap()
+    };
+    open(made[0].0).for_each(drop);
+
+    let mut failing = open(made[1].0);
+    assert!(matches!(failing.next(), Some(Ok(_))));
+    db.force_read_failures_for_test(true);
+    let next = failing.next();
+    assert!(matches!(next, Some(Err(StorageError::Io(_)))), "{next:?}");
+    assert!(failing.next().is_none());
+    db.force_read_failures_for_test(false);
+    drop(failing);
+
+    // Left early, then kept by the share alone.
+    assert!(open(made[1].0).next().is_some());
+    drop(view);
+    assert_eq!(db.lease_observation_for_test().live_leases, 1);
+    assert!(held() > 0);
+    drop(share);
+    assert_eq!(db.lease_observation_for_test().live_leases, 0);
+    assert_eq!(held(), 0);
 }
 
 #[test]

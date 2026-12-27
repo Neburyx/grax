@@ -44,6 +44,7 @@ mod rejection_fixtures;
 mod scratch;
 #[cfg(test)]
 mod seam_scans;
+mod shared;
 mod shutdown;
 mod signals;
 mod snapshot;
@@ -84,6 +85,7 @@ pub use rejection_fixtures::{
     closed_store_fingerprint, fabricate_refused_store, mutate_closed_store, RefusedStore,
     StoreEdit, StoreFingerprint,
 };
+pub(crate) use shared::Share;
 pub(crate) use snapshot::{RocksSnapshot, RocksTraversal};
 use status::Site;
 pub(crate) use traversal::RocksBorrowingTraversal;

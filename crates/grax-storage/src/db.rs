@@ -22,9 +22,9 @@ use crate::kv::lifecycle::{
     database_physical_bytes, flush_parent, DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind,
     MeasurementAvailability, SelectedDatabaseLifecycle,
 };
-use crate::kv::owner::AscendingReads;
 #[cfg(any(test, feature = "fault-injection"))]
 use crate::kv::owner::TableSettingsForTest;
+use crate::kv::owner::{AscendingReads, SharedIterator};
 use crate::kv::owner::{
     DatabaseOwner, InitializationSession, OpenObservation, SelectedDatabaseOwner,
     SelectedInitializationSession, SelectedSnapshot, StoreOptions,
@@ -3838,6 +3838,17 @@ impl SnapshotLease {
         inspect: impl FnOnce(Option<&[u8]>) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
         run.inspect(&self.snapshot, key, inspect)
+    }
+
+    /// The keys from `start` to `end` of `family`, for one source of an expansion.
+    pub(crate) fn traverse_shared(
+        &self,
+        share: &SharedIterator,
+        family: CfId,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<<Self as SnapshotTraversal>::Cursor, StorageError> {
+        self.snapshot.traverse_shared(share, family, start, end)
     }
 }
 

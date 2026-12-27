@@ -27,6 +27,8 @@ use crate::{
 pub(crate) type SelectedSnapshot<R> = super::rocks_impl::RocksSnapshot<R>;
 /// Ascending node reads over one snapshot through one iterator.
 pub(crate) type AscendingReads = super::rocks_impl::Ascending;
+/// The iterator an expansion's sources share.
+pub(crate) type SharedIterator = super::rocks_impl::Share;
 
 /// What a test can observe of the owner's snapshot leases, as plain numbers.
 #[cfg(test)]

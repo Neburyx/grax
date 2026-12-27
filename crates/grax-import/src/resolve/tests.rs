@@ -2,6 +2,7 @@ use std::fs;
 use std::io::{self, Cursor, Read};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use grax_storage::BulkLoad;
 
@@ -96,6 +97,7 @@ fn run(
         threads,
         folder: &scratch.0.join(format!("runs-{name}")),
         cancel: &CancellationToken::new(),
+        at_join: None,
     };
     resolve(&load, nodes, relationships, &spaces, &[], &settings)
 }
@@ -197,34 +199,51 @@ fn refused_ids_are_the_same_whatever_the_threads() {
 }
 
 /// Cancels the import when the text has been read.
-struct Cancels(Cursor<Vec<u8>>, CancellationToken);
+/// Cancels once more than half of its text is read, and notes whether the folder was there.
+struct Cancels {
+    text: Cursor<Vec<u8>>,
+    token: Option<CancellationToken>,
+    folder: PathBuf,
+    seen: Arc<AtomicU64>,
+}
 
 impl Read for Cancels {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let read = self.0.read(buf)?;
-        if read == 0 {
-            self.1.cancel();
+        let read = self.text.read(buf)?;
+        if self.text.position() > self.text.get_ref().len() as u64 / 2 {
+            if let Some(token) = self.token.take() {
+                assert!(self.folder.exists());
+                assert!(self.text.position() < self.text.get_ref().len() as u64);
+                self.seen.fetch_add(1, Ordering::Relaxed);
+                token.cancel();
+            }
         }
         Ok(read)
     }
 }
 
 #[test]
-fn a_cancelled_import_says_so_and_leaves_no_folder() {
-    for at in ["nodes", "relationships"] {
+fn an_import_cancelled_at_work_says_so_and_leaves_no_folder() {
+    for at in ["nodes", "relationships", "joins"] {
         let scratch = Scratch::new();
         let load = BulkLoad::begin(scratch.0.join("db")).unwrap();
         let cancel = CancellationToken::new();
+        let folder = scratch.0.join("runs");
+        let seen = Arc::new(AtomicU64::new(0));
         let mut spaces = Spaces::default();
         let mut source = |name: &str, text: String, kind| {
-            let token = if name == at {
-                cancel.clone()
-            } else {
-                CancellationToken::new()
+            let text = Cancels {
+                text: Cursor::new(text.into_bytes()),
+                token: (name == at).then(|| cancel.clone()),
+                folder: folder.clone(),
+                seen: Arc::clone(&seen),
             };
-            let text = Cancels(Cursor::new(text.into_bytes()), token);
             let files = vec![(std::path::Path::new(name).into(), text)];
-            Source::new(files, kind, Options::default(), &mut spaces).unwrap()
+            let options = Options {
+                piece_bytes: 4 << 10,
+                ..Options::default()
+            };
+            Source::new(files, kind, options, &mut spaces).unwrap()
         };
         let nodes = source(
             "nodes",
@@ -233,12 +252,18 @@ fn a_cancelled_import_says_so_and_leaves_no_folder() {
         );
         let kind = GroupKind::Relationships { rel_type: None };
         let relationships = source("relationships", edge_text(), kind);
-        let folder = scratch.0.join("runs");
+        let (token, there, joined) = (cancel.clone(), folder.clone(), Arc::clone(&seen));
+        let at_join: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            assert!(there.exists());
+            joined.fetch_add(1, Ordering::Relaxed);
+            token.cancel();
+        });
         let settings = Settings {
             memory: MEMORY,
             threads: 3,
             folder: &folder,
             cancel: &cancel,
+            at_join: (at == "joins").then_some(at_join),
         };
         let error = resolve(
             &load,
@@ -249,6 +274,7 @@ fn a_cancelled_import_says_so_and_leaves_no_folder() {
             &settings,
         );
         assert!(matches!(error, Err(LoadError::Cancelled)), "{at}");
+        assert!(seen.load(Ordering::Relaxed) > 0, "{at}");
         assert!(!folder.exists(), "{at}");
     }
 }

@@ -82,7 +82,7 @@ pub fn load_relationships<R: Read, N, S: RelationshipSink>(
         prop_keys: nodes.prop_keys.clone(),
         name_room: nodes.limits.names,
     };
-    let (settled, sinks, places) = stage::run(sources, work.pieces, workers, shared)?;
+    let (settled, sinks, places) = stage::run(sources, work.pieces, &work.cancel, workers, shared)?;
     Ok(Relationships {
         types: settled.types,
         prop_keys: settled.prop_keys,

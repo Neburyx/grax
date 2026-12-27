@@ -6,7 +6,7 @@ mod tests;
 
 use std::io::Read;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use grax_core::CancellationToken;
@@ -19,7 +19,7 @@ use crate::lowest::REPORTED_JOIN_ERRORS;
 use crate::runs::{EdgeRuns, EdgeSorts, EndRuns, EndSorts, Making, NodeRuns, NodeSorts};
 use crate::runs::{SortedEnds, Writers};
 use crate::sort::{Budget, Grant, SortError, SortFolder, Sorted};
-use crate::threads::each_on_a_thread;
+use crate::threads::each_on_a_thread_or_stop;
 use crate::{Source, Spaces};
 
 /// What a thread of a stage holds beside the text of its pieces: its table and parsed rows.
@@ -118,6 +118,9 @@ pub(crate) struct Settings<'a> {
     /// For the sort files; must not exist, and is gone when the sorts are.
     pub(crate) folder: &'a Path,
     pub(crate) cancel: &'a CancellationToken,
+    /// Run when a join begins.
+    #[cfg(test)]
+    pub(crate) at_join: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// The import with its ends resolved.
@@ -192,12 +195,14 @@ fn stages<R: Read>(
     let work = Work {
         pieces: PIECES * plan.threads,
         sinks: node_sorts.sinks(&making).map_err(sort_error)?,
+        cancel: settings.cancel.clone(),
     };
     let mut nodes = load_nodes(load, nodes, indexes, work)?;
     let node_runs = node_sorts.finish(std::mem::take(&mut nodes.sinks))?;
     let work = Work {
         pieces: PIECES * plan.threads,
         sinks: edge_sorts.sinks(&making).map_err(sort_error)?,
+        cancel: settings.cancel.clone(),
     };
     let mut relationships = load_relationships(&nodes, relationships, work)?;
     let edge_runs = edge_sorts.finish(std::mem::take(&mut relationships.sinks))?;
@@ -219,10 +224,15 @@ fn stages<R: Read>(
         cancel: settings.cancel.clone(),
         next: AtomicUsize::new(0),
         failure: Mutex::new(None),
+        unstarted: AtomicBool::new(false),
+        #[cfg(test)]
+        at_join: settings.at_join.clone(),
     });
     let sinks = end_sorts.sinks(&making).map_err(sort_error)?;
     let shared = Arc::clone(&joins);
-    let joined = each_on_a_thread(sinks, move |files| shared.work(files))?;
+    let stopped = Arc::clone(&joins);
+    let stop = move || stopped.unstarted.store(true, Ordering::Relaxed);
+    let joined = each_on_a_thread_or_stop(sinks, stop, move |files| shared.work(files))?;
     if let Some((_, error)) = joins.failure().take() {
         return Err(error);
     }
@@ -283,6 +293,10 @@ struct Joins {
     next: AtomicUsize,
     /// The failure of the lowest job that has one.
     failure: Mutex<Option<(usize, LoadError)>>,
+    /// A thread of the joins did not start: the others give up.
+    unstarted: AtomicBool,
+    #[cfg(test)]
+    at_join: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Joins {
@@ -293,7 +307,8 @@ impl Joins {
     /// Joins job after job until none is left, one fails or the import is cancelled.
     fn work(&self, mut files: EndRuns) -> (EndRuns, Findings) {
         let mut findings = Findings::new(REPORTED_JOIN_ERRORS);
-        while self.failure().is_none() && !self.cancel.is_cancelled() {
+        let stopped = || self.cancel.is_cancelled() || self.unstarted.load(Ordering::Relaxed);
+        while self.failure().is_none() && !stopped() {
             let job = self.next.fetch_add(1, Ordering::Relaxed);
             if job >= 2 * (self.cuts.len() + 1) {
                 break;
@@ -314,6 +329,10 @@ impl Joins {
         files: &mut EndRuns,
         findings: &mut Findings,
     ) -> Result<(), LoadError> {
+        #[cfg(test)]
+        if let Some(at_join) = &self.at_join {
+            at_join();
+        }
         let range = job / 2;
         let (side, ends) = if job.is_multiple_of(2) {
             (Side::Start, &self.starts)

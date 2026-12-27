@@ -114,6 +114,7 @@ fn work(threads: usize, pieces: usize) -> Work<Collect> {
     Work {
         pieces,
         sinks: (0..threads).map(|_| Collect::default()).collect(),
+        cancel: Default::default(),
     }
 }
 
@@ -185,6 +186,7 @@ fn load_indexed(
     let none = Work {
         pieces: 1,
         sinks: vec![Edges::default()],
+        cancel: Default::default(),
     };
     let mut relationships = load_relationships(&nodes, Vec::<Source<Text>>::new(), none).unwrap();
     let named = name_indexes(&mut nodes, &mut relationships).unwrap();
@@ -607,6 +609,7 @@ fn relationships(
                 ..Edges::default()
             })
             .collect(),
+        cancel: Default::default(),
     };
     let loaded = load_relationships(&nodes, vec![source], work)?;
     let mut all = Edges::default();
@@ -841,6 +844,7 @@ fn names_only_an_index_uses_come_after_those_of_the_relationships() {
         let edges = Work {
             pieces: 1,
             sinks: vec![Edges::default()],
+            cancel: Default::default(),
         };
         let mut relationships = load_relationships(&nodes, vec![source], edges).unwrap();
         let named = name_indexes(&mut nodes, &mut relationships);

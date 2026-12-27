@@ -93,7 +93,8 @@ pub(super) fn load_within<R: Read, S: NodeSink>(
         name_room: limits.names,
         stretches: Vec::new(),
     };
-    let (mut settled, sinks, places) = stage::run(sources, work.pieces, workers?, shared)?;
+    let (mut settled, sinks, places) =
+        stage::run(sources, work.pieces, &work.cancel, workers?, shared)?;
     settled
         .stretches
         .sort_unstable_by_key(|(number, _)| *number);

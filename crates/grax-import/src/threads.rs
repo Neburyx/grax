@@ -10,6 +10,15 @@ pub(crate) fn each_on_a_thread<T: Send + 'static, R: Send + 'static>(
     items: Vec<T>,
     run: impl Fn(T) -> R + Send + Sync + 'static,
 ) -> Result<Vec<R>, LoadError> {
+    each_on_a_thread_or_stop(items, || {}, run)
+}
+
+/// The same; if a thread does not start, `stop` tells those that did, before they are waited for.
+pub(crate) fn each_on_a_thread_or_stop<T: Send + 'static, R: Send + 'static>(
+    items: Vec<T>,
+    stop: impl FnOnce(),
+    run: impl Fn(T) -> R + Send + Sync + 'static,
+) -> Result<Vec<R>, LoadError> {
     let run = Arc::new(run);
     let mut threads = Vec::with_capacity(items.len());
     let mut unstarted = None;
@@ -25,6 +34,9 @@ pub(crate) fn each_on_a_thread<T: Send + 'static, R: Send + 'static>(
                 break;
             }
         }
+    }
+    if unstarted.is_some() {
+        stop();
     }
     let joined: Vec<_> = threads.into_iter().map(|thread| thread.join()).collect();
     if let Some(error) = unstarted {

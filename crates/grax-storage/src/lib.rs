@@ -22,6 +22,7 @@ mod pressure;
 pub mod prop_index;
 mod read;
 mod record;
+mod record_slots;
 mod registry;
 mod scheduler;
 mod shutdown;
@@ -637,6 +638,8 @@ pub trait QueryReadProduct:
 {
     fn node(&self, id: NodeId, db: DatabaseId) -> Result<Option<NodeSnapshot>, StorageError>;
     fn edge(&self, id: EdgeId, db: DatabaseId) -> Result<Option<EdgeSnapshot>, StorageError>;
+    /// Drops the records a read kept for the statement that is ending.
+    fn forget_records(&self);
     /// One property of a node: `None` when the node is absent, `Some(None)` when it has no such
     /// property.
     fn node_property(
@@ -1116,12 +1119,16 @@ impl QueryReadProduct for SnapshotRead {
         SnapshotRead::edge(self, id, db)
     }
 
+    fn forget_records(&self) {
+        SnapshotRead::forget_records(self);
+    }
+
     fn node_property(
         &self,
         id: NodeId,
         key: PropKeyId,
     ) -> Result<Option<Option<Value>>, StorageError> {
-        read::read_node_property(self.lease(), id, key)
+        read::read_node_property(&self.records(), id, key)
     }
 
     fn edge_property(
@@ -1129,7 +1136,7 @@ impl QueryReadProduct for SnapshotRead {
         id: EdgeId,
         key: PropKeyId,
     ) -> Result<Option<Option<Value>>, StorageError> {
-        read::read_edge_property(self.lease(), id, key)
+        read::read_edge_property(&self.records(), id, key)
     }
 
     fn peek_node_extra_bytes(
@@ -1185,6 +1192,8 @@ impl QueryReadProduct for LocalRead<'_> {
     fn edge(&self, id: EdgeId, db: DatabaseId) -> Result<Option<EdgeSnapshot>, StorageError> {
         LocalRead::edge(self, id, db)
     }
+
+    fn forget_records(&self) {}
 
     fn node_property(
         &self,

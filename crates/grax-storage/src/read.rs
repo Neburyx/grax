@@ -16,6 +16,7 @@ use crate::{
         SelectedLocalRead,
     },
     record::{self, EdgeRecord, NodeRecord},
+    record_slots::RecordSlots,
     tables, CatalogRow, DictKind, Generation, IndexId, JobRecord, SnapshotLease, StorageError,
 };
 
@@ -29,11 +30,15 @@ use crate::{
 /// that claim.
 pub struct SnapshotRead {
     lease: SnapshotLease,
+    records: RecordSlots,
 }
 
 impl SnapshotRead {
     pub(crate) fn new(lease: SnapshotLease) -> Self {
-        Self { lease }
+        Self {
+            lease,
+            records: RecordSlots::default(),
+        }
     }
 
     pub fn commit_seq(&self) -> Result<u64, StorageError> {
@@ -41,11 +46,11 @@ impl SnapshotRead {
     }
 
     pub fn node(&self, id: NodeId, db: DatabaseId) -> Result<Option<NodeSnapshot>, StorageError> {
-        read_node(&self.lease, id, db)
+        read_node(&self.held(), id, db)
     }
 
     pub fn edge(&self, id: EdgeId, db: DatabaseId) -> Result<Option<EdgeSnapshot>, StorageError> {
-        read_edge(&self.lease, id, db)
+        read_edge(&self.held(), id, db)
     }
 
     pub fn node_count(&self) -> Result<u64, StorageError> {
@@ -100,6 +105,57 @@ impl SnapshotRead {
 
     pub(crate) fn lease(&self) -> &SnapshotLease {
         &self.lease
+    }
+
+    /// The reader for a part of a node or relationship record, which keeps the record.
+    pub(crate) fn records(&self) -> Records<'_> {
+        Records {
+            read: self,
+            keep: true,
+        }
+    }
+
+    /// The reader for a whole record, which uses a kept one.
+    fn held(&self) -> Records<'_> {
+        Records {
+            read: self,
+            keep: false,
+        }
+    }
+
+    pub(crate) fn forget_records(&self) {
+        self.records.clear();
+    }
+}
+
+pub(crate) struct Records<'a> {
+    read: &'a SnapshotRead,
+    keep: bool,
+}
+
+impl PointRead for Records<'_> {
+    type Guard = <SnapshotLease as PointRead>::Guard;
+
+    fn point_get(
+        &self,
+        family: CfId,
+        key: LogicalValue<'_>,
+    ) -> Result<Option<Self::Guard>, StorageError> {
+        self.read.lease.point_get(family, key)
+    }
+
+    fn inspect_point<T>(
+        &self,
+        family: CfId,
+        key: LogicalValue<'_>,
+        inspect: impl FnOnce(Option<&[u8]>) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let (lease, slots) = (&self.read.lease, &self.read.records);
+        if self.keep {
+            slots.inspect(lease, family, key, inspect)
+        } else {
+            slots.lend(lease, family, key, inspect)
+        }
     }
 }
 

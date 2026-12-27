@@ -357,7 +357,7 @@ fn compare(graph: &Graph, size: usize, workers: usize) {
     normal_load(&normal, graph);
     let load = begin(&loaded);
     let built = stretches(load.rows().unwrap(), graph, size, workers);
-    load.finish_rows(built).unwrap();
+    load.finish_rows(built, &[]).unwrap();
     assert_eq!(rows_of(&loaded), rows_of(&normal));
     drop(Database::open(&loaded).unwrap());
 }
@@ -417,11 +417,19 @@ const NO_PART: &str = "a table file of this load is in no part";
 
 /// What a load of `built` is refused with; nothing may be left of it.
 fn refusal(graph: &Graph, built: impl FnOnce(&BulkLoad, &Graph) -> Vec<Stretch>) -> String {
+    refusal_with(graph, &[], built)
+}
+
+fn refusal_with(
+    graph: &Graph,
+    indexes: &[(LabelId, PropKeyId)],
+    built: impl FnOnce(&BulkLoad, &Graph) -> Vec<Stretch>,
+) -> String {
     let scratch = Scratch::new();
     let database = scratch.path("loaded");
     let load = begin(&database);
     let built = built(&load, graph);
-    let error = load.finish_rows(built).unwrap_err().to_string();
+    let error = load.finish_rows(built, indexes).unwrap_err().to_string();
     assert!(!database.exists(), "{error}");
     error
 }
@@ -536,7 +544,7 @@ fn a_stretch_of_no_ids_is_ignored() {
     let mut built = stretches(rows, &graph, 2, 1);
     built.push(rows.nodes(999).unwrap().finish().unwrap());
     built.insert(0, rows.edges(999).unwrap().finish().unwrap());
-    load.finish_rows(built).unwrap();
+    load.finish_rows(built, &[]).unwrap();
     assert_eq!(rows_of(&database), rows_of(&normal));
 }
 
@@ -566,7 +574,7 @@ fn records_hold_every_value_and_no_null_of_their_own() {
     let database = scratch.path("loaded");
     let load = begin(&database);
     let built = stretches(load.rows().unwrap(), &graph, 2, 2);
-    load.finish_rows(built).unwrap();
+    load.finish_rows(built, &[]).unwrap();
     let rows = rows_of(&database);
     let family = |name: &str| &rows.iter().find(|(family, _)| *family == name).unwrap().1;
     let nodes: Vec<NodeRecord> = family("nodes")
@@ -672,14 +680,17 @@ fn indexed_graph() -> Graph {
     }
 }
 
+fn named() -> Vec<(LabelId, PropKeyId)> {
+    let named = INDEXES.map(|(label, prop)| (LabelId(label), PropKeyId(prop)));
+    named.to_vec()
+}
+
 /// The stretches of the graph with its indexes, the index entries cut every `cut` entries.
 fn indexed_stretches(rows: BulkRows<'_>, graph: &Graph, size: usize, cut: usize) -> Vec<Stretch> {
     let (indexes, made) = (definitions(), Made::default());
     let mut built = stretches_making(rows, graph, size, 3, &indexes, &made);
     let mut keys = made.keys.into_inner().unwrap();
     keys.sort_unstable();
-    let named = INDEXES.map(|(label, prop)| (LabelId(label), PropKeyId(prop)));
-    built.push(rows.indexes(&named).unwrap());
     let mut chunks: Vec<&[Vec<u8>]> = keys.chunks(cut).collect();
     if cut < 5 {
         // An empty stretch after each, so also between the parts of a split value.
@@ -736,7 +747,7 @@ fn an_indexed_load_holds_what_a_normal_load_and_its_index_builds_hold() {
         let loaded = scratch.path(&format!("loaded-{size}-{cut}"));
         let load = begin(&loaded);
         let built = indexed_stretches(load.rows().unwrap(), &graph, size, cut);
-        load.finish_rows(built).unwrap();
+        load.finish_rows(built, &named()).unwrap();
         assert_eq!(indexed_rows_of(&loaded), expected, "{size} {cut}");
         let database = Database::open(&loaded).unwrap();
         database.verify_consistency_for_test().unwrap();
@@ -749,7 +760,7 @@ fn an_indexed_load_holds_what_a_normal_load_and_its_index_builds_hold() {
     normal_indexed_load(&normal, &empty);
     let load = begin(&loaded);
     let built = indexed_stretches(load.rows().unwrap(), &empty, 1, 1);
-    load.finish_rows(built).unwrap();
+    load.finish_rows(built, &named()).unwrap();
     assert_eq!(indexed_rows_of(&loaded), indexed_rows_of(&normal));
 }
 
@@ -785,15 +796,22 @@ fn a_value_no_index_holds_refuses_its_node() {
             .push(&[LabelId(1)], props, &indexes[1..], none)
             .unwrap();
     }
+}
+
+#[test]
+fn an_index_given_twice_is_refused() {
     let pair = (LabelId(0), PropKeyId(0));
-    assert!(rows.indexes(&[pair, pair]).is_err());
+    let error = refusal_with(&fixed(), &[pair, pair], |load, graph| {
+        stretches(load.rows().unwrap(), graph, 100, 1)
+    });
+    assert!(error.contains("an index given twice"), "{error}");
 }
 
 #[test]
 fn index_stretches_that_do_not_fit_are_refused() {
     let graph = indexed_graph();
     let refused = |built: &dyn Fn(BulkRows<'_>, &mut Vec<Stretch>), expected: &str| {
-        let error = refusal(&graph, |load, graph| {
+        let error = refusal_with(&graph, &named(), |load, graph| {
             let rows = load.rows().unwrap();
             let mut all = indexed_stretches(rows, graph, 100, 9);
             built(rows, &mut all);
@@ -824,10 +842,6 @@ fn index_stretches_that_do_not_fit_are_refused() {
             built.extend(again);
         },
         "stretches of ids",
-    );
-    refused(
-        &|rows, built| built.push(rows.indexes(&[]).unwrap()),
-        "the indexes given twice",
     );
     refused(
         &|_, built| {
@@ -867,7 +881,7 @@ fn an_indexed_load_lives_on_like_any_other_database() {
     normal_indexed_load(&normal, &graph);
     let load = begin(&loaded);
     let built = indexed_stretches(load.rows().unwrap(), &graph, 6, 4);
-    load.finish_rows(built).unwrap();
+    load.finish_rows(built, &named()).unwrap();
     live_on(&normal);
     live_on(&loaded);
     let expected = indexed_rows_of(&loaded);
@@ -896,7 +910,7 @@ fn a_load_written_through_a_finished_handle_is_published() {
     let path = scratch.path("loaded");
     let load = begin(&path);
     let built = through_a_handle(&load);
-    load.finish_rows(built).unwrap();
+    load.finish_rows(built, &[]).unwrap();
     Database::open(&path).unwrap().close().unwrap();
 }
 
@@ -909,7 +923,7 @@ fn a_held_handle_keeps_the_load_from_being_finished_or_removed() {
         let built = through_a_handle(&load);
         let held = load.rows_handle().unwrap();
         if finishing {
-            let error = load.finish_rows(built).unwrap_err().to_string();
+            let error = load.finish_rows(built, &[]).unwrap_err().to_string();
             assert!(error.contains("row handle"), "{error}");
             assert!(error.contains("left in place"), "{error}");
         } else {
@@ -937,9 +951,41 @@ fn a_handle_that_was_not_finished_leaves_a_load_that_is_given_up() {
             assert!(!panics, "a worker that fails");
         });
         assert_eq!(ended.join().is_err(), panics);
-        let error = load.finish_rows(built).unwrap_err().to_string();
+        let error = load.finish_rows(built, &[]).unwrap_err().to_string();
         assert!(error.contains("given up"), "{error}");
         assert!(!path.exists() && !scratch.path("loaded.import-tmp").exists());
         assert!(!path_is_claimed_for_test(&path).unwrap());
     }
+}
+
+#[test]
+fn a_handle_writes_after_its_load_was_dropped() {
+    let scratch = Scratch::new();
+    let path = scratch.path("loaded");
+    let load = begin(&path);
+    let handle = load.rows_handle().unwrap();
+    drop(load);
+    let mut writer = handle.rows().nodes(0).unwrap();
+    writer
+        .push(&[LabelId(0)], PropMap::new(), &[], |_| Ok(()))
+        .unwrap();
+    writer.finish().unwrap();
+    handle.finish();
+    assert!(path.is_dir() && scratch.path("loaded.import-tmp").is_dir());
+    assert!(!path_is_claimed_for_test(&path).unwrap());
+}
+
+/// The handle goes between the failure and the drop of the load, when removing would work again.
+#[test]
+fn folders_said_to_stay_are_not_removed_by_the_drop_that_follows() {
+    let scratch = Scratch::new();
+    let path = scratch.path("loaded");
+    let mut load = begin(&path);
+    let built = through_a_handle(&load);
+    let held = load.rows_handle().unwrap();
+    load.after_given_up_for_test(Box::new(move || held.finish()));
+    let error = load.finish_rows(built, &[]).unwrap_err().to_string();
+    assert!(error.contains("left in place"), "{error}");
+    assert!(path.is_dir() && scratch.path("loaded.import-tmp").is_dir());
+    assert!(!path_is_claimed_for_test(&path).unwrap());
 }

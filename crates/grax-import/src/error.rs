@@ -92,13 +92,13 @@ pub enum Reason {
     IdTooLong,
     #[error("no relationship type")]
     NoType,
-    #[error("duplicate id `{id}`{}; first at {first}", in_space(.space))]
+    #[error("duplicate id `{}`{}; first at {first}", clip(.id), in_space(.space))]
     DuplicateId {
         id: Box<str>,
         space: Option<Box<str>>,
         first: Place,
     },
-    #[error("no node has the id `{id}`{}", in_space(.space))]
+    #[error("no node has the id `{}`{}", clip(.id), in_space(.space))]
     MissingNode {
         id: Box<str>,
         space: Option<Box<str>>,
@@ -119,7 +119,7 @@ pub enum Reason {
 
 fn in_space(space: &Option<Box<str>>) -> String {
     let space = space.as_ref();
-    space.map_or_else(String::new, |name| format!(" in ID space `{name}`"))
+    space.map_or_else(String::new, |name| format!(" in ID space `{}`", clip(name)))
 }
 
 /// Text from a file, fit for a message.

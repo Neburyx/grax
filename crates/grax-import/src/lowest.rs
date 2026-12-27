@@ -45,6 +45,11 @@ impl<K: Ord, T> Lowest<K, T> {
 
     /// Adds what was found elsewhere.
     pub(crate) fn merge(&mut self, other: Self) {
+        // Otherwise findings the other left out could belong to the ones kept here.
+        assert_eq!(
+            self.limit, other.limit,
+            "merging collectors of different limits"
+        );
         self.total += other.total;
         for (key, finding) in other.kept {
             self.keep(key, || finding);

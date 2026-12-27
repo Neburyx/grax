@@ -180,6 +180,40 @@ mod tests {
     }
 
     #[test]
+    fn a_file_given_twice_is_two_files() {
+        let mut places = Places::default();
+        let files = [("a", "name:ID\n1\n"), ("a", "2\n3\n"), ("a", "4\n")];
+        lines(&mut places, 0, group(nodes(), &files, 100));
+        let at = |id| {
+            let error = places.refuse(id, Role::Id, Reason::EmptyId).unwrap();
+            (error.file_index, error.line)
+        };
+        let found: Vec<_> = (0..4).map(at).collect();
+        assert_eq!(found, [(0, 2), (1, 1), (1, 2), (2, 1)]);
+    }
+
+    #[test]
+    fn a_refusal_shows_ids_and_spaces_escaped_and_short() {
+        let long = "x".repeat(4096);
+        let missing = Reason::MissingNode {
+            id: format!("a\tb{long}").into(),
+            space: Some("s\u{7}".into()),
+        };
+        let shown = missing.to_string();
+        assert!(shown.starts_with("no node has the id `a\\tbxxx"), "{shown}");
+        assert!(shown.ends_with("...` in ID space `s\\u{7}`"), "{shown}");
+        let duplicate = Reason::DuplicateId {
+            id: "\n".into(),
+            space: None,
+            first: Place {
+                file: Arc::from(Path::new("a")),
+                line: 3,
+            },
+        };
+        assert_eq!(duplicate.to_string(), "duplicate id `\\n`; first at a:3");
+    }
+
+    #[test]
     fn a_refusal_names_the_column_of_the_id_s_own_header() {
         let mut places = Places::default();
         assert!(places.refuse(0, Role::Id, Reason::EmptyId).is_none());

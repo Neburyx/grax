@@ -25,7 +25,7 @@ use crate::tables::{
 use crate::{DictKind, PathLock, StorageError};
 
 /// An index the load builds. Its number is its place in the list given to
-/// [`BulkRows::indexes`].
+/// [`BulkLoad::finish_rows`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BulkIndex {
     pub number: u32,
@@ -69,7 +69,6 @@ enum Content {
         highest: BTreeMap<u32, u64>,
         part: FamilyPart,
     },
-    Indexes(Vec<(LabelId, PropKeyId)>),
     IndexEntries {
         /// The counts of its first and last value, which the neighbouring stretches may share.
         ends: Vec<(Vec<u8>, u64)>,
@@ -168,15 +167,6 @@ impl<'a> BulkRows<'a> {
             count: names.len() as u64,
             parts: [forward.finish()?, reverse.finish()?],
         }))
-    }
-
-    /// Every index of the load, each a label and a property, in the order of their numbers.
-    pub fn indexes(&self, indexes: &[(LabelId, PropKeyId)]) -> Result<Stretch, StorageError> {
-        let twice = |(at, index)| indexes[..at].contains(index);
-        if indexes.iter().enumerate().any(twice) {
-            return Err(invalid("an index given twice"));
-        }
-        Ok(Stretch(Content::Indexes(indexes.to_vec())))
     }
 
     /// The entries of the indexes and the counts of their values. The caller chooses how many
@@ -620,7 +610,7 @@ struct Totals {
     loops: u64,
     pairs: u64,
     highest: BTreeMap<u32, u64>,
-    indexes: Option<Vec<(LabelId, PropKeyId)>>,
+    indexes: Vec<(LabelId, PropKeyId)>,
     /// The entries of each index, and its different values.
     entries: BTreeMap<u32, (u64, u64)>,
     /// The value the last stretch of entries ended in, not yet written.
@@ -670,11 +660,6 @@ impl Totals {
                 // A later stretch has the higher ids.
                 self.highest.extend(highest);
                 self.parts.push(part);
-            }
-            Content::Indexes(indexes) => {
-                if self.indexes.replace(indexes).is_some() {
-                    return Err(invalid("the indexes given twice"));
-                }
             }
             Content::IndexEntries {
                 ends,
@@ -741,20 +726,16 @@ impl Totals {
         Ok(())
     }
 
-    fn indexes(&self) -> &[(LabelId, PropKeyId)] {
-        self.indexes.as_deref().unwrap_or_default()
-    }
-
     /// Refuses a stretch that was left out or given twice where the counts show it.
     fn check(&self) -> Result<(), StorageError> {
         let [labels, _, propkeys] = self.names.map(Option::unwrap_or_default);
         let named = |&(label, prop): &(LabelId, PropKeyId)| {
             u64::from(label.get()) < labels && u64::from(prop.get()) < propkeys
         };
-        if !self.indexes().iter().all(named) {
+        if !self.indexes.iter().all(named) {
             return Err(invalid("an index of a name that was not given"));
         }
-        let indexes = self.indexes().len();
+        let indexes = self.indexes.len();
         if self
             .entries
             .keys()
@@ -785,8 +766,8 @@ impl Totals {
             next_label: labels,
             next_reltype: reltypes,
             next_propkey: propkeys,
-            next_index: self.indexes().len() as u64,
-            next_index_job: self.indexes().len() as u64,
+            next_index: self.indexes.len() as u64,
+            next_index_job: self.indexes.len() as u64,
             node_count: self.nodes,
             edge_count: self.edges,
             edges_created: self.edges,
@@ -816,7 +797,7 @@ impl BulkRows<'_> {
         let mut generations = self.table(CfId::IndexNextGeneration)?;
         let mut catalog = self.table(CfId::IndexCatalog)?;
         let mut jobs = self.table(CfId::IndexJobs)?;
-        for (at, &(label, prop)) in totals.indexes().iter().enumerate() {
+        for (at, &(label, prop)) in totals.indexes.iter().enumerate() {
             let index = number(at)?;
             definitions.push((k_index_def(label.get(), prop.get()), index));
             generations.put(LogicalValue::U32(index), LogicalValue::U32(GENERATION + 1))?;
@@ -924,17 +905,36 @@ impl BulkLoad {
         })
     }
 
-    /// Publishes a load made of `stretches`, those of one family in key order.
-    pub fn finish_rows(mut self, stretches: Vec<Stretch>) -> Result<BulkReport, StorageError> {
-        match self.assemble(stretches) {
+    /// Publishes a load made of `stretches`, those of one family in key order, with `indexes`:
+    /// every index of the load, each a label and a property, in the order of their numbers.
+    ///
+    /// The load is used up. If this fails while a [`RowsHandle`] is held, as if the load is
+    /// dropped then, its folders stay and have to be deleted by hand.
+    pub fn finish_rows(
+        mut self,
+        stretches: Vec<Stretch>,
+        indexes: &[(LabelId, PropKeyId)],
+    ) -> Result<BulkReport, StorageError> {
+        match self.assemble(stretches, indexes) {
             Ok((parts, counters, indexes)) => self.finish_indexed(parts, counters, indexes),
             Err(error) => Err(self.failed(error)),
         }
     }
 
-    fn assemble(&self, stretches: Vec<Stretch>) -> Result<Assembled, StorageError> {
+    fn assemble(
+        &self,
+        stretches: Vec<Stretch>,
+        indexes: &[(LabelId, PropKeyId)],
+    ) -> Result<Assembled, StorageError> {
+        let twice = |(at, index)| indexes[..at].contains(index);
+        if indexes.iter().enumerate().any(twice) {
+            return Err(invalid("an index given twice"));
+        }
         let rows = self.rows()?;
-        let mut totals = Totals::default();
+        let mut totals = Totals {
+            indexes: indexes.to_vec(),
+            ..Totals::default()
+        };
         for stretch in stretches {
             totals.take(rows, stretch)?;
         }
@@ -945,7 +945,7 @@ impl BulkLoad {
         let counters = totals.counters();
         totals.parts.extend(derived);
         totals.parts.extend(catalog);
-        Ok((totals.parts, counters, totals.indexes.unwrap_or_default()))
+        Ok((totals.parts, counters, totals.indexes))
     }
 }
 

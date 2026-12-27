@@ -103,6 +103,7 @@ pub type BulkHook = Box<dyn FnMut(BulkStep, &Path) -> Result<(), StorageError>>;
 
 /// A load into a database that does not exist yet. Dropped before [`BulkLoad::finish`] reaches
 /// the removal of the marker, it removes the folders it made, as long as they are still those.
+/// While a `RowsHandle` is held it removes nothing: the folders then stay for good.
 pub struct BulkLoad {
     /// Each `RowsHandle` shares this, the work folder and the path lock.
     store: Arc<SelectedBulkStore>,
@@ -113,6 +114,8 @@ pub struct BulkLoad {
     broken: Arc<AtomicBool>,
     path: PathBuf,
     hook: Option<BulkHook>,
+    #[cfg(any(test, feature = "fault-injection"))]
+    after_given_up: Option<Box<dyn FnOnce()>>,
     /// Set once the marker may be gone: from then on the database folder is never removed.
     publishing: bool,
     /// Set while the engine is released and may not be opened again: the database folder is then
@@ -162,6 +165,8 @@ impl BulkLoad {
             broken: Arc::default(),
             path,
             hook,
+            #[cfg(any(test, feature = "fault-injection"))]
+            after_given_up: None,
             publishing: false,
             unheld: false,
             path_lock: Arc::new(admission.into_path_lock()),
@@ -303,6 +308,12 @@ impl BulkLoad {
         Ok(BulkReport { work_folder_left })
     }
 
+    /// Runs `then` once a failed load has settled what stays, before it is dropped.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn after_given_up_for_test(&mut self, then: Box<dyn FnOnce()>) {
+        self.after_given_up = Some(then);
+    }
+
     fn verify_folder(&self) -> Result<(), StorageError> {
         self.folder.as_ref().map_or(Ok(()), OwnedFolder::verify)
     }
@@ -333,6 +344,10 @@ impl BulkLoad {
             });
         }
         let left = self.abandon();
+        #[cfg(any(test, feature = "fault-injection"))]
+        if let Some(then) = self.after_given_up.take() {
+            then();
+        }
         if left.is_empty() {
             error
         } else {
@@ -346,8 +361,9 @@ impl BulkLoad {
         match Arc::get_mut(&mut self.store) {
             Some(store) => store.release(),
             None => {
-                let work = self.work.as_deref();
-                let folders = [work, self.folder.as_ref()];
+                // Let go of them: what was said to stay is not removed by a later drop.
+                let (work, folder) = (self.work.take(), self.folder.take());
+                let folders = [work.as_deref(), folder.as_ref()];
                 return folders.into_iter().flatten().map(said).collect();
             }
         }

@@ -44,7 +44,9 @@ pub fn encode_onto<T: Serialize>(rec: &T, bytes: Vec<u8>) -> Result<Vec<u8>, sup
 pub fn decode_whole<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, super::StorageError> {
     match postcard::take_from_bytes(bytes) {
         Ok((record, [])) => Ok(record),
-        Ok(_) => Err(super::StorageError::Codec("bytes after a record".to_owned())),
+        Ok(_) => Err(super::StorageError::Codec(
+            "bytes after a record".to_owned(),
+        )),
         Err(e) => Err(super::StorageError::Codec(e.to_string())),
     }
 }

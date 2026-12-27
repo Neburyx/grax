@@ -1,7 +1,7 @@
 //! What each transport answers when a request meets a limit or finds the server busy, including a
 //! read that fails after it has delivered rows. Each failure comes from a real request. The answer
 //! holds the code and its fixed message, and nothing of the statement, the store's path or the
-//! engine's own text.
+//! engine's own text. The size limits of a request parameter are here too, at and over each.
 
 #[path = "support/grpc.rs"]
 mod grpc;
@@ -18,13 +18,13 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use grax::{Database, WriteLimits};
 use grax_core::{IndexJobState, MemoryOwner, PropMap, Value};
-use grax_server::{router, ExecutionService, GrpcAdapter, GrpcConfig, ServerConfig};
+use grax_server::{router, ExecutionService, GrpcAdapter, GrpcConfig, HttpAdapter, ServerConfig};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_wire::{
-    consume_proto_run, decode_error_response, decode_terminal_envelope, from_json, proto, to_json,
-    ReadOutcome, WireErrorCode, WireErrorResponse, WireExecutionMode, WireFramingPreference,
-    WireNdjsonRecord, WireQueryHandle, WireRequest, WireTerminalBody, MAX_NESTING_DEPTH,
-    WIRE_VERSION,
+    consume_proto_run, decode_error_response, decode_response, decode_terminal_envelope, from_json,
+    proto, to_json, ReadOutcome, WireCell, WireErrorCode, WireErrorResponse, WireExecutionMode,
+    WireFramingPreference, WireNdjsonRecord, WireQueryHandle, WireRequest, WireResponseBody,
+    WireTerminalBody, MAX_NESTING_DEPTH, MAX_PARAMETER_BYTES, MAX_VALUE_BYTES, WIRE_VERSION,
 };
 use http_body_util::BodyExt as _;
 use prost::Message as _;
@@ -231,7 +231,23 @@ impl Served {
         handle: &WireQueryHandle,
         config: GrpcConfig,
     ) -> grpc::GrpcOutcome {
+        self.grpc_run(statement, handle, config, None).await
+    }
+
+    /// As `grpc_with`, with `$p` where one is given.
+    async fn grpc_run(
+        &self,
+        statement: &str,
+        handle: &WireQueryHandle,
+        config: GrpcConfig,
+        p: Option<proto::Value>,
+    ) -> grpc::GrpcOutcome {
+        let parameters = p.map(|value| proto::Parameter {
+            name: "p".to_owned(),
+            value: Some(value),
+        });
         let request = proto::RunRequest {
+            parameters: parameters.into_iter().collect(),
             format_version: WIRE_VERSION.0,
             statement: statement.to_owned(),
             mode: proto::ExecutionMode::Auto as i32,
@@ -774,4 +790,218 @@ async fn a_write_that_meets_a_resource_limit_writes_nothing() {
     served.assert_grpc("gRPC write", &outcome, RESOURCE_LIMIT);
     assert_eq!(served.nodes(), before);
     served.assert_still_serves().await;
+}
+
+/// A request cap above the parameter limit, so that the parameter limit is the one met.
+const RAISED_CAP: usize = 32 << 20;
+
+/// A statement sent with `$p`.
+fn with_p(statement: &str, p: Option<WireCell>) -> String {
+    let plain = request(statement, handle(), WireFramingPreference::Json);
+    let mut request: WireRequest = from_json(&plain).unwrap();
+    request.params.extend(p.map(|p| ("p".to_owned(), p)));
+    to_json(&request).unwrap()
+}
+
+/// The rows of a statement that must succeed.
+async fn rows(served: &Served, statement: &str, p: Option<WireCell>) -> Vec<Vec<WireCell>> {
+    let (status, body, _) = served.post(with_p(statement, p)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    match decode_response(body.as_bytes()).unwrap().body {
+        WireResponseBody::Rows { rows, .. } => rows,
+        _ => Vec::new(),
+    }
+}
+
+/// A JSON string of `len` bytes, its quotes included.
+fn json_text(len: usize) -> String {
+    format!("\"{}\"", "x".repeat(len - 2))
+}
+
+/// A JSON list of `len` bytes made of texts that are each within their own limit.
+fn json_list(len: usize) -> String {
+    const ITEM: usize = 1_000_000;
+    let full = (len - 2) / (ITEM + 1);
+    let mut items = vec![json_text(ITEM); full];
+    items.push(json_text(len - 2 - full * (ITEM + 1)));
+    let span = format!("[{}]", items.join(","));
+    assert_eq!(span.len(), len);
+    span
+}
+
+/// A protobuf text that encodes to `len` bytes, near the value limit.
+fn proto_text(len: usize) -> proto::Value {
+    proto::wire_cell_to_value(&WireCell::Str("x".repeat(len - 4)))
+}
+
+fn proto_list(values: Vec<proto::Value>) -> proto::Value {
+    proto::Value {
+        kind: Some(proto::value::Kind::ListValue(proto::ListValue { values })),
+    }
+}
+
+/// A protobuf list of `len` bytes, near the parameter limit.
+fn proto_list_of(len: usize) -> proto::Value {
+    let mut items = vec![proto_text(1_000_000); 16];
+    items.push(proto_text(len - 5 - 16 * 1_000_004 - 4));
+    let made = proto_list(items);
+    assert_eq!(made.encoded_len(), len);
+    made
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_parameter_is_taken_at_each_limit_and_refused_one_byte_over() {
+    const COUNT: &str = "UNWIND $p AS x RETURN count(x)";
+    let mut served = Served::start(
+        "limit-param",
+        WriteLimits::default(),
+        Default::default(),
+        1,
+        None,
+    );
+    let adapter = HttpAdapter::new(Arc::clone(served.service()), 16 << 20, RAISED_CAP);
+    served.app = Some(adapter.into_router());
+    let config = GrpcConfig {
+        max_request_bytes: RAISED_CAP,
+        ..GrpcConfig::default()
+    };
+    let (value, parameter) = (MAX_VALUE_BYTES, MAX_PARAMETER_BYTES);
+    // The statement, the parameter in each form, and whether it is within the limits.
+    let mut cases = vec![
+        (COUNT, json_list(parameter), proto_list_of(parameter), true),
+        (
+            COUNT,
+            json_list(parameter + 1),
+            proto_list_of(parameter + 1),
+            false,
+        ),
+    ];
+    for (len, within) in [(value, true), (value + 1, false)] {
+        cases.push(("RETURN 1", json_text(len), proto_text(len), within));
+        let inside = format!("[{}]", json_text(len));
+        cases.push((
+            "RETURN 1",
+            inside,
+            proto_list(vec![proto_text(len)]),
+            within,
+        ));
+    }
+    for (statement, span, value, within) in cases {
+        let plain = with_p(statement, None);
+        let body = plain.replace("\"params\":{}", &format!("\"params\":{{\"p\":{span}}}"));
+        let (status, body, _) = served.post(body).await;
+        let outcome = served
+            .grpc_run(statement, &handle(), config, Some(value))
+            .await;
+        if within {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(
+                outcome.status,
+                tonic::Code::Ok,
+                "{:?}",
+                outcome.grpc_message
+            );
+        } else {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            let error = decode_error_response(body.as_bytes()).unwrap();
+            assert_eq!(error.code, WireErrorCode::InvalidArgument);
+            assert_eq!(outcome.status, tonic::Code::InvalidArgument);
+        }
+    }
+}
+
+fn people(count: i64) -> WireCell {
+    let person = |i: i64| {
+        let text = |t: String| WireCell::Str(t);
+        WireCell::Map(BTreeMap::from([
+            ("id".to_owned(), WireCell::Int(i)),
+            ("name".to_owned(), text(format!("Person number {i:05}"))),
+            (
+                "email".to_owned(),
+                text(format!("person{i:05}@example.org")),
+            ),
+            (
+                "address".to_owned(),
+                text(format!("{i} Example Street, Springfield")),
+            ),
+        ]))
+    };
+    WireCell::List((0..count).map(person).collect())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ten_thousand_rows_are_written_through_unwind_under_the_default_cap() {
+    const CREATE: &str =
+        "UNWIND $p AS r CREATE (:Person {id: r.id, name: r.name, email: r.email, address: r.address})";
+    const PEOPLE: i64 = 10_000;
+    let served = Served::start(
+        "limit-rows",
+        WriteLimits::default(),
+        Default::default(),
+        1,
+        None,
+    );
+    let people = people(PEOPLE);
+    // Larger than one value may be in an answer.
+    let value = proto::wire_cell_to_value(&people);
+    assert!(value.encoded_len() > MAX_VALUE_BYTES);
+    rows(&served, CREATE, Some(people)).await;
+    let outcome = served
+        .grpc_run(CREATE, &handle(), GrpcConfig::default(), Some(value))
+        .await;
+    assert_eq!(
+        outcome.status,
+        tonic::Code::Ok,
+        "{:?}",
+        outcome.grpc_message
+    );
+    let totals = rows(&served, "MATCH (p:Person) RETURN count(p), sum(p.id)", None).await;
+    let expected = [2 * PEOPLE, PEOPLE * (PEOPLE - 1)].map(WireCell::Int);
+    assert_eq!(totals, vec![expected.to_vec()]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_stored_list_too_large_to_return_is_read_element_by_element() {
+    const UNWOUND: &str = "MATCH (n:Big) WITH n.l AS l UNWIND l AS x RETURN x";
+    let served = Served::start(
+        "limit-stored",
+        WriteLimits::default(),
+        Default::default(),
+        1,
+        None,
+    );
+    let items: Vec<WireCell> = (0..2_000)
+        .map(|i| WireCell::Str(format!("{i:04}{}", "x".repeat(1_000))))
+        .collect();
+    let list = Some(WireCell::List(items.clone()));
+    rows(&served, "CREATE (:Big {l: $p})", list).await;
+
+    for statement in ["MATCH (n:Big) RETURN n.l", "MATCH (n:Big) RETURN n"] {
+        let (status, body, _) = served.http(statement, WireFramingPreference::Json).await;
+        served.assert_http(statement, status, &body, OVERFLOW, Shape::Document);
+        served.assert_grpc(statement, &served.grpc(statement).await, OVERFLOW);
+    }
+    served.assert_still_serves().await;
+
+    let back = rows(&served, UNWOUND, None).await;
+    assert_eq!(
+        back,
+        items.iter().map(|x| vec![x.clone()]).collect::<Vec<_>>()
+    );
+    let outcome = served.grpc(UNWOUND).await;
+    assert_eq!(
+        outcome.status,
+        tonic::Code::Ok,
+        "{:?}",
+        outcome.grpc_message
+    );
+    let mut column = Vec::new();
+    for message in &outcome.messages {
+        let batch = proto::RowBatch::decode(message.clone()).unwrap();
+        if let Some(proto::row_batch::Body::Rows(batch)) = batch.body {
+            column.extend(batch.rows.into_iter().flat_map(|row| row.values));
+        }
+    }
+    let sent: Vec<_> = items.iter().map(proto::wire_cell_to_value).collect();
+    assert_eq!(column, sent);
 }

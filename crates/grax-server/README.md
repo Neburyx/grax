@@ -350,7 +350,13 @@ functions start no runtime. `HttpConfig` controls binding:
 | `bind_addr` | `SocketAddr` | `127.0.0.1:0` (loopback, OS-assigned port) | The address to bind. |
 | `allow_insecure_remote` | `bool` | `false` | Explicit acknowledgement required to bind a non-loopback address (including `0.0.0.0`/`::`). |
 | `max_response_bytes` | `usize` | `10 MiB` | Per-response byte cap. |
-| `max_request_bytes` | `usize` | `4 MiB` | Per-request body byte cap, enforced before version/JSON decode. |
+| `max_request_bytes` | `usize` | `4 MiB` | Per-request body byte cap, enforced before version/JSON decode. The body and its decoded form are not charged to the memory ceiling. |
+
+Within that cap, a parameter that is a list or map may take up to 16 MiB encoded, over HTTP and gRPC
+alike; any other parameter, and each text, byte value and map key inside a list or map, up to 1 MiB.
+A stored list or map can therefore be larger than one answer value may be (1 MiB): returning it fails
+with `RESPONSE_BUFFER_OVERFLOW`, and a list is read element by element with
+`MATCH (n) WITH n.key AS list UNWIND list AS x RETURN x`.
 
 `bind_listener` **validates before it binds**: a non-loopback address without
 `allow_insecure_remote = true` is rejected before any socket syscall runs — no listening socket is
@@ -392,7 +398,7 @@ like HTTP — these functions start no runtime for either transport. `GrpcConfig
 |---|---|---|---|
 | `bind_addr` | `SocketAddr` | `127.0.0.1:0` (loopback, OS-assigned port) | The address to bind. |
 | `allow_insecure_remote` | `bool` | `false` | Explicit acknowledgement required to bind a non-loopback address. |
-| `max_request_bytes` | `usize` | `4 MiB` | Whole-request byte cap. |
+| `max_request_bytes` | `usize` | `4 MiB` | Whole-request byte cap. The request and its decoded form are not charged to the memory ceiling. |
 | `max_response_message_bytes` | `usize` | `10 MiB` | Per-response-message byte cap. For a **read**'s streamed row batches, the effective cap is the smaller of this and `ExecutionService::max_batch_bytes()`; a completed write/DDL's one terminal message uses `max_response_message_bytes` alone. |
 
 Exactly like HTTP, `bind_grpc_listener` **validates before it binds**: a non-loopback address

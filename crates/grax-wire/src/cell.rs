@@ -32,8 +32,12 @@ const NEG_ZERO: &str = "-0";
 
 /// The deepest accepted cell level; the top-level cell is depth 0 (spec :37-40).
 pub const MAX_NESTING_DEPTH: usize = 64;
-/// The largest accepted JSON encoding of one top-level cell, in bytes.
+/// The largest accepted encoding of one answer value, in bytes. In a request it bounds every
+/// parameter but a list or map, and every text, byte value and map key inside one.
 pub const MAX_VALUE_BYTES: usize = 1 << 20;
+/// The default largest encoding of one request parameter that is a list or map, in bytes. The
+/// request size cap applies too, and by default is reached first.
+pub const MAX_PARAMETER_BYTES: usize = 16 << 20;
 
 /// One result value as it travels in a JSON response or request.
 #[derive(Clone, Debug)]
@@ -221,6 +225,46 @@ pub(crate) fn check_encoded_size(encoding: &impl Serialize) -> Result<(), WireEr
 /// validate again, and unlike `validate_response_size`, it fails as `ValueTooLarge`.
 pub(crate) fn check_validated_cell_size(cell: &WireCell) -> Result<(), WireError> {
     check_encoded_size(&Canonical(cell))
+}
+
+/// Holds an already validated request parameter to the request's size limits. Every level is
+/// visited once and only leaves and keys are measured on the way, then the whole once, so the work
+/// is linear in the parameter's size.
+fn check_parameter(cell: &WireCell) -> Result<(), WireError> {
+    check_parameter_parts(cell)?;
+    if fits_within(&Canonical(cell), MAX_PARAMETER_BYTES) {
+        Ok(())
+    } else {
+        Err(WireError::ValueTooLarge)
+    }
+}
+
+fn check_parameter_parts(cell: &WireCell) -> Result<(), WireError> {
+    match cell {
+        WireCell::Null | WireCell::Bool(_) | WireCell::Int(_) | WireCell::Float(_) => Ok(()),
+        WireCell::List(items) => items.iter().try_for_each(check_parameter_parts),
+        WireCell::Map(map) => map.iter().try_for_each(|(key, value)| {
+            check_encoded_size(key)?;
+            check_parameter_parts(value)
+        }),
+        WireCell::Str(_)
+        | WireCell::Bytes(_)
+        | WireCell::Node(_)
+        | WireCell::Edge(_)
+        | WireCell::Path(_) => check_validated_cell_size(cell),
+    }
+}
+
+/// Encodes the `params` of a request under the parameter limits, not the answer value's.
+pub(crate) fn serialize_parameters<S: Serializer>(
+    params: &BTreeMap<String, WireCell>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    params
+        .values()
+        .try_for_each(|cell| cell.validate().and_then(|()| check_parameter(cell)))
+        .map_err(|e| ser::Error::custom(serde_message(e)))?;
+    CanonicalMap(params).serialize(serializer)
 }
 
 /// A cell already checked by its top-level [`WireCell`] serialization.
@@ -428,11 +472,25 @@ pub(crate) fn decode_root(text: &str) -> Result<WireCell, WireError> {
     decode_cell(text, 0)
 }
 
+/// One request parameter. A list or map may take `max_bytes`, never less than `MAX_VALUE_BYTES`;
+/// `decode_cell` holds everything else, at the top or inside, to `MAX_VALUE_BYTES`.
+pub(crate) fn decode_parameter(text: &str, max_bytes: usize) -> Result<WireCell, WireError> {
+    if text.len() > max_bytes.max(MAX_VALUE_BYTES) {
+        return Err(WireError::ValueTooLarge);
+    }
+    decode_cell(text, 0)
+}
+
 pub(crate) fn parse_level(text: &str) -> Result<RawJson<'_>, WireError> {
     serde_json::from_str(text).map_err(wire_error)
 }
 
 fn decode_cell(text: &str, depth: usize) -> Result<WireCell, WireError> {
+    // Only a list or an object may be longer, and an envelope's own check follows its tag. This
+    // comes before `parse_level`, which copies a text.
+    if text.len() > MAX_VALUE_BYTES && !text.starts_with(['[', '{']) {
+        return Err(WireError::ValueTooLarge);
+    }
     match parse_level(text)? {
         RawJson::Null => Ok(WireCell::Null),
         RawJson::Bool(b) => Ok(WireCell::Bool(b)),
@@ -451,7 +509,7 @@ fn decode_cell(text: &str, depth: usize) -> Result<WireCell, WireError> {
             .collect::<Result<_, _>>()
             .map(WireCell::List),
         RawJson::Object(members) if members.contains_key(TAG_KEY) => {
-            decode_envelope(&members, depth)
+            decode_envelope(&members, depth, text.len())
         }
         RawJson::Object(members) => {
             if members.keys().any(|k| k.starts_with(RESERVED_PREFIX)) {
@@ -469,13 +527,17 @@ fn decode_members(
 ) -> Result<BTreeMap<String, WireCell>, WireError> {
     members
         .iter()
-        .map(|(key, child)| Ok((key.clone(), decode_cell(child.get(), deeper(depth)?)?)))
+        .map(|(key, child)| {
+            check_encoded_size(key)?;
+            Ok((key.clone(), decode_cell(child.get(), deeper(depth)?)?))
+        })
         .collect()
 }
 
 fn decode_envelope(
     members: &BTreeMap<String, &RawValue>,
     depth: usize,
+    encoded_len: usize,
 ) -> Result<WireCell, WireError> {
     let (Some(tag), Some(payload), 2) = (
         members.get(TAG_KEY),
@@ -487,6 +549,11 @@ fn decode_envelope(
     let RawJson::Str(tag) = parse_level(tag.get())? else {
         return Err(WireError::InvalidEnvelope);
     };
+    // The escape of a map is the one envelope that may be longer, checked before the payload of
+    // any other is copied.
+    if tag != "map" && encoded_len > MAX_VALUE_BYTES {
+        return Err(WireError::ValueTooLarge);
+    }
     // Checked before the payload is parsed, so an unknown tag wins over any payload fault.
     let decode: fn(RawJson<'_>, usize) -> Result<WireCell, WireError> = match tag.as_str() {
         "int" => |payload, _| decode_tagged_int(payload),

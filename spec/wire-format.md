@@ -64,9 +64,20 @@ no depth. Decode and encode both reject `depth > 64` with a typed error.
 **Recursion depth** ≤ **64** enforced on BOTH encode and decode; deeper ⇒ typed error. Base64 decode
 allocates bounded by the input length and the single-value cap.
 
-**Single-value size.** `MAX_VALUE_BYTES` is 1 MiB (`1 << 20`) per encoded `WireCell`. Encode uses a
-byte-counting writer. Decode performs a raw-span preflight before allocating a string, bytes, array,
-or map payload. An over-limit cell is a typed error.
+**Single-value size.** `MAX_VALUE_BYTES` is 1 MiB (`1 << 20`) per encoded `WireCell` of an answer.
+Encode uses a byte-counting writer. Decode performs a raw-span preflight before allocating a string,
+bytes, array, or map payload. An over-limit cell is a typed error.
+
+**Request parameter size.** A top-level parameter that is a list or map may encode to
+`MAX_PARAMETER_BYTES`, 16 MiB (`16 << 20`); the whole-request cap, 4 MiB by default, is reached first
+unless it is raised. Every other parameter, and every text, byte value and map key inside a list or
+map, stays within `MAX_VALUE_BYTES`, each measured as it would be on its own, so that a parameter
+cannot bring in a text that no answer can return. A text or byte value over its limit is refused
+before it is copied; a JSON map key is read first and is bounded by the request cap.
+
+A stored list or map can therefore be larger than one answer value may be: returning it is
+`ResponseBufferOverflow`, and a list is read element by element with
+`MATCH (n) WITH n.key AS list UNWIND list AS x RETURN x`.
 
 **Request parameters.** Parameters use the same `WireCell` grammar and accept tagged `int`, `f64`,
 `bytes`, list, and map values. Entity tags (`node`, `edge`, and `path`) are rejected because
@@ -463,7 +474,8 @@ The HTTP and codec limits are:
 |---|---|---|---|---|
 | Whole request body | `grax-server::HttpConfig::max_request_bytes`, 4 MiB | While collecting the body, before any decode | `RequestTooLarge` | 413 |
 | Cell nesting | `grax-wire::MAX_NESTING_DEPTH`, 64 | Encode and structural decode | Request: `NestingTooDeep` → `InvalidArgument` | 400 |
-| Encoded request cell | `grax-wire::MAX_VALUE_BYTES`, 1 MiB | Raw-span preflight before allocating the cell payload | `ValueTooLarge` → `InvalidArgument` | 400 |
+| Encoded request list or map parameter | `grax-wire::MAX_PARAMETER_BYTES`, 16 MiB | Raw-span preflight before decoding the parameter | `ValueTooLarge` → `InvalidArgument` | 400 |
+| Any other request parameter; each text, byte value and map key inside one | `grax-wire::MAX_VALUE_BYTES`, 1 MiB | Raw-span preflight before allocating the value; a map key after reading it | `ValueTooLarge` → `InvalidArgument` | 400 |
 | Encoded response cell | `grax-server::ServerConfig::max_batch_bytes`, 1 MiB by default, also bounded by `MAX_VALUE_BYTES` | Non-allocating `CountingWriter` preflight before the response buffer grows | `ResponseBufferOverflow` | 500 |
 | Buffered response | `grax-server::HttpConfig::max_response_bytes`, 10 MiB | Capped serialization buffer | `ResponseBufferOverflow` | 500 |
 | NDJSON record | `grax-server::ServerConfig::max_batch_bytes`, 1 MiB by default | Capped serialization buffer, including the trailing newline | `ResponseBufferOverflow` | 500 before streaming begins; an already-started stream terminates with a body error |
@@ -477,7 +489,7 @@ Limit and validation precedence is fixed:
    without attempting JSON or version decoding.
 3. The wire version is checked next. An unsupported version is `UnsupportedVersion` / 400 before
    structural request decoding.
-4. Request nesting and single-cell raw-span limits are enforced during structural decode.
+4. Request nesting and parameter size limits are enforced during structural decode.
    `NestingTooDeep` and `ValueTooLarge` are both `InvalidArgument` / 400 at the server boundary.
 5. Response per-cell and per-record limits are enforced during encode. An oversized response cell
    or record is `ResponseBufferOverflow` / 500.
@@ -1261,8 +1273,10 @@ rejection is a typed `InvalidArgument` (see "Request-size preflight and
 correlation"), never an untyped `Internal`. Positive sub-millisecond `grpc-timeout` values round up
 to one canonical millisecond; when metadata and `RunRequest.requested_deadline` are both present,
 their minimum enters the server's 300-second maximum clamp. With neither present, the effective
-default is 30 seconds. The protobuf limits mirror the JSON ones: a logical cell is bounded
-by `MAX_VALUE_BYTES` (1 MiB) and `MAX_NESTING_DEPTH` (64), and the default whole-request cap is 4 MiB
+default is 30 seconds. The protobuf limits mirror the JSON ones, measured on the protobuf encoding:
+a list or map parameter is bounded by `MAX_PARAMETER_BYTES` (16 MiB), every other parameter and each
+text, byte value and map key inside one by `MAX_VALUE_BYTES` (1 MiB), nesting by `MAX_NESTING_DEPTH`
+(64), and the default whole-request cap is 4 MiB
 (`GrpcConfig.max_request_bytes`, the same default as HTTP). The response-message cap
 (`GrpcConfig.max_response_message_bytes`, default 10 MiB) bounds every unary response
 (`SchemaResponse`/`HealthResponse` measured with `encoded_len`; fixed-shape `CancelResponse` is

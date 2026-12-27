@@ -17,11 +17,14 @@ pub mod proto;
 mod value;
 pub mod version;
 
-pub use cell::{WireCell, WireEdge, WireNode, WirePath, MAX_NESTING_DEPTH, MAX_VALUE_BYTES};
+pub use cell::{
+    WireCell, WireEdge, WireNode, WirePath, MAX_NESTING_DEPTH, MAX_PARAMETER_BYTES, MAX_VALUE_BYTES,
+};
 pub use codec::{
     decode_cancel_request, decode_error_response, decode_health_response, decode_index_ddl_request,
     decode_index_job, decode_index_list, decode_readiness_response, decode_request,
-    decode_response, decode_schema_response, decode_terminal_envelope, from_json, to_json,
+    decode_request_with_limit, decode_response, decode_schema_response, decode_terminal_envelope,
+    from_json, to_json,
 };
 pub use consumer::{
     consume_json_failure, consume_json_ndjson_read, consume_json_response, consume_proto_failure,

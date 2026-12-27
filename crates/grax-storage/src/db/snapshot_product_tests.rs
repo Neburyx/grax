@@ -3036,6 +3036,38 @@ fn a_record_up_to_the_limit_is_read_from_the_engine_once() {
 }
 
 #[test]
+fn a_label_test_keeps_the_record_for_the_property_read_after_it() {
+    let owned = owned_db("label-slots", WriteLimits::default());
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    let (label, other) = (grax_core::LabelId(1), grax_core::LabelId(2));
+    let key = grax_core::PropKeyId(1);
+    let props = PropMap::from([(key, Value::Int(7))]);
+    let node = db.create_node(vec![label], props.clone()).unwrap();
+    let view = db.snapshot_read().unwrap();
+    let before = view.node_reads_for_test();
+    let has = |id, label| QueryReadProduct::node_has_label(&view, id, label).unwrap();
+    assert_eq!(has(node, label), Some(true));
+    assert_eq!(has(node, other), Some(false));
+    let found = QueryReadProduct::node_property(&view, node, key).unwrap();
+    assert!(matches!(found, Some(Some(Value::Int(7)))), "{found:?}");
+    assert_eq!(view.node_reads_for_test() - before, 1);
+    assert_eq!(has(NodeId(node.0 + 1), label), None);
+
+    // A write reads its own pending node.
+    let writing = db.begin_write().unwrap();
+    let pending = writing.create_node(vec![label], props).unwrap();
+    let read = writing.local_read();
+    let pending = QueryReadProduct::node_has_label(&read, pending, label);
+    assert_eq!(pending.unwrap(), Some(true));
+
+    // A held record answers no more than the engine would.
+    db.force_read_failures_for_test(true);
+    let read = QueryReadProduct::node_has_label(&view, node, label);
+    assert!(matches!(read, Err(StorageError::Io(_))), "{read:?}");
+}
+
+#[test]
 fn ascending_node_reads_go_through_one_iterator_which_is_let_go() {
     use rocksdb::perf::{set_perf_stats, PerfContext, PerfMetric, PerfStatsLevel};
     let owned = owned_db("ascending-reads", WriteLimits::default());

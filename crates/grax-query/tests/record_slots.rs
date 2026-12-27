@@ -1,4 +1,5 @@
-//! The records a statement keeps are dropped when it ends, however it ends.
+//! The records a statement keeps: what they save, and that they are dropped when it ends,
+//! however it ends.
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -82,6 +83,102 @@ fn no_record_is_held_after_a_statement_an_early_end_or_an_error() {
         assert_eq!(topology.read().records_held_for_test(), 0, "{src}");
     }
     drop(topology);
+    drop(view);
+    owned.close().unwrap();
+}
+
+#[test]
+fn a_node_reached_over_a_relationship_is_read_once_for_its_label_and_property() {
+    let authority = TemporaryCleanupAuthority::new(
+        TemporaryDatabaseTarget::reserve("record-slots-far").unwrap(),
+    );
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+    let db = owned.handle();
+    let write = db.begin_write().unwrap();
+    let (person, title) = (
+        write.intern_label("Person").unwrap(),
+        write.intern_label("Title").unwrap(),
+    );
+    let (acted, directed) = (
+        write.intern_reltype("ACTED_IN").unwrap(),
+        write.intern_reltype("DIRECTED").unwrap(),
+    );
+    let key = |name| write.intern_propkey(name).unwrap();
+    let (nconst, tconst) = (key("nconst"), key("tconst"));
+    let (kind, year, rating) = (key("titleType"), key("startYear"), key("averageRating"));
+    let node = |label, props| write.create_node(vec![label], props).unwrap();
+    let titles: Vec<_> = (0..10)
+        .map(|i| {
+            let props = PropMap::from([
+                (tconst, Value::Int(i)),
+                (kind, Value::Str("movie".into())),
+                (year, Value::Int(2001)),
+                (rating, Value::Float(5.0)),
+            ]);
+            node(title, props)
+        })
+        .collect();
+    // One person for each relationship, so no read of one is saved by another.
+    let edges = 30;
+    for i in 0..edges {
+        for ty in [acted, directed] {
+            let from = node(person, PropMap::from([(nconst, Value::Int(i))]));
+            write
+                .create_edge(from, titles[i as usize % 10], ty, PropMap::new())
+                .unwrap();
+        }
+    }
+    write.commit().unwrap();
+
+    let view = db.snapshot_read().unwrap();
+    let governor = MemoryGovernor::new(1 << 20);
+    let params = HashMap::new();
+    // The titles read are those whose properties the statement asks for.
+    for (src, titles_read) in [
+        (
+            "MATCH (p:Person)-[:DIRECTED]->(t:Title) \
+             WITH p.nconst AS person, count(*) AS titles, avg(t.averageRating) AS rating \
+             RETURN count(*), sum(titles), max(titles), avg(rating)",
+            10,
+        ),
+        (
+            "MATCH (p:Person)-[:ACTED_IN]->(t:Title) \
+             WITH p.nconst AS person, count(*) AS credits \
+             RETURN count(*) AS actors, sum(credits)",
+            0,
+        ),
+        (
+            "MATCH (p:Person)-[:ACTED_IN]->(t:Title) \
+             WHERE t.titleType = 'movie' AND t.startYear >= 2000 \
+             WITH DISTINCT p.nconst AS person, t.tconst AS title \
+             RETURN person, count(*) AS movies ORDER BY movies DESC, person LIMIT 20",
+            10,
+        ),
+    ] {
+        let topology = StoreProductTopology::new(db.snapshot_read().unwrap());
+        let statement = parse_statement(src).unwrap();
+        let prepared = prepare_statement(&statement, &view).unwrap();
+        let mut rows = 0;
+        let before = topology.read().node_reads_for_test();
+        execute_chunked_into_sink(
+            &prepared.physical,
+            &prepared.scopes,
+            &topology,
+            &RefCatalog::new(&view),
+            &params,
+            db.database_id(),
+            &governor,
+            Caps::default(),
+            None,
+            NonZeroUsize::MIN,
+            &NoProfile,
+            &mut During(|| rows += 1),
+        )
+        .unwrap();
+        assert!(rows > 0, "{src}");
+        let reads = topology.read().node_reads_for_test() - before;
+        assert_eq!(reads, edges as u64 + titles_read, "{src}");
+    }
     drop(view);
     owned.close().unwrap();
 }

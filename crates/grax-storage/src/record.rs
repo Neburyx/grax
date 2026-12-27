@@ -282,6 +282,19 @@ impl<'de, W: Fn(PropKeyId) -> bool, F: FnMut(PropKeyId, Value)> DeserializeSeed<
     }
 }
 
+/// Whether a postcard-encoded [`NodeRecord`] has `label`. The properties are walked and not
+/// built, so a damaged record fails as a full decode does.
+pub fn node_record_has_label(bytes: &[u8], label: LabelId) -> Result<bool, super::StorageError> {
+    let mut found = false;
+    walk_node(
+        &mut postcard::Deserializer::from_bytes(bytes),
+        |at| found |= at == label,
+        PickProps(|_| false, |_, _| {}),
+    )
+    .map_err(|e| super::StorageError::Codec(e.to_string()))?;
+    Ok(found)
+}
+
 /// One property of a postcard-encoded [`NodeRecord`], `None` when the node does not have it.
 pub fn node_record_property(
     bytes: &[u8],
@@ -1281,6 +1294,11 @@ mod property_read_tests {
     /// The skipping reads of `bytes` against the full decodes, values and errors alike. Compared
     /// as text, so that a `NaN` equals itself.
     fn agrees(bytes: &[u8]) {
+        for label in [0, 1, 7, 299].map(LabelId) {
+            let node = decode::<NodeRecord>(bytes).map(|r| r.labels.contains(&label));
+            let walked = node_record_has_label(bytes, label);
+            assert_eq!(format!("{walked:?}"), format!("{node:?}"), "{bytes:?}");
+        }
         for key in (0..9).map(PropKeyId) {
             let node = decode::<NodeRecord>(bytes).map(|mut r| r.props.remove(&key));
             let picked = node_record_property(bytes, key);
@@ -1294,7 +1312,10 @@ mod property_read_tests {
     proptest! {
         #[test]
         fn a_single_property_read_equals_the_full_decode(
-            labels in prop::collection::vec((0u32..300).prop_map(LabelId), 0..4),
+            labels in prop::collection::vec(
+                prop_oneof![0u32..8, Just(299u32)].prop_map(LabelId),
+                0..4,
+            ),
             props in props(),
             damage in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..4),
             cut in any::<prop::sample::Index>(),
@@ -1318,6 +1339,14 @@ mod property_read_tests {
                 agrees(&damaged);
             }
         }
+    }
+
+    #[test]
+    fn a_label_test_fails_on_properties_that_are_cut_off() {
+        // Label 1; one property, a string of two bytes with one of them missing.
+        let bytes = [1, 1, 1, 2, 4, 2, b'a'];
+        assert!(node_record_has_label(&bytes, LabelId(1)).is_err());
+        agrees(&bytes);
     }
 
     #[test]

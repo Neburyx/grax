@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use grax_core::{LabelId, NodeId, PropMap, RelTypeId};
+use grax_core::{LabelId, NodeId, PropKeyId, PropMap, RelTypeId};
 
 use super::{BulkCounters, BulkLoad, BulkReport};
 use crate::db::{codec_error, edge_record, node_record};
@@ -12,9 +12,37 @@ use crate::kv::{
     codec::LogicalValue, family::CfId, lifecycle::OwnedFolder, FamilyPart, FamilyWriter,
     SelectedBulkStore,
 };
+use crate::order_key;
+use crate::prop_index::{
+    CatalogRow, Generation, IndexId, IndexJobId, IndexState, JobKind, JobRecord, JobStatus,
+};
 use crate::record::encode;
-use crate::tables::{k_degree, k_label, k_node_ty, k_out, k_pair};
+use crate::tables::{
+    k_degree, k_gen, k_index_def, k_label, k_node_ty, k_out, k_pair, k_prop_index,
+};
 use crate::{DictKind, StorageError};
+
+/// An index the load builds. Its number is its place in the list given to
+/// [`BulkRows::indexes`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BulkIndex {
+    pub number: u32,
+    pub label: LabelId,
+    pub prop: PropKeyId,
+}
+
+/// The one generation of an index that was never retried.
+const GENERATION: u32 = 0;
+
+/// The parts of a load, its counters and its indexes.
+type Assembled = (Vec<FamilyPart>, BulkCounters, Vec<(LabelId, PropKeyId)>);
+
+/// What [`NodeWriter::push`] says of a node: its labels as stored, which are its rows of the
+/// label index, and its keys in the indexes, to be handed to an [`IndexWriter`] in key order.
+pub struct PushedNode {
+    pub labels: Vec<LabelId>,
+    pub index_keys: Vec<Vec<u8>>,
+}
 
 /// What one builder has written, with what is counted from it.
 pub struct Stretch(Content);
@@ -29,7 +57,18 @@ enum Content {
         first: u64,
         count: u64,
         labels: BTreeMap<u32, u64>,
+        /// The highest node of each label.
+        highest: BTreeMap<u32, u64>,
         part: FamilyPart,
+    },
+    Indexes(Vec<(LabelId, PropKeyId)>),
+    IndexEntries {
+        /// The counts of its first and last value, which the neighbouring stretches may share.
+        ends: Vec<(Vec<u8>, u64)>,
+        /// By index: entries, and values that are wholly in this stretch.
+        counts: BTreeMap<u32, (u64, u64)>,
+        /// The entries, then the counts of the values between the ends.
+        parts: [FamilyPart; 2],
     },
     LabelIndex {
         labels: BTreeMap<u32, u64>,
@@ -115,6 +154,27 @@ impl<'a> BulkRows<'a> {
         }))
     }
 
+    /// Every index of the load, each a label and a property, in the order of their numbers.
+    pub fn indexes(&self, indexes: &[(LabelId, PropKeyId)]) -> Result<Stretch, StorageError> {
+        let twice = |(at, index)| indexes[..at].contains(index);
+        if indexes.iter().enumerate().any(twice) {
+            return Err(invalid("an index given twice"));
+        }
+        Ok(Stretch(Content::Indexes(indexes.to_vec())))
+    }
+
+    /// The entries of the indexes and the counts of their values.
+    pub fn index_entries(&self) -> Result<IndexWriter<'a>, StorageError> {
+        Ok(IndexWriter {
+            entries: self.table(CfId::PropIndex)?,
+            values: self.table(CfId::StatIndexValueCount)?,
+            value: Vec::new(),
+            count: 0,
+            ends: Vec::new(),
+            counts: BTreeMap::new(),
+        })
+    }
+
     /// Nodes with consecutive ids from `first`.
     pub fn nodes(&self, first: u64) -> Result<NodeWriter<'a>, StorageError> {
         Ok(NodeWriter {
@@ -122,6 +182,7 @@ impl<'a> BulkRows<'a> {
             first,
             count: 0,
             labels: BTreeMap::new(),
+            highest: BTreeMap::new(),
         })
     }
 
@@ -174,25 +235,43 @@ pub struct NodeWriter<'a> {
     first: u64,
     count: u64,
     labels: BTreeMap<u32, u64>,
+    highest: BTreeMap<u32, u64>,
 }
 
 impl NodeWriter<'_> {
-    /// Writes the next node and returns its labels as stored: the rows of the label index.
+    /// Writes the next node. `indexes` holds those whose label and property have ids by now;
+    /// a value one of them cannot hold refuses the node.
     pub fn push(
         &mut self,
         labels: &[LabelId],
         props: PropMap,
-    ) -> Result<Vec<LabelId>, StorageError> {
+        indexes: &[BulkIndex],
+    ) -> Result<PushedNode, StorageError> {
         let id = next_id(self.first, self.count)?;
         let record = node_record(labels, props);
+        let mut index_keys = Vec::new();
+        for index in indexes {
+            if !record.labels.contains(&index.label) {
+                continue;
+            }
+            if let Some(value) = record.props.get(&index.prop) {
+                let value = order_key::encode(value)
+                    .map_err(|_| invalid("a value of an indexed property cannot be indexed"))?;
+                index_keys.push(k_prop_index(index.number, GENERATION, &value, id));
+            }
+        }
         let encoded = encode(&record)?;
         self.table
             .put(LogicalValue::U64(id), LogicalValue::Bytes(&encoded))?;
         self.count += 1;
         for label in &record.labels {
             *self.labels.entry(label.get()).or_default() += 1;
+            self.highest.insert(label.get(), id);
         }
-        Ok(record.labels)
+        Ok(PushedNode {
+            labels: record.labels,
+            index_keys,
+        })
     }
 
     pub fn finish(self) -> Result<Stretch, StorageError> {
@@ -200,9 +279,76 @@ impl NodeWriter<'_> {
             first: self.first,
             count: self.count,
             labels: self.labels,
+            highest: self.highest,
             part: self.table.finish()?,
         }))
     }
+}
+
+pub struct IndexWriter<'a> {
+    entries: Table<'a>,
+    values: Table<'a>,
+    /// The value of the last entry, as its count is keyed, and its entries so far.
+    value: Vec<u8>,
+    count: u64,
+    ends: Vec<(Vec<u8>, u64)>,
+    counts: BTreeMap<u32, (u64, u64)>,
+}
+
+impl IndexWriter<'_> {
+    /// Takes the next key a [`NodeWriter`] made, in the order of the keys' bytes. A stretch may
+    /// begin and end anywhere, also within one value.
+    pub fn push(&mut self, key: &[u8]) -> Result<(), StorageError> {
+        let (value, node) = key
+            .split_last_chunk::<8>()
+            .ok_or_else(|| invalid("not an index key"))?;
+        let index = index_of(value)?;
+        debug_assert_eq!(node.len(), 8);
+        self.entries
+            .put(LogicalValue::Bytes(key), LogicalValue::Unit)?;
+        if value != self.value {
+            self.close_value()?;
+            self.value.clear();
+            self.value.extend_from_slice(value);
+        }
+        self.count += 1;
+        self.counts.entry(index).or_default().0 += 1;
+        Ok(())
+    }
+
+    /// Writes the count of the value that has ended, unless it is the stretch's first.
+    fn close_value(&mut self) -> Result<(), StorageError> {
+        if self.count == 0 {
+            return Ok(());
+        }
+        let count = std::mem::take(&mut self.count);
+        if self.ends.is_empty() {
+            self.ends.push((self.value.clone(), count));
+            return Ok(());
+        }
+        self.counts.entry(index_of(&self.value)?).or_default().1 += 1;
+        self.values
+            .put(LogicalValue::Bytes(&self.value), LogicalValue::U64(count))
+    }
+
+    pub fn finish(mut self) -> Result<Stretch, StorageError> {
+        if self.count > 0 {
+            self.ends.push((self.value, self.count));
+        }
+        Ok(Stretch(Content::IndexEntries {
+            ends: self.ends,
+            counts: self.counts,
+            parts: [self.entries.finish()?, self.values.finish()?],
+        }))
+    }
+}
+
+/// The index of a key that begins as an index's keys do.
+fn index_of(key: &[u8]) -> Result<u32, StorageError> {
+    let number = key.first_chunk().filter(|_| key.len() > 8);
+    number
+        .map(|number| u32::from_be_bytes(*number))
+        .ok_or_else(|| invalid("not an index key"))
 }
 
 pub struct LabelIndexWriter<'a> {
@@ -348,10 +494,38 @@ struct Totals {
     degrees: BTreeMap<(u64, u8, u32), u64>,
     adjacency: [u64; 2],
     pairs: u64,
+    highest: BTreeMap<u32, u64>,
+    indexes: Option<Vec<(LabelId, PropKeyId)>>,
+    /// The entries of each index, and its different values.
+    entries: BTreeMap<u32, (u64, u64)>,
+    /// The value the last stretch of entries ended in, not yet written.
+    open_value: Option<(Vec<u8>, u64)>,
 }
 
 impl Totals {
-    fn take(&mut self, stretch: Stretch) -> Result<(), StorageError> {
+    /// Adds the count of a value's part to the one that is open, or writes the open one.
+    fn value_end(&mut self, rows: BulkRows<'_>, end: (Vec<u8>, u64)) -> Result<(), StorageError> {
+        match &mut self.open_value {
+            Some((value, count)) if *value == end.0 => *count += end.1,
+            _ => {
+                self.close_value(rows)?;
+                self.open_value = Some(end);
+            }
+        }
+        Ok(())
+    }
+
+    fn close_value(&mut self, rows: BulkRows<'_>) -> Result<(), StorageError> {
+        if let Some((value, count)) = self.open_value.take() {
+            self.entries.entry(index_of(&value)?).or_default().1 += 1;
+            let mut table = rows.table(CfId::StatIndexValueCount)?;
+            table.put(LogicalValue::Bytes(&value), LogicalValue::U64(count))?;
+            self.parts.push(table.finish()?);
+        }
+        Ok(())
+    }
+
+    fn take(&mut self, rows: BulkRows<'_>, stretch: Stretch) -> Result<(), StorageError> {
         match stretch.0 {
             Content::Names { kind, count, parts } => {
                 if self.names[kind as usize].replace(count).is_some() {
@@ -363,11 +537,42 @@ impl Totals {
                 first,
                 count,
                 labels,
+                highest,
                 part,
             } => {
                 follow(&mut self.nodes, first, count)?;
                 add(&mut self.node_labels, labels);
+                // A later stretch has the higher ids.
+                self.highest.extend(highest);
                 self.parts.push(part);
+            }
+            Content::Indexes(indexes) => {
+                if self.indexes.replace(indexes).is_some() {
+                    return Err(invalid("the indexes given twice"));
+                }
+            }
+            Content::IndexEntries {
+                ends,
+                counts,
+                parts: [entries, values],
+            } => {
+                for (index, (count, values)) in counts {
+                    let total = self.entries.entry(index).or_default();
+                    *total = (total.0 + count, total.1 + values);
+                }
+                // The counts written at the ends go on either side of those between them.
+                let mut ends = ends.into_iter();
+                if let Some(first) = ends.next() {
+                    self.value_end(rows, first)?;
+                }
+                let last = ends.next();
+                if last.is_some() {
+                    self.close_value(rows)?;
+                }
+                self.parts.extend([entries, values]);
+                if let Some(last) = last {
+                    self.value_end(rows, last)?;
+                }
             }
             Content::LabelIndex { labels, part } => {
                 add(&mut self.index_labels, labels);
@@ -404,8 +609,27 @@ impl Totals {
         Ok(())
     }
 
+    fn indexes(&self) -> &[(LabelId, PropKeyId)] {
+        self.indexes.as_deref().unwrap_or_default()
+    }
+
     /// Refuses a stretch that was left out or given twice where the counts show it.
     fn check(&self) -> Result<(), StorageError> {
+        let [labels, _, propkeys] = self.names.map(Option::unwrap_or_default);
+        let named = |&(label, prop): &(LabelId, PropKeyId)| {
+            u64::from(label.get()) < labels && u64::from(prop.get()) < propkeys
+        };
+        if !self.indexes().iter().all(named) {
+            return Err(invalid("an index of a name that was not given"));
+        }
+        let indexes = self.indexes().len();
+        if self
+            .entries
+            .keys()
+            .any(|&number| number as usize >= indexes)
+        {
+            return Err(invalid("an entry of an index that was not given"));
+        }
         if self.index_labels != self.node_labels {
             return Err(invalid("the label index does not match the nodes"));
         }
@@ -423,8 +647,8 @@ impl Totals {
             next_label: labels,
             next_reltype: reltypes,
             next_propkey: propkeys,
-            next_index: 0,
-            next_index_job: 0,
+            next_index: self.indexes().len() as u64,
+            next_index_job: self.indexes().len() as u64,
             node_count: self.nodes,
             edge_count: self.edges,
             edges_created: self.edges,
@@ -456,6 +680,63 @@ impl BulkRows<'_> {
         }
         Ok([degree.finish()?, labels, types, loops.finish()?])
     }
+
+    /// Writes what says which indexes there are, each built and in use, and how much each holds.
+    fn catalog(&self, totals: &Totals) -> Result<[FamilyPart; 6], StorageError> {
+        let number = |at: usize| u32::try_from(at).map_err(|_| invalid("too many indexes"));
+        let mut definitions = Vec::new();
+        let mut generations = self.table(CfId::IndexNextGeneration)?;
+        let mut catalog = self.table(CfId::IndexCatalog)?;
+        let mut jobs = self.table(CfId::IndexJobs)?;
+        for (at, &(label, prop)) in totals.indexes().iter().enumerate() {
+            let index = number(at)?;
+            definitions.push((k_index_def(label.get(), prop.get()), index));
+            generations.put(LogicalValue::U32(index), LogicalValue::U32(GENERATION + 1))?;
+            // As a build leaves it: past the last node of the label, with the value or without.
+            let watermark = totals.highest.get(&label.get()).copied();
+            let row = encode(&CatalogRow {
+                state: IndexState::Online,
+                error: None,
+                watermark,
+                job_id: Some(IndexJobId(index)),
+            })?;
+            let key = k_gen(index, GENERATION);
+            catalog.put(LogicalValue::Bytes(&key), LogicalValue::Bytes(&row))?;
+            let job = encode(&JobRecord {
+                kind: JobKind::Create,
+                index_id: IndexId(index),
+                generation: Generation(GENERATION),
+                label,
+                prop,
+                status: JobStatus::Online,
+                error: None,
+                progress: watermark,
+            })?;
+            jobs.put(LogicalValue::U32(index), LogicalValue::Bytes(&job))?;
+        }
+        definitions.sort_unstable();
+        let mut by_definition = self.table(CfId::IndexByDefinition)?;
+        for (key, index) in definitions {
+            let value = k_gen(index, GENERATION);
+            by_definition.put(LogicalValue::Bytes(&key), LogicalValue::Bytes(&value))?;
+        }
+        let counted = |family, of: fn(&(u64, u64)) -> u64| {
+            let mut table = self.table(family)?;
+            for (&index, counts) in &totals.entries {
+                let key = k_gen(index, GENERATION);
+                table.put(LogicalValue::Bytes(&key), LogicalValue::U64(of(counts)))?;
+            }
+            table.finish()
+        };
+        Ok([
+            by_definition.finish()?,
+            generations.finish()?,
+            catalog.finish()?,
+            jobs.finish()?,
+            counted(CfId::StatIndexEntryCount, |counts| counts.0)?,
+            counted(CfId::StatIndexDistinctCount, |counts| counts.1)?,
+        ])
+    }
 }
 
 impl BulkLoad {
@@ -470,24 +751,25 @@ impl BulkLoad {
     /// Publishes a load made of `stretches`, those of one family in key order.
     pub fn finish_rows(mut self, stretches: Vec<Stretch>) -> Result<BulkReport, StorageError> {
         match self.assemble(stretches) {
-            Ok((parts, counters)) => self.finish(parts, counters),
+            Ok((parts, counters, indexes)) => self.finish_indexed(parts, counters, indexes),
             Err(error) => Err(self.failed(error)),
         }
     }
 
-    fn assemble(
-        &self,
-        stretches: Vec<Stretch>,
-    ) -> Result<(Vec<FamilyPart>, BulkCounters), StorageError> {
+    fn assemble(&self, stretches: Vec<Stretch>) -> Result<Assembled, StorageError> {
+        let rows = self.rows()?;
         let mut totals = Totals::default();
         for stretch in stretches {
-            totals.take(stretch)?;
+            totals.take(rows, stretch)?;
         }
+        totals.close_value(rows)?;
         totals.check()?;
-        let derived = self.rows()?.derived(&totals)?;
+        let derived = rows.derived(&totals)?;
+        let catalog = rows.catalog(&totals)?;
         let counters = totals.counters();
         totals.parts.extend(derived);
-        Ok((totals.parts, counters))
+        totals.parts.extend(catalog);
+        Ok((totals.parts, counters, totals.indexes.unwrap_or_default()))
     }
 }
 

@@ -3,11 +3,12 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use grax_core::{LabelId, NodeId, PropKeyId, PropMap, RelTypeId, Value};
 use grax_storage::{
-    BulkEngineSettings, BulkLoad, BulkRows, Database, DictKind, EdgeRecord, NodeRecord,
-    StorageError, Stretch,
+    BulkEngineSettings, BulkIndex, BulkLoad, BulkRows, Database, DictKind, EdgeRecord, NodeRecord,
+    SegmentOutcome, StorageError, Stretch,
 };
 use proptest::prelude::*;
 
@@ -64,6 +65,11 @@ fn props(picked: &[(u32, u8)]) -> PropMap {
         7 => Value::List(vec![Value::Null, Value::Int(1)]),
         8 => Value::Bool(false),
         9 => Value::Bool(true),
+        11 => Value::Int(1),
+        12 => Value::Float(1.0),
+        13 => Value::Float(-0.0),
+        14 => Value::Float(0.0),
+        15 => Value::Float(-f64::NAN),
         _ => Value::Map([("k".to_owned(), Value::Null)].into()),
     };
     picked
@@ -154,7 +160,20 @@ fn stretches(rows: BulkRows<'_>, graph: &Graph, size: usize, workers: usize) -> 
     run(rows, jobs(graph, size), workers)
 }
 
+/// The keys the node writers make for the indexes.
+type Keys = Mutex<Vec<Vec<u8>>>;
+
 fn jobs(graph: &Graph, size: usize) -> Vec<Job<'_>> {
+    static NONE: Keys = Mutex::new(Vec::new());
+    jobs_indexing(graph, size, &[], &NONE)
+}
+
+fn jobs_indexing<'a>(
+    graph: &'a Graph,
+    size: usize,
+    indexes: &'a [BulkIndex],
+    keys: &'a Keys,
+) -> Vec<Job<'a>> {
     let mut jobs: Vec<Job<'_>> = vec![
         Box::new(|rows| rows.names(DictKind::Label, &LABELS)),
         Box::new(|rows| rows.names(DictKind::RelType, &TYPES)),
@@ -164,9 +183,10 @@ fn jobs(graph: &Graph, size: usize) -> Vec<Job<'_>> {
         jobs.push(Box::new(move |rows| {
             let mut writer = rows.nodes((chunk * size) as u64)?;
             for (ids, picked) in nodes {
-                let stored = writer.push(&labels(ids), props(picked))?;
+                let stored = writer.push(&labels(ids), props(picked), indexes)?;
                 let expected: BTreeSet<u32> = ids.iter().copied().collect();
-                assert!(stored.iter().map(|id| id.get()).eq(expected));
+                assert!(stored.labels.iter().map(|id| id.get()).eq(expected));
+                keys.lock().unwrap().extend(stored.index_keys);
             }
             writer.finish()
         }));
@@ -384,7 +404,7 @@ fn a_last_node_that_nothing_refers_to_is_not_lost_in_silence() {
         without.nodes.pop();
         let built = stretches(rows, &without, 1, 1);
         let mut writer = rows.nodes(without.nodes.len() as u64).unwrap();
-        writer.push(&[], PropMap::new()).unwrap();
+        writer.push(&[], PropMap::new(), &[]).unwrap();
         drop(writer);
         built
     });
@@ -500,4 +520,222 @@ fn a_reference_past_the_totals_stops_the_load() {
         });
         assert!(error.contains(expected), "{expected}: {error}");
     }
+}
+
+/// Indexes over the labels and keys of [`indexed_graph`]: two share a label, two a property, one
+/// has no entry.
+const INDEXES: [(u32, u32); 4] = [(1, 0), (0, 0), (1, 2), (2, 1)];
+
+fn definitions() -> Vec<BulkIndex> {
+    let numbered = INDEXES.iter().zip(0..);
+    numbered
+        .map(|(&(label, prop), number)| BulkIndex {
+            number,
+            label: LabelId(label),
+            prop: PropKeyId(prop),
+        })
+        .collect()
+}
+
+/// Values an index takes as one (the float zeros, a whole float and its integer, every NaN) among
+/// many of the same, and a last node of a label without the property.
+fn indexed_graph() -> Graph {
+    let shared = [3, 11, 12, 13, 4, 14, 15, 2, 3, 3, 11, 8, 9];
+    let mut nodes: Vec<(Vec<u32>, Picked)> = (0..40usize)
+        .map(|n| {
+            let ids = vec![(n % 2) as u32, 1];
+            let picked = vec![(0, shared[n % shared.len()]), (2, shared[n % 3])];
+            (ids, picked)
+        })
+        .collect();
+    nodes.push((vec![1, 0], vec![(1, 2)]));
+    nodes.push((vec![3], vec![(0, 2)]));
+    Graph {
+        nodes,
+        edges: vec![(0, 1, 0, Vec::new())],
+    }
+}
+
+/// The stretches of the graph with its indexes, the index entries cut every `cut` entries.
+fn indexed_stretches(rows: BulkRows<'_>, graph: &Graph, size: usize, cut: usize) -> Vec<Stretch> {
+    let (indexes, keys) = (definitions(), Keys::default());
+    let mut built = run(rows, jobs_indexing(graph, size, &indexes, &keys), 3);
+    let mut keys = keys.into_inner().unwrap();
+    keys.sort_unstable();
+    let named = INDEXES.map(|(label, prop)| (LabelId(label), PropKeyId(prop)));
+    built.push(rows.indexes(&named).unwrap());
+    let cuts: Vec<Job<'_>> = keys
+        .chunks(cut)
+        .map(|chunk| -> Job<'_> {
+            Box::new(move |rows| {
+                let mut writer = rows.index_entries()?;
+                for key in chunk {
+                    writer.push(key)?;
+                }
+                writer.finish()
+            })
+        })
+        .collect();
+    built.extend(run(rows, cuts, 3));
+    built
+}
+
+/// The graph loaded normally, then each index created and built.
+fn normal_indexed_load(path: &Path, graph: &Graph) {
+    normal_load(path, graph);
+    let database = Database::open(path).unwrap();
+    for (label, prop) in INDEXES {
+        let job = database
+            .create_index(LabelId(label), PropKeyId(prop))
+            .unwrap();
+        while database.run_index_job_segment(job, 7).unwrap() == SegmentOutcome::Progressed {}
+    }
+}
+
+/// Every row but the identity and the number of commits, which building an index adds to.
+fn indexed_rows_of(path: &Path) -> Rows {
+    let mut rows = rows_of(path);
+    for (family, rows) in &mut rows {
+        if *family == "meta" {
+            rows.retain(|(key, _)| key != b"commit_seq");
+        }
+    }
+    rows
+}
+
+#[test]
+fn an_indexed_load_holds_what_a_normal_load_and_its_index_builds_hold() {
+    let graph = indexed_graph();
+    let scratch = Scratch::new();
+    let normal = scratch.path("normal");
+    normal_indexed_load(&normal, &graph);
+    let expected = indexed_rows_of(&normal);
+    // Cuts of one entry to a stretch split every value many times over.
+    for (size, cut) in [(5, 1), (1, 3), (100, 7), (7, 1000)] {
+        let loaded = scratch.path(&format!("loaded-{size}-{cut}"));
+        let load = begin(&loaded);
+        let built = indexed_stretches(load.rows().unwrap(), &graph, size, cut);
+        load.finish_rows(built).unwrap();
+        assert_eq!(indexed_rows_of(&loaded), expected, "{size} {cut}");
+        let database = Database::open(&loaded).unwrap();
+        database.verify_consistency_for_test().unwrap();
+    }
+    let empty = Graph {
+        nodes: Vec::new(),
+        edges: Vec::new(),
+    };
+    let (normal, loaded) = (scratch.path("normal-empty"), scratch.path("loaded-empty"));
+    normal_indexed_load(&normal, &empty);
+    let load = begin(&loaded);
+    let built = indexed_stretches(load.rows().unwrap(), &empty, 1, 1);
+    load.finish_rows(built).unwrap();
+    assert_eq!(indexed_rows_of(&loaded), indexed_rows_of(&normal));
+}
+
+#[test]
+fn a_value_no_index_holds_refuses_its_node() {
+    let scratch = Scratch::new();
+    let load = begin(&scratch.path("loaded"));
+    let rows = load.rows().unwrap();
+    let index = [BulkIndex {
+        number: 0,
+        label: LabelId(0),
+        prop: PropKeyId(0),
+    }];
+    let mut writer = rows.nodes(0).unwrap();
+    for value in [Value::List(Vec::new()), Value::Str("x".repeat(3000))] {
+        let props = PropMap::from([(PropKeyId(0), value.clone())]);
+        assert!(writer.push(&[LabelId(0)], props.clone(), &index).is_err());
+        // Without the label the index does not concern the node.
+        writer.push(&[LabelId(1)], props, &index).unwrap();
+    }
+}
+
+#[test]
+fn index_stretches_that_do_not_fit_are_refused() {
+    let graph = indexed_graph();
+    let refused = |built: &dyn Fn(BulkRows<'_>, &mut Vec<Stretch>), expected: &str| {
+        let error = refusal(&graph, |load, graph| {
+            let rows = load.rows().unwrap();
+            let mut all = indexed_stretches(rows, graph, 100, 9);
+            built(rows, &mut all);
+            all
+        });
+        assert!(error.contains(expected), "{expected}: {error}");
+    };
+    // The last stretch is the last cut of the entries.
+    refused(
+        &|_, built| {
+            built.pop();
+        },
+        NO_PART,
+    );
+    // An entry no node asks for, after every other: of the last index, then of one past it.
+    let stray = |rows: BulkRows<'_>, built: &mut Vec<Stretch>, index: u8| {
+        let mut writer = rows.index_entries().unwrap();
+        let key = [&[0, 0, 0, index, 0, 0, 0, 0, 1, 1], &[0; 8][..]].concat();
+        writer.push(&key).unwrap();
+        built.push(writer.finish().unwrap());
+    };
+    refused(&|rows, built| stray(rows, built, 3), "index entries");
+    refused(&|rows, built| stray(rows, built, 4), "not given");
+    refused(
+        &|rows, built| {
+            let again = run(rows, vec![jobs(&graph, 100).remove(3)], 1);
+            built.extend(again);
+        },
+        "stretches of ids",
+    );
+    refused(
+        &|rows, built| built.push(rows.indexes(&[]).unwrap()),
+        "the indexes given twice",
+    );
+    refused(
+        &|_, built| {
+            let last = built.len() - 1;
+            built.swap(last, last - 1);
+        },
+        ORDER,
+    );
+}
+
+/// Writes, an index dropped and built again, and maintenance, as any database takes them.
+fn live_on(path: &Path) {
+    let database = Database::open(path).unwrap();
+    let props = || PropMap::from([(PropKeyId(0), Value::Int(1))]);
+    let node = database.create_node(vec![LabelId(1)], props()).unwrap();
+    database
+        .create_edge(node, NodeId(0), RelTypeId(1), props())
+        .unwrap();
+    database
+        .set_node_prop(NodeId(0), PropKeyId(0), Value::Float(1.0))
+        .unwrap();
+    database.detach_delete(NodeId(1)).unwrap();
+    let (label, prop) = (LabelId(1), PropKeyId(0));
+    let dropped = database.drop_index(label, prop).unwrap();
+    for job in [dropped, database.create_index(label, prop).unwrap()] {
+        while database.run_index_job_segment(job, 7).unwrap() == SegmentOutcome::Progressed {}
+    }
+    database.maintain().unwrap();
+    database.verify_consistency_for_test().unwrap();
+}
+
+#[test]
+fn an_indexed_load_lives_on_like_any_other_database() {
+    let graph = indexed_graph();
+    let scratch = Scratch::new();
+    let (normal, loaded) = (scratch.path("normal"), scratch.path("loaded"));
+    normal_indexed_load(&normal, &graph);
+    let load = begin(&loaded);
+    let built = indexed_stretches(load.rows().unwrap(), &graph, 6, 4);
+    load.finish_rows(built).unwrap();
+    live_on(&normal);
+    live_on(&loaded);
+    let expected = indexed_rows_of(&loaded);
+    assert_eq!(expected, indexed_rows_of(&normal));
+    let backup = scratch.path("backup");
+    Database::open(&loaded).unwrap().backup(&backup).unwrap();
+    assert_eq!(indexed_rows_of(&backup), expected);
+    let copy = Database::open(&backup).unwrap();
+    copy.verify_consistency_for_test().unwrap();
 }

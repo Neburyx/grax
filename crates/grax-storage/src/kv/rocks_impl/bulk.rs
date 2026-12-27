@@ -274,9 +274,9 @@ impl Drop for StopOnPanic<'_> {
     }
 }
 
-/// Hands `jobs` out to up to `threads` threads, until they are gone or one has failed, and returns
-/// what each thread made of its own. Every thread has ended on return. A panic of any of them
-/// comes before an error.
+/// Hands `jobs` out to up to `threads` threads and returns what each thread made of its own. After
+/// a failure no new job is begun except by a thread that was just taking one. Every thread has
+/// ended on return, and a panic of any of them comes before an error.
 fn spread<J: Send + Sync + 'static, T: Default + Send + 'static>(
     jobs: Vec<J>,
     threads: usize,
@@ -617,7 +617,8 @@ impl RocksBulkStore {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Barrier;
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
 
     use super::*;
 
@@ -634,7 +635,7 @@ mod tests {
             if job == 0 {
                 return Err(failed());
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(5));
             Ok(())
         });
         assert!(ended.unwrap().is_err());
@@ -643,9 +644,15 @@ mod tests {
 
     #[test]
     fn a_panic_comes_before_an_error() {
-        let both = Barrier::new(2);
+        // Both jobs are under way before either ends.
+        let both = (Mutex::new(0), Condvar::new());
         let ended = spread(vec![0, 1], 2, move |&job: &u32, _: &mut ()| {
-            both.wait();
+            let (begun, another) = &both;
+            let mut begun = begun.lock().unwrap();
+            *begun += 1;
+            another.notify_all();
+            let wait = another.wait_timeout_while(begun, Duration::from_secs(20), |n| *n < 2);
+            drop(wait.unwrap().0);
             assert!(job == 0, "a panic");
             Err(failed())
         });

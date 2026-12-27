@@ -814,7 +814,12 @@ fn families_that_disagree_stop_the_load() {
             value("reltype_rev", b"z".to_vec()),
             "relationship type names",
         ),
-        (row("prop_index", b"x".to_vec(), Vec::new()), "an index row"),
+        (row("prop_index", b"x".to_vec(), Vec::new()), "an index key"),
+        // An index the load was not told of.
+        (
+            row("index_jobs", number(0)[4..].to_vec(), number(1)),
+            "more index rows than indexes",
+        ),
         (
             Box::new(|rows| drop(family(rows, "edges").pop())),
             "the totals",

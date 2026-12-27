@@ -6,14 +6,15 @@ mod rows;
 
 #[cfg(any(test, feature = "fault-injection"))]
 pub use rows::{
-    AdjacencyWriter, BulkRows, EdgeWriter, LabelIndexWriter, NodeWriter, PairWriter, Stretch,
+    AdjacencyWriter, BulkIndex, BulkRows, EdgeWriter, IndexWriter, LabelIndexWriter, NodeWriter,
+    PairWriter, PushedNode, Stretch,
 };
 
 use check::{Check, Tally};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use grax_core::DatabaseId;
+use grax_core::{DatabaseId, LabelId, PropKeyId};
 
 use crate::db::{random_u128, resolve_for_create, store_options, write_fresh_meta};
 #[cfg(any(test, feature = "fault-injection"))]
@@ -208,11 +209,21 @@ impl BulkLoad {
     /// Takes the parts into the store, writes `meta`, verifies everything after a reopen and
     /// removes the marker. The parts of one family must be given in key order.
     pub fn finish(
-        mut self,
+        self,
         parts: Vec<FamilyPart>,
         counters: BulkCounters,
     ) -> Result<BulkReport, StorageError> {
-        match self.publish(&parts, &counters) {
+        self.finish_indexed(parts, counters, Vec::new())
+    }
+
+    /// As [`BulkLoad::finish`], for a load whose index rows are those of `indexes`.
+    fn finish_indexed(
+        mut self,
+        parts: Vec<FamilyPart>,
+        counters: BulkCounters,
+        indexes: Vec<(LabelId, PropKeyId)>,
+    ) -> Result<BulkReport, StorageError> {
+        match self.publish(&parts, &counters, indexes) {
             Ok(report) => Ok(report),
             Err(error) => Err(self.failed(error)),
         }
@@ -222,6 +233,7 @@ impl BulkLoad {
         &mut self,
         parts: &[FamilyPart],
         counters: &BulkCounters,
+        indexes: Vec<(LabelId, PropKeyId)>,
     ) -> Result<BulkReport, StorageError> {
         self.store.check_parts(self.id, parts)?;
         self.at(BulkStep::BeforeIngest)?;
@@ -245,7 +257,7 @@ impl BulkLoad {
         self.store.reopen()?;
         self.unheld = false;
         self.at(BulkStep::BeforeVerify)?;
-        let check = Arc::new(Check::new(*counters, uuid));
+        let check = Arc::new(Check::new(*counters, uuid, indexes));
         let rows = Arc::clone(&check);
         let tallies = self
             .store

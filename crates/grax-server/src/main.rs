@@ -5,6 +5,8 @@
 fn main() {
     #[cfg(unix)]
     {
+        // The engine keeps every table file of the database open.
+        grax_storage::raise_open_file_limit();
         // The host parses statements on the thread that calls it, so that thread is one of our
         // own with a known stack.
         let host = std::thread::Builder::new()

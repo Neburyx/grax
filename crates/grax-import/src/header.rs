@@ -26,7 +26,7 @@ pub struct Spaces {
 
 impl Spaces {
     /// `None` is the space of columns that name none.
-    pub fn name(&self, id: SpaceId) -> Option<&str> {
+    pub(crate) fn name(&self, id: SpaceId) -> Option<&str> {
         self.names[id.0 as usize].as_deref()
     }
 
@@ -72,9 +72,35 @@ pub struct Header {
 type Refusal = (Option<String>, Reason);
 
 impl Header {
+    /// The labels given for every node of the group.
+    pub(crate) fn group_labels(&self) -> &[String] {
+        match &self.group {
+            GroupKind::Nodes { labels } => labels,
+            GroupKind::Relationships { .. } => &[],
+        }
+    }
+
+    /// Whether a column gives labels.
+    pub(crate) fn has_labels(&self) -> bool {
+        let labels = |column: &Column| matches!(column.kind, Kind::Label);
+        self.columns.iter().any(labels)
+    }
+
     /// Property names in column order; a row refers to them by index.
     pub fn properties(&self) -> &[String] {
         &self.properties
+    }
+
+    /// The header cell, fit for a message, of the column that gives the property `name`.
+    pub(crate) fn property_title(&self, name: &str) -> Option<&str> {
+        let wanted = self.properties.iter().position(|known| known == name)?;
+        let gives = |column: &&Column| match column.kind {
+            Kind::Property { property, .. } => property == wanted,
+            Kind::Id { property, .. } => property == Some(wanted),
+            _ => false,
+        };
+        let column = self.columns.iter().find(gives)?;
+        Some(&column.title)
     }
 
     pub(crate) fn parse(

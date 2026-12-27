@@ -6,10 +6,6 @@
 #![forbid(unsafe_code)]
 
 mod backup;
-#[cfg_attr(
-    not(any(test, feature = "fault-injection")),
-    expect(dead_code, reason = "the import command is not written yet")
-)]
 mod bulk;
 mod catalog;
 mod commit_mark;
@@ -21,6 +17,7 @@ mod kv;
 mod lock;
 mod maintenance;
 mod memory_accounting;
+mod open_files;
 mod open_report;
 pub mod order_key;
 mod pressure;
@@ -36,15 +33,15 @@ mod store_signals;
 pub mod tables;
 
 pub use backup::{BackupCost, BackupLimits, BackupReport};
-#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
+pub use bulk::largest_edge_record_bytes;
+#[doc(hidden)]
+pub use bulk::{bulk_work_folder, BulkCounters, BulkFailure, BulkLoad, BulkReport};
 #[doc(hidden)]
 pub use bulk::{
-    AdjacencyWriter, BulkIndex, BulkRows, EdgeWriter, IndexWriter, LabelIndexWriter, NodeWriter,
-    PairWriter, Stretch,
+    AdjacencyGroup, AdjacencyWriter, BulkIndex, BulkRows, DegreeWriter, EdgeWriter, IndexWriter,
+    LabelIndexWriter, LoopWriter, NodeWriter, PairWriter, RowsHandle, Stretch,
 };
-#[doc(hidden)]
-#[cfg(any(test, feature = "fault-injection"))]
-pub use bulk::{BulkCounters, BulkLoad, BulkReport};
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
 pub use bulk::{BulkHook, BulkStep};
@@ -104,6 +101,8 @@ pub use kv::owner::TableSettingsForTest;
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
 pub use kv::BulkEngineSettings;
+#[doc(hidden)]
+pub use kv::BULK_FILTER_KEYS;
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
 pub use kv::{
@@ -127,6 +126,8 @@ pub use memory_accounting::{
     MemoryAccounting, MemoryCategory, MemoryClass, MemoryClassName, NativeOverheadCondition,
     NativeOverheadEvidence, NativeOverheadFigure, SharedCacheFigures, WriteBufferFigures,
 };
+#[doc(hidden)]
+pub use open_files::{open_file_limits, open_file_shortfall, raise_open_file_limit};
 pub use open_report::{BudgetCheck, OpenPhase, OpenReport, OpenReportError, RecoveryBudget};
 pub use pressure::{
     MemoryPressure, PressureKind, PressureSignal, PressureState, PressureThresholds, Unverified,
@@ -136,6 +137,9 @@ pub use prop_index::{
     IndexRegistration, IndexState, JobKind, JobRecord, JobStatus,
 };
 pub use read::{LocalRead, SnapshotRead};
+/// The codec of stored records, for the work files of an import.
+#[doc(hidden)]
+pub use record::{decode_whole as decode_record, encode_onto as encode_record};
 pub use record::{EdgeRecord, NodeRecord};
 pub use registry::{TxnKind, TxnRegistry};
 #[cfg(any(test, feature = "fault-injection"))]

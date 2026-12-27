@@ -9,7 +9,10 @@
 
 use std::io::{IsTerminal, Write as _};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 // Phase 6 Slice 7, sub-slice 7a, Pass P2 REVISE round 2: the three entry points are called through
 // their fully qualified `grax_cli::` path, not brought into this module's own namespace by `use`.
@@ -22,7 +25,7 @@ use rustyline::history::History as _;
 
 const PROMPT: &str = "grax> ";
 const USAGE: &str =
-    "Usage: grax open <path> [-c <statement>]\n       grax connect <url> [-c <statement>]\n";
+    "Usage: grax open <path> [-c <statement>]\n       grax connect <url> [-c <statement>]\n       grax import <new-db> --nodes=<files> [options]\n";
 
 /// The one production [`OutputSink`]: the sole place in this crate's production code permitted to
 /// name `std::io::stdout()`, `eprintln!`, or `eprint!`. `application`'s own inline structural
@@ -52,6 +55,72 @@ impl OutputSink for ProcessOutput {
     }
 }
 
+/// What the writer of an import's stderr is asked for.
+enum Said {
+    Text(String),
+    /// Answered when all that was asked before is written.
+    Flush(SyncSender<()>),
+}
+
+/// The output of an import. All it says to stderr goes through one thread, so that a stderr
+/// nobody reads holds up neither the import nor Ctrl-C.
+struct ImportOutput(SyncSender<Said>);
+
+impl OutputSink for ImportOutput {
+    fn write_line_out(&mut self, text: &str) -> std::io::Result<()> {
+        ProcessOutput.write_line_out(text)
+    }
+
+    fn write_line_err(&mut self, text: &str) {
+        say(&self.0, format!("{text}\n"));
+    }
+
+    fn write_err_raw(&mut self, text: &str) {
+        say(&self.0, text.to_owned());
+    }
+}
+
+fn stderr_writer() -> SyncSender<Said> {
+    let (queue, said) = std::sync::mpsc::sync_channel(256);
+    let write = move || {
+        for said in said {
+            match said {
+                Said::Text(text) => {
+                    let _ = write!(std::io::stderr(), "{text}");
+                }
+                Said::Flush(written) => {
+                    let _ = written.send(());
+                }
+            }
+        }
+    };
+    // Without the thread the lines are dropped, as they are when the queue is full.
+    let _ = std::thread::Builder::new()
+        .name("grax-say".to_owned())
+        .stack_size(grax_core::STATEMENT_THREAD_STACK_BYTES)
+        .spawn(write);
+    queue
+}
+
+fn say(queue: &SyncSender<Said>, text: String) {
+    let _ = queue.try_send(Said::Text(text));
+}
+
+/// Waits at most a second for what was said to be written.
+fn drain(queue: &SyncSender<Said>) {
+    let until = Instant::now() + Duration::from_secs(1);
+    let (written, done) = std::sync::mpsc::sync_channel(1);
+    let mut ask = Said::Flush(written);
+    while let Err(TrySendError::Full(again)) = queue.try_send(ask) {
+        if Instant::now() >= until {
+            return;
+        }
+        ask = again;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = done.recv_timeout(until.saturating_duration_since(Instant::now()));
+}
+
 /// Write `result` and a newline to `w` as it formats itself, then flush.
 fn write_result_to(w: impl std::io::Write, result: &dyn std::fmt::Display) -> std::io::Result<()> {
     let mut out = std::io::BufWriter::new(w);
@@ -79,7 +148,36 @@ fn run() -> ExitCode {
     // gets no new behavior from the structured-observation tap existing at all.
     let tap = grax_cli::ObservationTap::new(grax_cli::DiscardObservation);
 
-    let parsed = parse_args(std::env::args_os().skip(1));
+    // The engine keeps every table file of a database open.
+    grax_storage::raise_open_file_limit();
+
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.next_if(|first| first == "import").is_some() {
+        let queue = stderr_writer();
+        // Set once a press has been taken as the one that ends the process.
+        let stopping = Arc::new(AtomicBool::new(false));
+        let mut install = |pressed: grax_cli::Interrupt| {
+            let (queue, stopping) = (queue.clone(), Arc::clone(&stopping));
+            let handle = move || {
+                if pressed(&mut |line| say(&queue, line + "\n")) {
+                    stopping.store(true, Ordering::SeqCst);
+                    drain(&queue);
+                    std::process::exit(130);
+                }
+            };
+            ctrlc::set_handler(handle).map_err(|error| error.to_string())
+        };
+        let mut out = ImportOutput(queue.clone());
+        let code = grax_cli::execute_import(args.collect(), &mut out, &mut install);
+        drain(&queue);
+        // The import may have ended while the press was being answered.
+        return match stopping.load(Ordering::SeqCst) {
+            true => ExitCode::from(130),
+            false => code,
+        };
+    }
+
+    let parsed = parse_args(args);
     let (target, command) = match parsed {
         ParsedArgs::Usage => {
             out.write_err_raw(USAGE);

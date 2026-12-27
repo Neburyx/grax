@@ -1,11 +1,8 @@
 //! Reads CSV files in the header format of `neo4j-admin database import` into typed node and
 //! relationship rows.
 //!
-//! A [`Source`] is one group of files under one header. One thread calls [`Source::next_piece`];
-//! each [`Piece`] holds whole lines and can be parsed on any thread with its own [`Parser`].
-//! A parser stops at the first bad row of its piece. With several threads the error to report
-//! is the one with the lowest [`Error::position`]; which of several groups comes first is the
-//! caller's to know.
+//! [`import()`] loads them into a database that does not exist yet. A [`Source`] is one group of
+//! files under one header; the groups of one import share its [`Spaces`].
 //!
 //! What Grax does where the Neo4j manual says otherwise or does not say:
 //!
@@ -32,18 +29,42 @@
 mod error;
 mod fields;
 mod header;
+mod import;
+mod join;
+mod load;
+mod lowest;
+mod places;
+mod queue;
+mod resolve;
 mod row;
+mod runs;
+mod sort;
 mod source;
+mod space;
+mod threads;
 mod value;
+mod write;
 
 pub use error::{Error, Reason};
-pub use header::{GroupKind, Header, SpaceId, Spaces};
-pub use row::{NodeRow, Parser, RelationshipRow, Row, Rows};
-pub use source::{FileReader, Piece, Source};
+pub use header::{GroupKind, Spaces};
+pub use import::{import, ImportCounts, ImportReport, ImportSettings, ImportStep};
+pub use load::{IndexName, LoadError, SinkError};
+pub use places::Place;
+pub use source::{FileReader, Source};
+#[doc(hidden)]
+pub use space::same_volume;
+pub use space::{StepRoom, VolumeRoom};
 
-pub const MAX_LINE_BYTES: usize = 8 << 20;
-pub const MAX_HEADER_BYTES: usize = 1 << 20;
-pub const MAX_ID_BYTES: usize = 4 << 10;
+pub(crate) use header::{Header, SpaceId};
+pub(crate) use row::{Parser, Row};
+pub(crate) use source::Piece;
+
+#[cfg(test)]
+mod reading_tests;
+
+const MAX_LINE_BYTES: usize = 8 << 20;
+const MAX_HEADER_BYTES: usize = 1 << 20;
+const MAX_ID_BYTES: usize = 4 << 10;
 
 /// The three marks are distinct ASCII characters other than CR and LF.
 #[derive(Debug, Clone, Copy)]

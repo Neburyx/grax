@@ -10,6 +10,10 @@ use crate::{
     Error, GroupKind, Header, Options, Piece, Reason, SpaceId, MAX_ID_BYTES, MAX_LINE_BYTES,
 };
 
+/// No node or relationship holds more list elements than this: each takes two bytes at least,
+/// stored or in an answer.
+pub(crate) const MAX_ELEMENTS: usize = grax_wire::MAX_VALUE_BYTES / 2;
+
 pub enum Row<'a> {
     Node(NodeRow<'a>),
     Relationship(RelationshipRow<'a>),
@@ -28,21 +32,23 @@ pub struct NodeRow<'a> {
 }
 
 impl<'a> NodeRow<'a> {
+    #[cfg(test)]
     /// The group's labels, then the column's; a label may come more than once.
     pub fn labels(&self) -> impl Iterator<Item = &'a str> + use<'a> {
+        let given = self.header.group_labels().iter().map(String::as_str);
+        given.chain(self.own_labels())
+    }
+
+    /// Those of the column alone.
+    pub(crate) fn own_labels(&self) -> impl Iterator<Item = &'a str> + use<'a> {
         let (header, fields, text) = (self.header, self.fields, self.text);
         let delimiter = char::from(self.array_delimiter);
-        let given = match &header.group {
-            GroupKind::Nodes { labels } => labels.as_slice(),
-            GroupKind::Relationships { .. } => &[],
-        };
         let columns = header.columns.iter().enumerate();
-        let own = columns
+        columns
             .filter(|(_, column)| matches!(column.kind, Kind::Label))
             .map(move |(index, _)| fields.get(text, index).0)
             .filter(|cell| !cell.is_empty())
-            .flat_map(move |cell| cell.split(delimiter));
-        given.iter().map(String::as_str).chain(own)
+            .flat_map(move |cell| cell.split(delimiter))
     }
 }
 
@@ -169,6 +175,7 @@ fn read<'a>(
     let mut start = None;
     let mut end = None;
     let mut rel_type = None;
+    let mut room = MAX_ELEMENTS;
     for (index, column) in header.columns.iter().enumerate() {
         let at = |reason| (Some(index), reason);
         let (cell, quoted) = parser.fields.get(text, index);
@@ -205,11 +212,15 @@ fn read<'a>(
                 array,
             } if present => {
                 let value = if array {
-                    scalar.parse_array(cell, options.array_delimiter)
+                    scalar.parse_array(cell, options.array_delimiter, room)
                 } else {
                     scalar.parse(cell)
                 };
-                parser.properties.push((property, value.map_err(at)?));
+                let value = value.map_err(at)?;
+                if let Value::List(items) = &value {
+                    room -= items.len();
+                }
+                parser.properties.push((property, value));
             }
             _ => {}
         }

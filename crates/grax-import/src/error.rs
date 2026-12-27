@@ -2,6 +2,8 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::Place;
+
 /// A refusal, with the place it was found.
 #[derive(Debug)]
 pub struct Error {
@@ -46,6 +48,8 @@ pub enum Reason {
     NoHeader,
     #[error("the line is longer than 8 MiB")]
     LineTooLong,
+    #[error("the row's lists have more elements than 1 MiB holds")]
+    ListsTooLong,
     #[error("the header line is longer than 1 MiB")]
     HeaderTooLong,
     #[error("the piece size is zero")]
@@ -76,6 +80,10 @@ pub enum Reason {
     WrongKind(String),
     #[error("a second `{0}` column or name")]
     Duplicate(String),
+    #[error("asked for twice")]
+    IndexTwice,
+    #[error("more than {0} indexes are asked for")]
+    TooManyIndexes(usize),
     #[error("a property column needs a name")]
     NoName,
     #[error("an ID space needs a name")]
@@ -90,6 +98,27 @@ pub enum Reason {
     IdTooLong,
     #[error("no relationship type")]
     NoType,
+    #[error("duplicate id `{}`{}; first at {first}", clip(.id), in_space(.space))]
+    DuplicateId {
+        id: Box<str>,
+        space: Option<Box<str>>,
+        first: Place,
+    },
+    #[error("no node has the id `{}`{}", clip(.id), in_space(.space))]
+    MissingNode {
+        id: Box<str>,
+        space: Option<Box<str>>,
+    },
+    #[error("the value cannot be indexed: {0}")]
+    NotIndexable(String),
+    #[error("the node is over 1 MiB, stored or as an answer")]
+    NodeTooLarge,
+    /// The ids of the ends are not known when a relationship is measured, so they count as
+    /// long as an id can be written.
+    #[error("the relationship is over 1 MiB, stored or as an answer with the longest ends")]
+    RelationshipTooLarge,
+    #[error("the labels, types and property names are over 64 MiB together")]
+    TooManyNames,
     #[error("empty element")]
     EmptyElement,
     #[error("`{value}` is not {expected}")]
@@ -102,6 +131,11 @@ pub enum Reason {
         value: String,
         expected: &'static str,
     },
+}
+
+fn in_space(space: &Option<Box<str>>) -> String {
+    let space = space.as_ref();
+    space.map_or_else(String::new, |name| format!(" in ID space `{}`", clip(name)))
 }
 
 /// Text from a file, fit for a message.

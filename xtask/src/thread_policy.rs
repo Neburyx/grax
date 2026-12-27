@@ -527,6 +527,7 @@ mod tests {
             others,
             [
                 "grax-bulk-verify",
+                "grax-import-worker",
                 "grax-index-scheduler",
                 "grax-log-closer",
                 "grax-log-writer",
@@ -596,6 +597,7 @@ mod tests {
             [
                 "grax-bulk-verify",
                 "grax-host-worker",
+                "grax-import-worker",
                 "grax-index-scheduler",
                 "grax-log-closer",
                 "grax-log-writer",

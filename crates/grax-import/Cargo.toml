@@ -9,4 +9,6 @@ description = "Grax offline import: reads Neo4j-style CSV files."
 [dependencies]
 grax-core.workspace = true
 grax-query = { path = "../grax-query", default-features = false }
+grax-storage = { path = "../grax-storage", default-features = false }
+grax-wire.workspace = true
 thiserror.workspace = true

@@ -75,6 +75,18 @@ const MUST_BE_CLEAN: &[(&str, &str)] = &[
     ("edge.rs", include_str!("../src/edge.rs")),
     ("entity_names.rs", include_str!("../src/entity_names.rs")),
     ("error.rs", include_str!("../src/error.rs")),
+    (
+        "import_command.rs",
+        include_str!("../src/import_command.rs"),
+    ),
+    (
+        "import_command/arguments.rs",
+        include_str!("../src/import_command/arguments.rs"),
+    ),
+    (
+        "import_command/machine.rs",
+        include_str!("../src/import_command/machine.rs"),
+    ),
     ("lib.rs", include_str!("../src/lib.rs")),
     (
         "machine_render.rs",

@@ -264,6 +264,29 @@ fn an_empty_load_is_an_empty_database() {
 }
 
 #[test]
+fn a_table_file_with_a_filter_ends_after_its_keys() {
+    let scratch = Scratch::new();
+    let database = scratch.path("loaded");
+    let load = BulkLoad::begin(&database).unwrap();
+    let tables = || {
+        let names = std::fs::read_dir(work_folder(&database)).unwrap();
+        let names = names.map(|entry| entry.unwrap().path());
+        names
+            .filter(|path| path.extension().is_some_and(|kind| kind == "sst"))
+            .count()
+    };
+    for (family, files) in [("out_adj", 1), ("degree", 2)] {
+        let before = tables();
+        let mut writer = load.writer_for_test(family).unwrap();
+        for key in 0..=grax_storage::BULK_FILTER_KEYS {
+            writer.put(&key.to_be_bytes(), b"v").unwrap();
+        }
+        writer.finish().unwrap();
+        assert_eq!(tables() - before, files, "{family}");
+    }
+}
+
+#[test]
 fn publication_survives_a_manifest_rotation() {
     let scratch = Scratch::new();
     let source = source(&scratch);

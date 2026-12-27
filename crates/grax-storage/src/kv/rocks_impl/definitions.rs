@@ -119,6 +119,11 @@ const fn table_profile(family: Option<CfId>) -> TableProfile {
     }
 }
 
+/// Whether the table files of `family` carry a filter.
+pub(super) const fn has_filter(family: CfId) -> bool {
+    table_profile(Some(family)).bloom_filter
+}
+
 /// The native memory objects one store is built on: one block cache of the combined store budget,
 /// and one write-buffer manager whose reservations are charged to that cache. Every family's
 /// options carry the cache; the database options carry the manager. The handles are cloned into

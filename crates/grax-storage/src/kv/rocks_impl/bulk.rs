@@ -15,7 +15,8 @@ use rocksdb::{
 use super::{
     bound_family,
     definitions::{
-        default_family_is_empty, open_unfinished, NativeDb, StoreResources, UNFINISHED_FAMILY,
+        default_family_is_empty, has_filter, open_unfinished, NativeDb, StoreResources,
+        UNFINISHED_FAMILY,
     },
     status::{engine_status, Site},
     RocksDatabaseOwner,
@@ -32,6 +33,10 @@ use crate::{
 
 /// The size at which a writer starts its next table file.
 const TABLE_FILE_BYTES: u64 = 256 << 20;
+/// A table file of a family with a filter also ends after this many rows: until the file is
+/// finished, the engine holds eight bytes of each in memory for the filter.
+#[doc(hidden)]
+pub const BULK_FILTER_KEYS: u64 = 1 << 20;
 /// The level an ingest into an empty family puts its files at.
 const BOTTOM_LEVEL: i32 = 6;
 /// The longest the close waits for the engine's background work.
@@ -74,6 +79,9 @@ pub struct FamilyWriter<'a> {
     next_file: &'a AtomicU64,
     made: &'a Mutex<HashSet<PathBuf>>,
     file_bytes: u64,
+    /// The rows one file takes, and those the open one has.
+    file_rows: u64,
+    open_rows: u64,
     latch: &'a WriteLatch,
 }
 
@@ -122,7 +130,9 @@ impl FamilyWriter<'_> {
         part.last.extend_from_slice(key);
         part.rows += 1;
         hash_row(&mut self.digest, key, value);
-        if writer.file_size() >= self.file_bytes {
+        self.open_rows += 1;
+        if writer.file_size() >= self.file_bytes || self.open_rows >= self.file_rows {
+            self.open_rows = 0;
             writer
                 .finish()
                 .map_err(|error| self.latch.engine_status(&error, Site::Write))?;
@@ -442,6 +452,11 @@ impl RocksBulkStore {
             next_file: &self.next_file,
             made: &self.made,
             file_bytes,
+            file_rows: match has_filter(family) {
+                true => BULK_FILTER_KEYS,
+                false => u64::MAX,
+            },
+            open_rows: 0,
             latch,
         })
     }

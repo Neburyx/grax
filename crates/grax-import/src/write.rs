@@ -7,6 +7,7 @@ mod tests;
 use std::sync::Arc;
 
 use grax_core::{CancellationToken, EdgeId, LabelId, NodeId, RelTypeId, Value};
+use grax_storage::BULK_FILTER_KEYS;
 use grax_storage::{AdjacencyGroup, AdjacencyWriter, BulkLoad, BulkRows, RowsHandle, Stretch};
 use grax_wire::MAX_VALUE_BYTES;
 
@@ -18,9 +19,14 @@ use crate::runs::{adjacency_of, pair_of, AdjacencyRuns, AdjacencySorts, Making, 
 use crate::runs::{PairSort, Segments, SortedEnds, Writers};
 use crate::sort::{Budget, Grant, Merge, SortError, SortFolder, Sorted};
 
-/// What a thread holds to write one table, and one of the adjacency step, which writes four.
-const TABLE_THREAD_BYTES: usize = 16 << 20;
-const ADJACENCY_THREAD_BYTES: usize = 32 << 20;
+/// The most an open table file holds for its filter: eight bytes of each key it can take, and
+/// the filter it builds of them when it ends.
+const FILTER_BYTES: usize = 10 * BULK_FILTER_KEYS as usize;
+
+/// What a thread holds to write one table, its filter and its blocks, and one of the adjacency
+/// step, which writes four tables, two of them with a filter.
+const TABLE_THREAD_BYTES: usize = FILTER_BYTES + (6 << 20);
+const ADJACENCY_THREAD_BYTES: usize = 2 * FILTER_BYTES + (12 << 20);
 
 /// The most one edge's row takes while it is written: the elements of its lists as values, each
 /// with a text's smallest allocation; its segments put together; and its encoded record, in a

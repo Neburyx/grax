@@ -72,7 +72,7 @@ pub(crate) use bulk::engine_file_name;
 #[cfg(any(test, feature = "fault-injection"))]
 pub use bulk::BulkEngineSettings;
 pub(crate) use bulk::RocksBulkStore;
-pub use bulk::{FamilyPart, FamilyWriter};
+pub use bulk::{FamilyPart, FamilyWriter, BULK_FILTER_KEYS};
 use definitions::{column_family_name, NativeDb, NativeTxn};
 use lease::LeaseRegistry;
 pub(crate) use lifecycle::RocksDatabaseLifecycle;

@@ -100,6 +100,8 @@ pub use kv::owner::TableSettingsForTest;
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
 pub use kv::BulkEngineSettings;
+#[doc(hidden)]
+pub use kv::BULK_FILTER_KEYS;
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
 pub use kv::{

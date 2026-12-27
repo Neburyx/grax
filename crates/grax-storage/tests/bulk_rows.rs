@@ -1,14 +1,14 @@
 //! A load built row by row holds what a normal load of the same graph holds.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use grax_core::{LabelId, NodeId, PropKeyId, PropMap, RelTypeId, Value};
+use grax_core::{CancellationToken, LabelId, NodeId, PropKeyId, PropMap, RelTypeId, Value};
 use grax_storage::{
-    BulkEngineSettings, BulkIndex, BulkLoad, BulkRows, Database, DictKind, EdgeRecord, NodeRecord,
-    SegmentOutcome, StorageError, Stretch,
+    path_is_claimed_for_test, AdjacencyGroup, BulkEngineSettings, BulkIndex, BulkLoad, BulkRows,
+    BulkStep, Database, DictKind, EdgeRecord, NodeRecord, SegmentOutcome, StorageError, Stretch,
 };
 use proptest::prelude::*;
 
@@ -157,22 +157,95 @@ fn run(rows: BulkRows<'_>, jobs: Vec<Job<'_>>, workers: usize) -> Vec<Stretch> {
 
 /// The stretches of the graph, each of at most `size` rows.
 fn stretches(rows: BulkRows<'_>, graph: &Graph, size: usize, workers: usize) -> Vec<Stretch> {
-    run(rows, jobs(graph, size), workers)
+    stretches_making(rows, graph, size, workers, &[], &Made::default())
 }
 
-/// The keys the node writers make for the indexes.
-type Keys = Mutex<Vec<Vec<u8>>>;
+/// The stretches of the graph's rows, then those of the counts its adjacency shows.
+fn stretches_making(
+    rows: BulkRows<'_>,
+    graph: &Graph,
+    size: usize,
+    workers: usize,
+    indexes: &[BulkIndex],
+    made: &Made,
+) -> Vec<Stretch> {
+    let mut built = run(rows, jobs_indexing(graph, size, indexes, made), workers);
+    built.extend(run(rows, count_jobs(made, size), workers));
+    built
+}
 
-fn jobs(graph: &Graph, size: usize) -> Vec<Job<'_>> {
-    static NONE: Keys = Mutex::new(Vec::new());
-    jobs_indexing(graph, size, &[], &NONE)
+/// Rows and self-loops by node, whether incoming, and type.
+type Groups = BTreeMap<(u64, bool, u32), (u64, u64)>;
+
+/// What the writers hand back for later writers.
+#[derive(Default)]
+struct Made {
+    /// The index keys of the nodes.
+    keys: Mutex<Vec<Vec<u8>>>,
+    groups: Mutex<Groups>,
+}
+
+impl Made {
+    fn group(&self, incoming: bool, group: AdjacencyGroup) {
+        let mut groups = self.groups.lock().unwrap();
+        let at = (group.node.get(), incoming, group.ty.get());
+        let total = groups.entry(at).or_default();
+        total.0 += group.count;
+        total.1 += group.self_loops;
+    }
+}
+
+/// The stretches of the degree and self-loop rows, each of at most `size` rows.
+fn count_jobs(made: &Made, size: usize) -> Vec<Job<'static>> {
+    let groups = made.groups.lock().unwrap();
+    let degrees: Vec<_> = groups
+        .iter()
+        .map(|(&at, &(count, _))| (at, count))
+        .collect();
+    let loops_seen = |incoming| {
+        let side = groups
+            .iter()
+            .filter(move |(at, total)| at.1 == incoming && total.1 > 0);
+        let loops = side.map(|(&(node, _, ty), &(_, count))| (node, ty, count));
+        loops.collect::<Vec<_>>()
+    };
+    // Both sides show every self-loop; the writer takes one side.
+    let loops = loops_seen(false);
+    assert_eq!(loops, loops_seen(true));
+    let mut jobs: Vec<Job<'static>> = Vec::new();
+    for chunk in degrees.chunks(size) {
+        let chunk = chunk.to_vec();
+        jobs.push(Box::new(move |rows| {
+            let mut writer = rows.degrees()?;
+            for ((node, incoming, ty), count) in chunk {
+                writer.push(NodeId(node), incoming, RelTypeId(ty), count)?;
+            }
+            writer.finish()
+        }));
+    }
+    for chunk in loops.chunks(size) {
+        let chunk = chunk.to_vec();
+        jobs.push(Box::new(move |rows| {
+            let mut writer = rows.self_loops()?;
+            for (node, ty, count) in chunk {
+                writer.push(NodeId(node), RelTypeId(ty), count)?;
+            }
+            writer.finish()
+        }));
+    }
+    jobs
+}
+
+/// The stretches of the graph's own rows.
+fn jobs<'a>(graph: &'a Graph, size: usize, made: &'a Made) -> Vec<Job<'a>> {
+    jobs_indexing(graph, size, &[], made)
 }
 
 fn jobs_indexing<'a>(
     graph: &'a Graph,
     size: usize,
     indexes: &'a [BulkIndex],
-    keys: &'a Keys,
+    made: &'a Made,
 ) -> Vec<Job<'a>> {
     let mut jobs: Vec<Job<'_>> = vec![
         Box::new(|rows| rows.names(DictKind::Label, &LABELS)),
@@ -184,7 +257,7 @@ fn jobs_indexing<'a>(
             let mut writer = rows.nodes((chunk * size) as u64)?;
             for (ids, picked) in nodes {
                 let take = |key: &[u8]| {
-                    keys.lock().unwrap().push(key.to_vec());
+                    made.keys.lock().unwrap().push(key.to_vec());
                     Ok(())
                 };
                 let stored = writer.push(&labels(ids), props(picked), indexes, take)?;
@@ -237,9 +310,12 @@ fn jobs_indexing<'a>(
                     rows.out_adjacency()?
                 };
                 for (node, ty, edge, other) in chunk {
-                    writer.push(NodeId(node), RelTypeId(ty), edge, NodeId(other))?;
+                    let ended = writer.push(NodeId(node), RelTypeId(ty), edge, NodeId(other))?;
+                    ended.into_iter().for_each(|g| made.group(incoming, g));
                 }
-                writer.finish()
+                let (stretch, last) = writer.finish()?;
+                last.into_iter().for_each(|g| made.group(incoming, g));
+                Ok(stretch)
             }));
         }
     }
@@ -281,7 +357,7 @@ fn compare(graph: &Graph, size: usize, workers: usize) {
     normal_load(&normal, graph);
     let load = begin(&loaded);
     let built = stretches(load.rows().unwrap(), graph, size, workers);
-    load.finish_rows(built).unwrap();
+    load.finish_rows(built, &[], &Default::default()).unwrap();
     assert_eq!(rows_of(&loaded), rows_of(&normal));
     drop(Database::open(&loaded).unwrap());
 }
@@ -335,15 +411,28 @@ const ORDER: &str = "parts of a family overlap or are out of order";
 const IDS: &str = "stretches of ids do not follow on one another";
 const INDEX: &str = "the label index does not match the nodes";
 const ENDS: &str = "the adjacency does not match the edges";
+const DEGREES: &str = "the degrees do not match the edges";
+const LOOPS: &str = "the self-loop counts do not match the edges";
 const NO_PART: &str = "a table file of this load is in no part";
 
 /// What a load of `built` is refused with; nothing may be left of it.
 fn refusal(graph: &Graph, built: impl FnOnce(&BulkLoad, &Graph) -> Vec<Stretch>) -> String {
+    refusal_with(graph, &[], built)
+}
+
+fn refusal_with(
+    graph: &Graph,
+    indexes: &[(LabelId, PropKeyId)],
+    built: impl FnOnce(&BulkLoad, &Graph) -> Vec<Stretch>,
+) -> String {
     let scratch = Scratch::new();
     let database = scratch.path("loaded");
     let load = begin(&database);
     let built = built(&load, graph);
-    let error = load.finish_rows(built).unwrap_err().to_string();
+    let error = load
+        .finish_rows(built, indexes, &Default::default())
+        .unwrap_err()
+        .to_string();
     assert!(!database.exists(), "{error}");
     error
 }
@@ -365,7 +454,7 @@ fn a_stretch_left_out_given_twice_or_out_of_order_is_refused() {
         for (at, expected) in [(0, left_out), (count / 2, left_out), (count - 1, at_end)] {
             let error = refusal(&graph, |load, graph| {
                 let mut built = stretches(load.rows().unwrap(), graph, 1, 1);
-                assert_eq!(built.len(), 32);
+                assert_eq!(built.len(), 39);
                 built.remove(start + at);
                 built
             });
@@ -374,7 +463,8 @@ fn a_stretch_left_out_given_twice_or_out_of_order_is_refused() {
         let error = refusal(&graph, |load, graph| {
             let rows = load.rows().unwrap();
             let mut built = stretches(rows, graph, 1, 1);
-            let again = vec![jobs(graph, 1).remove(start)];
+            let made = Made::default();
+            let again = vec![jobs(graph, 1, &made).remove(start)];
             built.insert(start, run(rows, again, 1).remove(0));
             built
         });
@@ -388,6 +478,38 @@ fn a_stretch_left_out_given_twice_or_out_of_order_is_refused() {
         let expected = if ids { IDS } else { ORDER };
         assert!(error.contains(expected), "{start} swapped: {error}");
     }
+}
+
+#[test]
+fn counts_that_were_not_all_handed_over_are_refused() {
+    // Three groups on each side and one node with self-loops, after 32 other stretches.
+    let graph = fixed();
+    for (at, expected) in [(32, DEGREES), (37, DEGREES), (38, LOOPS)] {
+        let error = refusal(&graph, |load, graph| {
+            let mut built = stretches(load.rows().unwrap(), graph, 1, 1);
+            built.remove(at);
+            built
+        });
+        assert!(error.contains(expected), "{at} left out: {error}");
+        let error = refusal(&graph, |load, graph| {
+            let rows = load.rows().unwrap();
+            let mut built = stretches(rows, graph, 1, 1);
+            let made = Made::default();
+            run(rows, jobs(graph, 1, &made), 1);
+            // The second writer of the same row, in the place of the first.
+            let again = run(rows, count_jobs(&made, 1), 1);
+            built.push(again.into_iter().nth(at - 32).unwrap());
+            built
+        });
+        assert!(error.contains(expected), "{at} given twice: {error}");
+    }
+    let scratch = Scratch::new();
+    let load = begin(&scratch.path("loaded"));
+    let rows = load.rows().unwrap();
+    let mut degrees = rows.degrees().unwrap();
+    assert!(degrees.push(NodeId(0), false, RelTypeId(0), 0).is_err());
+    let mut loops = rows.self_loops().unwrap();
+    assert!(loops.push(NodeId(0), RelTypeId(0), 0).is_err());
 }
 
 /// A node without labels or edges at the end shows in no count.
@@ -425,7 +547,7 @@ fn a_stretch_of_no_ids_is_ignored() {
     let mut built = stretches(rows, &graph, 2, 1);
     built.push(rows.nodes(999).unwrap().finish().unwrap());
     built.insert(0, rows.edges(999).unwrap().finish().unwrap());
-    load.finish_rows(built).unwrap();
+    load.finish_rows(built, &[], &Default::default()).unwrap();
     assert_eq!(rows_of(&database), rows_of(&normal));
 }
 
@@ -455,7 +577,7 @@ fn records_hold_every_value_and_no_null_of_their_own() {
     let database = scratch.path("loaded");
     let load = begin(&database);
     let built = stretches(load.rows().unwrap(), &graph, 2, 2);
-    load.finish_rows(built).unwrap();
+    load.finish_rows(built, &[], &Default::default()).unwrap();
     let rows = rows_of(&database);
     let family = |name: &str| &rows.iter().find(|(family, _)| *family == name).unwrap().1;
     let nodes: Vec<NodeRecord> = family("nodes")
@@ -561,14 +683,17 @@ fn indexed_graph() -> Graph {
     }
 }
 
+fn named() -> Vec<(LabelId, PropKeyId)> {
+    let named = INDEXES.map(|(label, prop)| (LabelId(label), PropKeyId(prop)));
+    named.to_vec()
+}
+
 /// The stretches of the graph with its indexes, the index entries cut every `cut` entries.
 fn indexed_stretches(rows: BulkRows<'_>, graph: &Graph, size: usize, cut: usize) -> Vec<Stretch> {
-    let (indexes, keys) = (definitions(), Keys::default());
-    let mut built = run(rows, jobs_indexing(graph, size, &indexes, &keys), 3);
-    let mut keys = keys.into_inner().unwrap();
+    let (indexes, made) = (definitions(), Made::default());
+    let mut built = stretches_making(rows, graph, size, 3, &indexes, &made);
+    let mut keys = made.keys.into_inner().unwrap();
     keys.sort_unstable();
-    let named = INDEXES.map(|(label, prop)| (LabelId(label), PropKeyId(prop)));
-    built.push(rows.indexes(&named).unwrap());
     let mut chunks: Vec<&[Vec<u8>]> = keys.chunks(cut).collect();
     if cut < 5 {
         // An empty stretch after each, so also between the parts of a split value.
@@ -588,6 +713,22 @@ fn indexed_stretches(rows: BulkRows<'_>, graph: &Graph, size: usize, cut: usize)
         .collect();
     built.extend(run(rows, cuts, 3));
     built
+}
+
+/// Folds the node counts of the stretches into the first of them, or into the last.
+fn absorb_all(built: &mut [Stretch], into_last: bool) {
+    if into_last {
+        built.reverse();
+    }
+    for at in 0..built.len() {
+        let (head, tail) = built.split_at_mut(at + 1);
+        for later in tail {
+            head[at].absorb_counts(later);
+        }
+    }
+    if into_last {
+        built.reverse();
+    }
 }
 
 /// The graph loaded normally, then each index created and built.
@@ -624,8 +765,13 @@ fn an_indexed_load_holds_what_a_normal_load_and_its_index_builds_hold() {
     for (size, cut) in [(5, 1), (1, 3), (100, 7), (7, 1000)] {
         let loaded = scratch.path(&format!("loaded-{size}-{cut}"));
         let load = begin(&loaded);
-        let built = indexed_stretches(load.rows().unwrap(), &graph, size, cut);
-        load.finish_rows(built).unwrap();
+        let mut built = indexed_stretches(load.rows().unwrap(), &graph, size, cut);
+        // The counts of the nodes held in one stretch or another are the same load.
+        if size < 7 {
+            absorb_all(&mut built, size == 1);
+        }
+        load.finish_rows(built, &named(), &Default::default())
+            .unwrap();
         assert_eq!(indexed_rows_of(&loaded), expected, "{size} {cut}");
         let database = Database::open(&loaded).unwrap();
         database.verify_consistency_for_test().unwrap();
@@ -638,7 +784,8 @@ fn an_indexed_load_holds_what_a_normal_load_and_its_index_builds_hold() {
     normal_indexed_load(&normal, &empty);
     let load = begin(&loaded);
     let built = indexed_stretches(load.rows().unwrap(), &empty, 1, 1);
-    load.finish_rows(built).unwrap();
+    load.finish_rows(built, &named(), &Default::default())
+        .unwrap();
     assert_eq!(indexed_rows_of(&loaded), indexed_rows_of(&normal));
 }
 
@@ -674,15 +821,22 @@ fn a_value_no_index_holds_refuses_its_node() {
             .push(&[LabelId(1)], props, &indexes[1..], none)
             .unwrap();
     }
+}
+
+#[test]
+fn an_index_given_twice_is_refused() {
     let pair = (LabelId(0), PropKeyId(0));
-    assert!(rows.indexes(&[pair, pair]).is_err());
+    let error = refusal_with(&fixed(), &[pair, pair], |load, graph| {
+        stretches(load.rows().unwrap(), graph, 100, 1)
+    });
+    assert!(error.contains("an index given twice"), "{error}");
 }
 
 #[test]
 fn index_stretches_that_do_not_fit_are_refused() {
     let graph = indexed_graph();
     let refused = |built: &dyn Fn(BulkRows<'_>, &mut Vec<Stretch>), expected: &str| {
-        let error = refusal(&graph, |load, graph| {
+        let error = refusal_with(&graph, &named(), |load, graph| {
             let rows = load.rows().unwrap();
             let mut all = indexed_stretches(rows, graph, 100, 9);
             built(rows, &mut all);
@@ -708,14 +862,11 @@ fn index_stretches_that_do_not_fit_are_refused() {
     refused(&|rows, built| stray(rows, built, 4), "not given");
     refused(
         &|rows, built| {
-            let again = run(rows, vec![jobs(&graph, 100).remove(3)], 1);
+            let made = Made::default();
+            let again = run(rows, vec![jobs(&graph, 100, &made).remove(3)], 1);
             built.extend(again);
         },
         "stretches of ids",
-    );
-    refused(
-        &|rows, built| built.push(rows.indexes(&[]).unwrap()),
-        "the indexes given twice",
     );
     refused(
         &|_, built| {
@@ -755,7 +906,8 @@ fn an_indexed_load_lives_on_like_any_other_database() {
     normal_indexed_load(&normal, &graph);
     let load = begin(&loaded);
     let built = indexed_stretches(load.rows().unwrap(), &graph, 6, 4);
-    load.finish_rows(built).unwrap();
+    load.finish_rows(built, &named(), &Default::default())
+        .unwrap();
     live_on(&normal);
     live_on(&loaded);
     let expected = indexed_rows_of(&loaded);
@@ -765,4 +917,151 @@ fn an_indexed_load_lives_on_like_any_other_database() {
     assert_eq!(indexed_rows_of(&backup), expected);
     let copy = Database::open(&backup).unwrap();
     copy.verify_consistency_for_test().unwrap();
+}
+
+/// Loads the fixed graph through a handle on another thread.
+fn through_a_handle(load: &BulkLoad) -> Vec<Stretch> {
+    let handle = load.rows_handle().unwrap();
+    let thread = std::thread::spawn(move || {
+        let built = stretches(handle.rows(), &fixed(), 3, 1);
+        handle.finish();
+        built
+    });
+    thread.join().unwrap()
+}
+
+#[test]
+fn a_load_written_through_a_finished_handle_is_published() {
+    let scratch = Scratch::new();
+    let path = scratch.path("loaded");
+    let load = begin(&path);
+    let built = through_a_handle(&load);
+    load.finish_rows(built, &[], &Default::default()).unwrap();
+    Database::open(&path).unwrap().close().unwrap();
+}
+
+#[test]
+fn a_held_handle_keeps_the_load_from_being_finished_or_removed() {
+    for finishing in [true, false] {
+        let scratch = Scratch::new();
+        let path = scratch.path("loaded");
+        let load = begin(&path);
+        let built = through_a_handle(&load);
+        let held = load.rows_handle().unwrap();
+        if finishing {
+            let error = load
+                .finish_rows(built, &[], &Default::default())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("row handle"), "{error}");
+            assert!(error.contains("left in place"), "{error}");
+        } else {
+            drop(load);
+        }
+        // The folders stay, and nobody else may take the path.
+        assert!(path.is_dir() && scratch.path("loaded.import-tmp").is_dir());
+        assert!(path_is_claimed_for_test(&path).unwrap());
+        assert!(Database::open(&path).is_err());
+        held.finish();
+        assert!(!path_is_claimed_for_test(&path).unwrap());
+    }
+}
+
+#[test]
+fn a_handle_that_was_not_finished_leaves_a_load_that_is_given_up() {
+    for panics in [true, false] {
+        let scratch = Scratch::new();
+        let path = scratch.path("loaded");
+        let load = begin(&path);
+        let built = through_a_handle(&load);
+        let handle = load.rows_handle().unwrap();
+        let ended = std::thread::spawn(move || {
+            let _writer = handle.rows().nodes(0).unwrap();
+            assert!(!panics, "a worker that fails");
+        });
+        assert_eq!(ended.join().is_err(), panics);
+        let error = load
+            .finish_rows(built, &[], &Default::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("given up"), "{error}");
+        assert!(!path.exists() && !scratch.path("loaded.import-tmp").exists());
+        assert!(!path_is_claimed_for_test(&path).unwrap());
+    }
+}
+
+#[test]
+fn a_handle_writes_after_its_load_was_dropped() {
+    let scratch = Scratch::new();
+    let path = scratch.path("loaded");
+    let load = begin(&path);
+    let handle = load.rows_handle().unwrap();
+    drop(load);
+    let mut writer = handle.rows().nodes(0).unwrap();
+    writer
+        .push(&[LabelId(0)], PropMap::new(), &[], |_| Ok(()))
+        .unwrap();
+    writer.finish().unwrap();
+    handle.finish();
+    assert!(path.is_dir() && scratch.path("loaded.import-tmp").is_dir());
+    assert!(!path_is_claimed_for_test(&path).unwrap());
+}
+
+/// The handle goes between the failure and the drop of the load, when removing would work again.
+#[test]
+fn folders_said_to_stay_are_not_removed_by_the_drop_that_follows() {
+    let scratch = Scratch::new();
+    let path = scratch.path("loaded");
+    let mut load = begin(&path);
+    let built = through_a_handle(&load);
+    let held = load.rows_handle().unwrap();
+    load.after_given_up_for_test(Box::new(move || held.finish()));
+    let error = load
+        .finish_rows(built, &[], &Default::default())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("left in place"), "{error}");
+    assert!(path.is_dir() && scratch.path("loaded.import-tmp").is_dir());
+    assert!(!path_is_claimed_for_test(&path).unwrap());
+}
+
+#[test]
+fn a_cancel_stops_a_publish_until_the_marker_is_removed() {
+    let graph = indexed_graph();
+    for (at, completes) in [
+        (BulkStep::BeforeIngest, false),
+        (BulkStep::BeforeVerify, false),
+        (BulkStep::BeforeDrop, false),
+        (BulkStep::AfterDrop, true),
+    ] {
+        let scratch = Scratch::new();
+        let loaded = scratch.path("loaded");
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let steps = Arc::clone(&seen);
+        let hook = Box::new(move |step, _: &Path| {
+            steps.lock().unwrap().push(step);
+            if step == at {
+                token.cancel();
+            }
+            Ok(())
+        });
+        let load = BulkLoad::begin_for_test(&loaded, hook, BulkEngineSettings::default()).unwrap();
+        let built = indexed_stretches(load.rows().unwrap(), &graph, 5, 3);
+        let done = load.finish_rows(built, &named(), &cancel);
+        if completes {
+            done.unwrap();
+            drop(Database::open(&loaded).unwrap());
+            continue;
+        }
+        let failure = done.unwrap_err();
+        assert!(matches!(failure.error, StorageError::Cancelled), "{at:?}");
+        assert!(failure.left.is_empty(), "{:?}", failure.left);
+        assert!(!loaded.exists(), "{at:?}");
+        // The check itself stops: it is not only refused once it has ended.
+        if at == BulkStep::BeforeVerify {
+            assert!(!seen.lock().unwrap().contains(&BulkStep::AfterVerify));
+        }
+    }
 }

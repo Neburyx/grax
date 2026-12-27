@@ -14,12 +14,16 @@ path = "src/main.rs"
 ctrlc.workspace = true
 grax = { path = "../grax", default-features = false }
 grax-core.workspace = true
+grax-import = { path = "../grax-import", default-features = false }
 grax-query = { path = "../grax-query", default-features = false }
 grax-storage = { path = "../grax-storage", default-features = false }
 grax-wire.workspace = true
 getrandom.workspace = true
 rustyline.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
 
 [dev-dependencies]
 expectrl.workspace = true

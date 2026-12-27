@@ -29,7 +29,7 @@ pub use rocks_impl::{
     closed_store_fingerprint, fabricate_refused_store, mutate_closed_store, RefusedStore,
     StoreEdit, StoreFingerprint,
 };
-pub use rocks_impl::{FamilyPart, FamilyWriter};
+pub use rocks_impl::{FamilyPart, FamilyWriter, BULK_FILTER_KEYS};
 pub(crate) type SelectedBulkStore = rocks_impl::RocksBulkStore;
 #[cfg(test)]
 pub(crate) use rocks_impl::{

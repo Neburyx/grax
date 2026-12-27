@@ -2,11 +2,11 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 
-use grax_core::Value;
-use grax_import::{
+use crate::{
     Error, GroupKind, Options, Parser, Piece, Reason, Row, Source, Spaces, MAX_HEADER_BYTES,
     MAX_ID_BYTES, MAX_LINE_BYTES,
 };
+use grax_core::Value;
 
 fn nodes(labels: &[&str]) -> GroupKind {
     GroupKind::Nodes {
@@ -314,11 +314,28 @@ fn a_broken_quoted_field_is_reported_where_it_began() {
     }
 }
 
+/// A folder of this test's own, made new and removed with it.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new() -> Self {
+        let name = format!("grax-reading-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        std::fs::create_dir(&folder).unwrap();
+        Self(folder)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn other_marks_and_files_on_disk() {
-    let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("reading");
-    std::fs::create_dir_all(&folder).unwrap();
-    let paths = [folder.join("header.csv"), folder.join("data.csv")];
+    let folder = Folder::new();
+    let paths = [folder.0.join("header.csv"), folder.0.join("data.csv")];
     std::fs::write(&paths[0], "k:ID\tv:string[]\n").unwrap();
     std::fs::write(&paths[1], "'1'\t'a''b|c'\n").unwrap();
     let options = Options {
@@ -341,12 +358,11 @@ fn other_marks_and_files_on_disk() {
     assert!(found.next().is_none());
     assert!(!source.next_piece(&mut piece).unwrap());
 
-    let missing = vec![folder.join("absent.csv")];
+    let missing = vec![folder.0.join("absent.csv")];
     let error = Source::open(missing, nodes(&[]), options, &mut spaces)
         .err()
         .unwrap();
     assert!(matches!(error.reason, Reason::Io(_)));
-    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 #[test]
@@ -411,12 +427,12 @@ fn an_earlier_bad_row_wins_over_a_read_error() {
     assert!(matches!(errors[0].reason, Reason::Value { .. }));
     assert!(matches!(errors[1].reason, Reason::Io(_)) && errors[1].line > 2);
 
-    // The line named may be good, so the text does not blame it.
+    // The line named is the first that was not read whole; the text does not blame it.
     let files = vec![(Path::new("f").into(), Broken(b"a\n1\n2"))];
     let (_, errors) = read_all(files, nodes(&[]), options);
     assert_eq!(
         errors[0].to_string(),
-        "f:2: reading failed at or after this line: gone"
+        "f:3: reading failed at or after this line: gone"
     );
 }
 

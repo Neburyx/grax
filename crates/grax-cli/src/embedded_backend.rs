@@ -125,6 +125,15 @@ impl std::fmt::Display for CloseFailure {
     }
 }
 
+/// What to say of a database that did not open. Where the limit on open files is near what its
+/// files take, that is named as a possible cause.
+pub(crate) fn open_failure(path: &Path, error: &grax::Error) -> String {
+    let shortfall = grax_storage::open_file_shortfall(path);
+    let limit = shortfall.map(|why| format!("\nthis may be the limit on open files: {why}"));
+    let limit = limit.unwrap_or_default();
+    format!("error: failed to open database {path:?}: {error}{limit}")
+}
+
 /// Open `path` for `main.rs`'s own `PreparedTarget::Embedded` variant (Phase 6 Slice 5, sub-slice
 /// 5d, Story 2a) -- identical to [`open_database`] except for the owned wrapper it returns, so
 /// `main.rs` can hold the result without spelling `grax::Database` itself.

@@ -204,8 +204,13 @@ fn assert_openers(scratch: &Scratch, database: &Path, state: State, source: &Row
         match (Database::open(database), state) {
             (Ok(_), State::Complete) => {}
             // A store the engine made is refused by its families; less than that is no store.
-            (Err(StorageError::MigrationRequired { .. }), State::Refused)
-                if database.join("CURRENT").exists() => {}
+            (Err(error @ StorageError::MigrationRequired { .. }), State::Refused)
+                if database.join("CURRENT").exists() =>
+            {
+                // The words the import's guide tells an unfinished database by.
+                let said = error.to_string();
+                assert!(said.contains("no on-disk schema found"), "{said}");
+            }
             (Err(StorageError::Io(_)), State::Absent | State::Refused)
                 if !database.join("CURRENT").exists() => {}
             (opened, _) => panic!("{state:?}: {:?}", opened.err()),
@@ -261,6 +266,34 @@ fn an_empty_load_is_an_empty_database() {
     let load = BulkLoad::begin(&database).unwrap();
     load.finish(Vec::new(), BulkCounters::default()).unwrap();
     assert_usable(&scratch, &database);
+}
+
+#[test]
+fn a_table_file_with_a_filter_ends_after_its_keys() {
+    let scratch = Scratch::new();
+    let database = scratch.path("loaded");
+    let load = BulkLoad::begin(&database).unwrap();
+    let tables = || {
+        let names = std::fs::read_dir(work_folder(&database)).unwrap();
+        let names = names.map(|entry| entry.unwrap().path());
+        names
+            .filter(|path| path.extension().is_some_and(|kind| kind == "sst"))
+            .count()
+    };
+    // A file of a family with a filter holds 1,048,576 rows and no more.
+    for (family, rows, files) in [
+        ("degree", 1_048_576_u64, 1),
+        ("nodes", 1_048_577, 2),
+        ("out_adj", 1_048_577, 1),
+    ] {
+        let before = tables();
+        let mut writer = load.writer_for_test(family).unwrap();
+        for key in 0..rows {
+            writer.put(&key.to_be_bytes(), b"v").unwrap();
+        }
+        writer.finish().unwrap();
+        assert_eq!(tables() - before, files, "{family}");
+    }
 }
 
 #[test]
@@ -390,7 +423,7 @@ fn a_failure_before_publication_removes_both_folders_and_one_after_it_removes_ne
         }
         assert_eq!(work_folder(&database).exists(), published, "{step:?}");
         assert_eq!(
-            error.to_string().contains("if it opens, it is complete"),
+            error.to_string().contains("is complete, but"),
             published,
             "{step:?}: {error}"
         );
@@ -788,6 +821,13 @@ fn families_that_disagree_stop_the_load() {
         ),
         // One self-loop of two is not counted.
         (value("self_loop_degree", number(1)), "self-loop counts"),
+        // Both self-loops counted at another node.
+        (
+            Box::new(|rows| {
+                family(rows, "self_loop_degree")[0].0 = t::k_node_ty(1, 0).to_vec();
+            }),
+            "self-loop counts",
+        ),
         // A relationship counted at another node, with as many in all.
         (
             Box::new(move |rows| {
@@ -912,5 +952,22 @@ fn each_count_of_an_index_is_checked_by_itself() {
                 assert!(error.ends_with(expected), "{expected}: {error}");
             }
         }
+    }
+}
+
+#[test]
+fn an_index_of_a_name_that_is_not_there_is_refused() {
+    let scratch = Scratch::new();
+    let source = source(&scratch);
+    for index in [(LabelId(2), PropKeyId(0)), (LabelId(0), PropKeyId(1))] {
+        let database = scratch.path("loaded");
+        let load = BulkLoad::begin(&database).unwrap();
+        let parts = parts(&load, &source.0);
+        let mut counters = source.1;
+        (counters.next_index, counters.next_index_job) = (1, 1);
+        let refused = load.finish_indexed(parts, counters, vec![index]);
+        let error = refused.unwrap_err().to_string();
+        assert!(error.ends_with("the names of the indexes"), "{error}");
+        assert!(!database.exists());
     }
 }

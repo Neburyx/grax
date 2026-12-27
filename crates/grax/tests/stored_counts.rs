@@ -188,6 +188,14 @@ fn totals_agree_with_a_walk_over_random_graphs() {
                 check(read, "the rollback");
             }
         }
+        // The second row fails after the first has written.
+        db.session()
+            .run(
+                "UNWIND [1, 0] AS x CREATE (:A {k: 1 / x})-[:R]->(:B)",
+                params! {},
+            )
+            .unwrap_err();
+        check(read, "a failed statement");
         drop(owned);
         let reopened =
             OwnedTemporaryDatabase::create(&authority, |path| Database::open(path)).unwrap();
@@ -336,11 +344,6 @@ fn totals_agree_after_a_failed_statement_and_its_rollback() {
     // The second row fails after the first has written its node.
     tx.run("UNWIND [1, 0] AS x CREATE (:A {k: 1 / x})", params! {})
         .unwrap_err();
-    for (totals, walk) in PAIRS {
-        let totals = tx.run(totals, params! {}).unwrap_err().to_string();
-        let walk = tx.run(walk, params! {}).unwrap_err().to_string();
-        assert_eq!(totals, walk);
-    }
     tx.rollback();
     let read = |src: &str| db.session().run(src, params! {}).unwrap().rows;
     check(read, "the rollback");

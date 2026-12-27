@@ -276,6 +276,17 @@ impl LeasedIter {
             .with_iter_mut(|iter| scan.advance(iter))
     }
 
+    /// Drives the iterator directly, for a caller that keeps its own place.
+    pub(super) fn with_iter<T>(
+        &mut self,
+        drive: impl FnOnce(&mut DBRawIteratorWithThreadMode<'_, NativeDb>) -> T,
+    ) -> T {
+        self.inner
+            .as_mut()
+            .expect("the iterator is present until drop")
+            .with_iter_mut(drive)
+    }
+
     pub(super) fn current<'a>(&'a mut self, scan: &Scan) -> TraversalEntry<'a> {
         self.inner
             .as_mut()

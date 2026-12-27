@@ -312,7 +312,10 @@ pub(super) fn damaged_nodes_store(dir: &ScratchDir) -> RocksDatabaseOwner {
         }
     }
     assert!(damaged > 0, "the flush wrote no table file");
-    reopen(dir)
+    // With automatic compaction on, the engine would read the damaged table on its own.
+    let mut options = crate::kv::owner::StoreOptions::from(0);
+    options.no_automatic_compaction = true;
+    RocksDatabaseOwner::open(&resolve(&dir.store()), options).unwrap()
 }
 
 /// The engine's own count of native snapshots on the owner's database. A cross-check only: it is

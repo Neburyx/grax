@@ -2030,7 +2030,7 @@ fn a_damaged_table_finishes_a_public_cursor_at_its_first_engine_error() {
             .collect();
         crate::kv::plant_rows_for_test(path, &rows);
         crate::kv::damage_nodes_tables_for_test(path);
-        Database::open_with_limits(path, WriteLimits::default())
+        Database::open_uncompacted_for_test(path, true)
     })
     .unwrap();
     let db = owned.handle();
@@ -2993,6 +2993,218 @@ fn the_integrity_check_fails_on_one_missing_or_extra_row_of_every_derived_family
             matches!(&checked, Err(StorageError::Corrupt(message)) if message.contains(said)),
             "case {number}, {family:?}: expected {said:?}, got {checked:?}"
         );
+        owned.close().unwrap();
+    }
+}
+
+/// Two properties of a node, and how many gets reached the engine for them.
+fn two_property_reads(view: &SnapshotRead, node: NodeId) -> u64 {
+    use rocksdb::perf::{set_perf_stats, PerfContext, PerfMetric, PerfStatsLevel};
+    set_perf_stats(PerfStatsLevel::EnableCount);
+    let mut context = PerfContext::default();
+    context.reset();
+    for key in [1, 2] {
+        QueryReadProduct::node_property(view, node, grax_core::PropKeyId(key))
+            .unwrap()
+            .unwrap();
+    }
+    context.metric(PerfMetric::GetFromMemtableCount)
+}
+
+#[test]
+fn a_record_up_to_the_limit_is_read_from_the_engine_once() {
+    let owned = owned_db("record-slots", WriteLimits::default());
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    let node_of = |length: usize| {
+        let text = Value::Str("x".repeat(length));
+        db.create_node(vec![], PropMap::from([(grax_core::PropKeyId(1), text)]))
+            .unwrap()
+    };
+    let (kept, long) = (node_of(2_000), node_of(2_048));
+    let view = db.snapshot_read().unwrap();
+    assert_eq!(two_property_reads(&view, kept), 1);
+    assert_eq!(view.records_held_for_test(), 1);
+    assert_eq!(two_property_reads(&view, long), 2);
+    assert_eq!(view.records_held_for_test(), 1);
+
+    // A held record answers no more than the engine would.
+    db.force_read_failures_for_test(true);
+    let read = QueryReadProduct::node_property(&view, kept, grax_core::PropKeyId(1));
+    assert!(matches!(read, Err(StorageError::Io(_))), "{read:?}");
+    assert!(QueryReadProduct::node(&view, kept, db.database_id()).is_err());
+}
+
+#[test]
+fn ascending_node_reads_go_through_one_iterator_which_is_let_go() {
+    use rocksdb::perf::{set_perf_stats, PerfContext, PerfMetric, PerfStatsLevel};
+    let owned = owned_db("ascending-reads", WriteLimits::default());
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    let key = grax_core::PropKeyId(1);
+    let ids: Vec<NodeId> = (0..400)
+        .map(|i| {
+            db.create_node(vec![], PropMap::from([(key, Value::Int(i))]))
+                .unwrap()
+        })
+        .collect();
+    let deleted = |i: usize| i % 7 == 3;
+    for i in (0..400).filter(|i| deleted(*i)) {
+        db.delete_node(ids[i]).unwrap();
+    }
+    let view = db.snapshot_read().unwrap();
+    // Committed after the view was taken: its iterator must see none of it.
+    let writing = db.begin_write().unwrap();
+    for i in (0..400).filter(|i| !deleted(*i) && i % 5 == 0) {
+        writing.set_node_prop(ids[i], key, Value::Int(-1)).unwrap();
+    }
+    for i in (0..400).filter(|i| !deleted(*i) && i % 5 == 1) {
+        writing.delete_node(ids[i]).unwrap();
+    }
+    writing.commit().unwrap();
+    let read = |i: usize| {
+        let found = QueryReadProduct::node_property(&view, ids[i], key).unwrap();
+        let expected = (!deleted(i)).then_some(Some(i as i64));
+        let found = found.map(|value| match value {
+            Some(Value::Int(v)) => Some(v),
+            _ => None,
+        });
+        assert_eq!(found, expected, "node {i}");
+    };
+    let open = || view.record_iterator_open_for_test();
+
+    set_perf_stats(PerfStatsLevel::EnableCount);
+    let mut context = PerfContext::default();
+    context.reset();
+    read(0);
+    read(1);
+    assert!(!open());
+    (2..300).for_each(read);
+    assert!(open());
+    let gets = context.metric(PerfMetric::GetFromMemtableCount);
+    assert!(gets <= 3, "gets: {gets}");
+
+    // A held iterator answers no more than the engine would.
+    db.force_read_failures_for_test(true);
+    let failed = QueryReadProduct::node_property(&view, ids[301], key);
+    assert!(matches!(failed, Err(StorageError::Io(_))), "{failed:?}");
+    db.force_read_failures_for_test(false);
+
+    read(5);
+    assert!(!open(), "an earlier node ends the run");
+    (6..100).for_each(read);
+    assert!(open());
+    QueryReadProduct::scan_ended(&view);
+    assert!(!open(), "so does the end of the scan");
+
+    // Nodes far apart: seeking stops paying, and it is some time before the next attempt.
+    let before = db.iterators_opened_for_test();
+    (100..340).step_by(10).for_each(read);
+    assert!(!open());
+    assert_eq!(db.iterators_opened_for_test(), before + 1);
+    QueryReadProduct::forget_records(&view);
+    assert!(!open());
+
+    // A record too long to keep, asked for twice before the scan moves on.
+    let text = Value::Str("x".repeat(3000));
+    let long = PropMap::from([(key, text.clone())]);
+    let long: Vec<NodeId> = (0..10)
+        .map(|_| db.create_node(vec![], long.clone()).unwrap())
+        .collect();
+    let view = db.snapshot_read().unwrap();
+    context.reset();
+    for id in long.iter().flat_map(|id| [*id; 2]) {
+        let found = QueryReadProduct::node_property(&view, id, key).unwrap();
+        assert!(
+            matches!(&found, Some(Some(Value::Str(s))) if s.len() == 3000),
+            "{found:?}"
+        );
+    }
+    assert!(view.record_iterator_open_for_test());
+    let gets = context.metric(PerfMetric::GetFromMemtableCount);
+    assert!(gets <= 6, "gets: {gets}");
+}
+
+/// Records 1 to 300 in one table file, their contents too mixed to shrink, with one byte of its
+/// middle damaged. With `overwritten` every record is written again afterwards: a point read is
+/// then answered by the newer copy, and only an iterator, which merges both, meets the damage.
+fn damaged_middle(path: &std::path::Path, overwritten: bool) {
+    drop(Database::create_with_limits(path, WriteLimits::default()).unwrap());
+    let mut state = 1u64;
+    let mut letter = move || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        char::from(b'!' + (state >> 57) as u8 % 90)
+    };
+    let rows: Vec<Row> = (1..=300u64)
+        .map(|id| {
+            let text = Value::Str((0..1000).map(|_| letter()).collect());
+            let record = crate::record::NodeRecord {
+                labels: vec![],
+                props: PropMap::from([(PropKeyId(1), text)]),
+            };
+            let value = crate::record::encode(&record).unwrap();
+            (CfId::Nodes, id.to_be_bytes().to_vec(), value)
+        })
+        .collect();
+    crate::kv::plant_rows_for_test(path, &rows);
+    crate::kv::damage_nodes_tables_at_for_test(path, 150_000);
+    if overwritten {
+        crate::kv::plant_rows_for_test(path, &rows);
+    }
+}
+
+#[test]
+fn an_engine_error_under_the_iterator_is_the_reads_result_and_is_latched() {
+    let open = |overwritten| {
+        let target = TemporaryDatabaseTarget::reserve("iterator-error").unwrap();
+        OwnedTemporaryDatabase::create(&TemporaryCleanupAuthority::new(target), |path| {
+            damaged_middle(path, overwritten);
+            Database::open_uncompacted_for_test(path, true)
+        })
+        .unwrap()
+    };
+    let read = |view: &SnapshotRead, id: u64| {
+        QueryReadProduct::node_property(view, NodeId(id), PropKeyId(1)).map(drop)
+    };
+    // The last record before the damaged block.
+    let owned = open(false);
+    let view = owned.handle().snapshot_read().unwrap();
+    let damaged = (1..=300).find(|id| read(&view, *id).is_err()).unwrap();
+    let last_good = damaged - 1;
+    drop(view);
+    owned.close().unwrap();
+
+    let approaches: [(&str, Vec<u64>, u64); 3] = [
+        ("opening", vec![last_good - 1, last_good], last_good + 3),
+        ("step", (last_good - 3..=last_good).collect(), last_good + 1),
+        (
+            "seek",
+            (last_good - 103..=last_good - 100).collect(),
+            last_good + 3,
+        ),
+    ];
+    for (name, before, beyond) in approaches {
+        let owned = open(true);
+        let db = owned.handle();
+        let view = db.snapshot_read().unwrap();
+        for id in before {
+            read(&view, id).expect(name);
+        }
+        db.create_node(vec![], PropMap::new()).expect(name);
+        let failed = read(&view, beyond);
+        assert!(
+            matches!(failed, Err(StorageError::Corrupt(_))),
+            "{name}: {failed:?}"
+        );
+        assert!(!view.record_iterator_open_for_test(), "{name}");
+        let refused = db.create_node(vec![], PropMap::new());
+        assert!(
+            matches!(refused, Err(StorageError::WriteRefused { .. })),
+            "{name}: {refused:?}"
+        );
+        drop(view);
         owned.close().unwrap();
     }
 }

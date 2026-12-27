@@ -17,7 +17,7 @@ const MAX_WRITER_BYTES: usize = 512 << 20;
 /// The block size to plan with: larger ones gain little and cost memory.
 pub const BLOCK_BYTES: usize = 128 << 10;
 /// The most runs one merge reads.
-pub const MAX_FAN_IN: usize = 512;
+const MAX_FAN_IN: usize = 512;
 /// Keeps the runs, and so what is held for each outside the budget, few.
 const MIN_WRITER_BYTES: usize = if cfg!(test) { 1 } else { 1 << 20 };
 
@@ -55,6 +55,20 @@ impl SortPlan {
     pub(super) fn fan_in(&self) -> usize {
         let blocks = (self.writer_bytes - self.index_bytes()) / self.block_limit();
         blocks.saturating_sub(1).min(MAX_FAN_IN)
+    }
+
+    /// The part of a writer's memory that its records and their entries fill: a run of them.
+    fn arena_bytes(&self) -> usize {
+        self.writer_bytes - self.block_limit() - self.index_bytes()
+    }
+
+    /// Whether `records` of `length` bytes of key and payload, spread over the writers, make
+    /// more runs than one merge reads, so that the sort is written again when it is finished.
+    pub fn merges(&self, records: u64, length: usize) -> bool {
+        let per_run = (self.arena_bytes() / (length + ENTRY)).max(1) as u64;
+        let writers = self.writers.max(1) as u64;
+        let runs = records.div_ceil(writers).div_ceil(per_run);
+        runs.saturating_mul(writers) > self.fan_in() as u64
     }
 
     fn check(&self) -> Result<(), SortError> {
@@ -145,14 +159,10 @@ impl Drop for Buffer<'_> {
 }
 
 impl Shared {
-    fn arena_bytes(&self) -> usize {
-        self.plan.writer_bytes - self.plan.block_limit() - self.plan.index_bytes()
-    }
-
     /// Room for a block of each run a merge reads.
     pub(super) fn arena(&self) -> Buffer<'_> {
         Buffer {
-            bytes: take(&self.arenas, self.arena_bytes()),
+            bytes: take(&self.arenas, self.plan.arena_bytes()),
             pool: &self.arenas,
         }
     }
@@ -220,7 +230,7 @@ impl Sorter {
         }
         done.started += 1;
         // Kept by the writer, and given back to the pools when it finishes.
-        let arena = take(&self.0.arenas, self.0.arena_bytes());
+        let arena = take(&self.0.arenas, self.0.plan.arena_bytes());
         let block = take(&self.0.blocks, plan.block_limit());
         Ok(RunWriter {
             data: 0,

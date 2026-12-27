@@ -125,6 +125,8 @@ pub(crate) struct Edges {
     pub(crate) out: Sorted,
     /// Destination, type and edge, with the source.
     pub(crate) into: Sorted,
+    /// The edges from a node to itself.
+    pub(crate) loops: u64,
     pub(crate) passes: Vec<&'static str>,
 }
 
@@ -161,6 +163,7 @@ fn write_edges(step: &Step<'_>, segments: Sorted, ends: SortedEnds) -> Result<Ed
         stretches,
         out: sorted.out,
         into: sorted.into,
+        loops: sorted.loops,
         passes: sorted.passes,
     })
 }

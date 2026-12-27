@@ -660,7 +660,8 @@ fn a_step_that_has_no_room_is_refused_before_it_writes() {
         panic!("{error}");
     };
     assert_eq!(step, ImportStep::Joins);
-    assert_eq!(told.len(), 1);
+    // 25 bytes of each of the 3,000 relationships.
+    assert_eq!((told.len(), told[0].volumes[0].need), (1, 75_000));
     assert!(scratch.gone("full"));
 
     // Unless it is only to be told; and nothing is refused that cannot be found out.
@@ -705,6 +706,22 @@ fn the_sorts_go_below_a_folder_that_is_given_and_leave_nothing_there() {
     assert!(seen.get());
     assert_eq!(fs::read_dir(&temp).unwrap().count(), 0);
 
+    // One that cannot be removed is named by the import that made it.
+    let kept = temp.join("stays.import-sorts");
+    let strange = |step| {
+        if step == ImportStep::Pairs {
+            fs::write(kept.join("not-mine"), "x").unwrap();
+        }
+    };
+    let cancel = CancellationToken::new();
+    let settings = ImportSettings {
+        temp: Some(&temp),
+        ..settings(1600 << 20, 2, &cancel, &strange)
+    };
+    let report = scratch.import(&graph(300, 3000, true), "stays", &INDEXES, &settings);
+    assert_eq!(report.unwrap().sort_folder_left.as_ref(), Some(&kept));
+    fs::remove_dir_all(&kept).unwrap();
+
     // A folder of that name is somebody else's: it is refused and left.
     let taken = temp.join("taken.import-sorts");
     fs::create_dir(&taken).unwrap();
@@ -718,6 +735,48 @@ fn the_sorts_go_below_a_folder_that_is_given_and_leave_nothing_there() {
     assert!(taken.join("kept").exists() && scratch.gone("taken"));
     let missing = scratch.0.join("absent");
     let (done, _, _) = run_room(&scratch, "nowhere", Some(&missing), &free, true);
-    assert!(done.unwrap_err().to_string().ends_with("is not a folder"));
+    let error = done.unwrap_err().to_string();
+    assert!(error.contains("absent: No such file"), "{error}");
     assert!(scratch.gone("nowhere"));
+    let file = taken.join("kept");
+    let (done, _, _) = run_room(&scratch, "filed", Some(&file), &free, true);
+    assert!(done.unwrap_err().to_string().ends_with("is not a folder"));
+    assert!(scratch.gone("filed"));
+}
+
+#[test]
+fn a_refused_step_has_neither_begun_nor_written() {
+    let scratch = Scratch::new();
+    let graph = graph(300, 3000, true);
+    let work = scratch.0.canonicalize().unwrap().join("full.import-tmp");
+    let steps = RefCell::new(Vec::new());
+    let progress = |step| steps.borrow_mut().push(step);
+    // Full when the step after the indexes is asked about, with what that step would have
+    // written looked for then.
+    let written = Cell::new(None);
+    let free = |_: &Path| {
+        if steps.borrow().last() != Some(&ImportStep::Indexes) {
+            return Ok(u64::MAX);
+        }
+        let sorts = fs::read_dir(work.join("sorts")).unwrap().flatten();
+        let names = sorts.map(|file| file.file_name().into_string().unwrap());
+        let runs = names.filter(|n| n.starts_with("out-") || n.starts_with("in-"));
+        written.set(Some(runs.count()));
+        Ok(1)
+    };
+    let cancel = CancellationToken::new();
+    let settings = ImportSettings {
+        free: &free,
+        ..settings(1600 << 20, 2, &cancel, &progress)
+    };
+    let error = scratch.import(&graph, "full", &INDEXES, &settings);
+    let error = error.unwrap_err();
+    let LoadError::NoRoom { step, .. } = error else {
+        panic!("{error}");
+    };
+    assert_eq!(step, ImportStep::Edges);
+    // Asked when nothing of the step was there, and refused before it was announced.
+    assert_eq!(written.get(), Some(0));
+    assert_eq!(steps.borrow().last(), Some(&ImportStep::Indexes));
+    assert!(scratch.gone("full"));
 }

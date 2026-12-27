@@ -267,7 +267,10 @@ fn a_segment_with_a_part_or_an_edge_missing_is_refused() {
         let folder = SortFolder::create(&scratch.runs()).unwrap();
         let making = making(&folder, &cancel);
         let sorter = making
-            .sorter("t", SEGMENT_RECORD, WRITER_BYTES, &mut grant(1))
+            .sorter(
+                sort_plan("t", THREADS, SEGMENT_RECORD, WRITER_BYTES),
+                &mut grant(1),
+            )
             .unwrap();
         let mut writer = sorter.writer().unwrap();
         for (key, payload) in &records {
@@ -296,7 +299,10 @@ fn refused(records: &[([u8; SEGMENT_KEY], Vec<u8>)], edges: u64) -> Option<Strin
     let folder = SortFolder::create(&scratch.runs()).unwrap();
     let making = making(&folder, &cancel);
     let sorter = making
-        .sorter("t", SEGMENT_RECORD, WRITER_BYTES, &mut grant(1))
+        .sorter(
+            sort_plan("t", THREADS, SEGMENT_RECORD, WRITER_BYTES),
+            &mut grant(1),
+        )
         .unwrap();
     let mut writer = sorter.writer().unwrap();
     for (key, payload) in records {

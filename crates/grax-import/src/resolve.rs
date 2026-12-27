@@ -5,8 +5,8 @@
 mod tests;
 
 use std::io::Read;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use grax_core::CancellationToken;
 use grax_storage::BulkLoad;
@@ -16,9 +16,9 @@ use crate::load::Work;
 use crate::load::{load_nodes, load_relationships, IndexName, LoadError, Nodes, Relationships};
 use crate::lowest::REPORTED_JOIN_ERRORS;
 use crate::queue::{each_job, range_of, RANGES};
+use crate::runs::{resolved_plan, SortedEnds, Writers};
 use crate::runs::{EdgeRuns, EdgeSorts, EndRuns, EndSorts, Making, NodeRuns, NodeSorts};
-use crate::runs::{SortedEnds, Writers};
-use crate::sort::{Budget, Grant, SortError, SortFolder, Sorted};
+use crate::sort::{Budget, Grant, SortError, SortFolder, SortPlan, Sorted};
 use crate::source::{parsed_bytes, HEAD_BYTES};
 use crate::write::edge_thread_bytes;
 use crate::ImportStep;
@@ -133,6 +133,8 @@ pub(crate) struct Settings<'a> {
     pub(crate) threads: usize,
     /// For the sort files; must not exist, and is gone when the sorts are.
     pub(crate) folder: &'a Path,
+    /// Given the folder if it cannot be removed.
+    pub(crate) folder_left: &'a Arc<OnceLock<PathBuf>>,
     pub(crate) cancel: &'a CancellationToken,
     /// The edge ids of one range, for [`crate::join::EDGE_RANGE`] except in tests.
     pub(crate) edge_range: u64,
@@ -140,9 +142,9 @@ pub(crate) struct Settings<'a> {
     pub(crate) begins: &'a dyn Fn(ImportStep),
     /// Where each stage counts its rows as it goes.
     pub(crate) counts: &'a ImportCounts,
-    /// Asked before the joins, with the relationships there are and the bytes of a writer of
-    /// what they resolve to.
-    pub(crate) before_joins: &'a dyn Fn(u64, usize) -> Result<(), LoadError>,
+    /// Asked before the joins, with the relationships there are, the bytes of a record of
+    /// what they resolve to, and the plan of its sort.
+    pub(crate) before_joins: &'a dyn Fn(u64, usize, &SortPlan) -> Result<(), LoadError>,
     /// Run when a join begins.
     #[cfg(test)]
     pub(crate) at_join: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -218,7 +220,8 @@ fn stages<R: Read>(
     let budget = Budget::new(settings.memory);
     let reserved = budget.reserve(plan.bytes(), settings.cancel);
     let mut grant = reserved.map_err(sort_error)?;
-    let folder = SortFolder::create(settings.folder).map_err(sort_error)?;
+    let folder = SortFolder::create_reporting(settings.folder, Arc::clone(settings.folder_left))
+        .map_err(sort_error)?;
     let making = Making {
         folder: &folder,
         writers: plan.threads,
@@ -250,11 +253,12 @@ fn stages<R: Read>(
 
     let mut passes = node_runs.passes;
     passes.extend(edge_runs.passes);
-    (settings.begins)(ImportStep::Joins);
     let edges = relationships.places.count();
     join_room(&plan, edges, settings)?;
-    (settings.before_joins)(edges, plan.writers.resolved)?;
     let cut = Cut::plan(edges, settings.edge_range, plan.threads, plan.join_bytes)?;
+    let sort = resolved_plan(plan.threads, plan.writers);
+    (settings.before_joins)(edges, cut.buffer_bytes, &sort)?;
+    (settings.begins)(ImportStep::Joins);
     let sorts = [&node_runs.ids, &edge_runs.starts, &edge_runs.ends];
     let cuts = cuts(sorts, RANGES * plan.threads);
     #[cfg(test)]

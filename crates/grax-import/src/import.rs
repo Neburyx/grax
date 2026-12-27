@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use grax_core::CancellationToken;
@@ -18,7 +18,8 @@ use grax_storage::{BulkLoad, DictKind, StorageError, Stretch};
 use crate::join::EDGE_RANGE;
 use crate::load::{name_indexes, IndexName, LoadError, Nodes, Relationships};
 use crate::resolve::{resolve, Resolved, Settings};
-use crate::space::{table_percent, Room};
+use crate::runs::{adjacency_plans, pair_plan};
+use crate::space::{table_percent, Counts, Room};
 use crate::write::{self, Step};
 use crate::{Source, Spaces, StepRoom};
 
@@ -133,27 +134,27 @@ fn import_within<R: Read>(
     let elsewhere = settings.temp.map(|temp| sorts_below(temp, database));
     let elsewhere = elsewhere.transpose()?;
     let load = BulkLoad::begin(database)?;
-    // Everything that reads or writes the load is gone when this returns.
+    // Set by the folder of the sorts itself, if it stays when it is let go.
+    let sorts_stay = Arc::new(OnceLock::new());
+    // Below the work folder, what stays is named when the work folder cannot be removed.
+    let elsewhere_stays = || elsewhere.as_ref().and_then(|_| sorts_stay.get().cloned());
+    let said = |sorts: PathBuf| format!("left in place: {}", sorts.display());
     let sorts = match &elsewhere {
         Some(sorts) => Ok(sorts.clone()),
         None => load.work_path().map(|work| work.join("sorts")),
     };
+    // Everything that reads or writes the load is gone when this returns.
     let written = sorts.map_err(LoadError::from).and_then(|sorts| {
+        let folder = (&*sorts, &sorts_stay);
         write_all(
-            &load, &sorts, sources, indexes, settings, edge_range, &begins,
+            &load, folder, sources, indexes, settings, edge_range, &begins,
         )
     });
-    // Below `temp`, only once a step began is the folder this import's.
-    let sorts_left = || {
-        let made = !begun.borrow().is_empty();
-        elsewhere.clone().filter(|sorts| made && sorts.exists())
-    };
     let written = match written {
         Ok(written) => written,
         Err(error) => {
             let mut stays = load.give_up();
-            let said = |sorts: PathBuf| format!("left in place: {}", sorts.display());
-            stays.extend(sorts_left().map(said));
+            stays.extend(elsewhere_stays().map(said));
             return Err(left(error, stays));
         }
     };
@@ -163,10 +164,12 @@ fn import_within<R: Read>(
             StorageError::Cancelled => LoadError::Cancelled,
             error => error.into(),
         };
-        left(error, failure.left)
+        let mut stays = failure.left;
+        stays.extend(elsewhere_stays().map(said));
+        left(error, stays)
     })?;
 
-    let sort_folder_left = sorts_left();
+    let sort_folder_left = elsewhere_stays();
     let begun = begun.into_inner();
     let ends = begun.iter().skip(1).map(|&(_, at)| at);
     let ends = ends.chain([Instant::now()]);
@@ -191,20 +194,25 @@ fn left(error: LoadError, left: Vec<String>) -> LoadError {
     }
 }
 
-/// The folder the sorts of an import into `database` take below `temp`.
+/// The folder the sorts of an import into `database` take below `temp`, as an absolute path.
 fn sorts_below(temp: &Path, database: &Path) -> Result<PathBuf, LoadError> {
     let refused = |what: String| LoadError::Sink(what.into());
-    if !temp.is_dir() {
-        let what = format!("{} is not a folder", temp.display());
-        return Err(refused(what));
+    let failed = |path: &Path, error: io::Error| refused(format!("{}: {error}", path.display()));
+    // Once, so that a change of the working folder cannot move it.
+    let temp = std::path::absolute(temp).map_err(|error| failed(temp, error))?;
+    match std::fs::metadata(&temp) {
+        Ok(data) if data.is_dir() => {}
+        Ok(_) => return Err(refused(format!("{} is not a folder", temp.display()))),
+        Err(error) => return Err(failed(&temp, error)),
     }
     let mut name = database.file_name().unwrap_or_default().to_owned();
     name.push(".import-sorts");
     let sorts = temp.join(name);
     match sorts.symlink_metadata() {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(sorts),
-        _ => Err(refused(format!(
-            "{} is already there: delete it if no import uses it",
+        Err(error) => Err(failed(&sorts, error)),
+        Ok(_) => Err(refused(format!(
+            "{} is already there, and the import does not know what it holds",
             sorts.display()
         ))),
     }
@@ -221,7 +229,7 @@ struct Written {
 /// Every step up to the publishing.
 fn write_all<R: Read>(
     load: &BulkLoad,
-    sorts: &Path,
+    (sorts, sorts_stay): (&Path, &Arc<OnceLock<PathBuf>>),
     (nodes, relationships, spaces): Sources<'_, R>,
     indexes: &[IndexName],
     settings: &ImportSettings<'_>,
@@ -246,11 +254,12 @@ fn write_all<R: Read>(
         memory: settings.memory,
         threads: settings.threads,
         folder: sorts,
+        folder_left: sorts_stay,
         cancel,
         edge_range,
         begins,
         counts: settings.counts,
-        before_joins: &|edges, writer| room.joins(edges, writer),
+        before_joins: &|edges, chunk, sort| room.joins(edges, chunk, sort),
         #[cfg(test)]
         at_join: None,
     };
@@ -305,16 +314,21 @@ fn write_all<R: Read>(
         budget: &budget,
         cancel,
     };
-    let writer = writers.starts.min(writers.ends);
-    room.edges(percent, edge_count, segments.bytes(), writer)?;
+    let sorts = adjacency_plans(threads, writers);
+    room.edges(percent, edge_count, segments.bytes(), &sorts)?;
     begins(ImportStep::Edges);
     let edges = write::edges(&step, memory, segments, ends)?;
     stretches.extend(edges.stretches);
     passes.extend(edges.passes);
     let adjacency = edges.out.bytes() + edges.into.bytes();
-    // A node has at most a degree row for each type and way.
-    let degrees = node_count.saturating_mul(2 * types.iter().count() as u64);
-    room.adjacencies(percent, edge_count, adjacency, degrees, writers.segments)?;
+    let counts = Counts {
+        nodes: node_count,
+        types: types.iter().count() as u64,
+        edges: edge_count,
+        loops: edges.loops,
+    };
+    let sort = pair_plan(threads, writers);
+    room.adjacencies(percent, adjacency, counts, &sort)?;
     begins(ImportStep::Adjacencies);
     let adjacencies = write::adjacency(&step, edges.out, edges.into)?;
     stretches.extend(adjacencies.stretches);

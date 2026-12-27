@@ -40,9 +40,9 @@ const ADJACENCY_KEY: usize = 20;
 /// What a record takes in a run of either adjacency sort, and of the pair sort.
 pub(crate) const ADJACENCY_RECORD_ON_DISK: u64 = 4 + ADJACENCY_KEY as u64 + 8;
 pub(crate) const PAIR_RECORD_ON_DISK: u64 = 4 + 28;
-const ADJACENCY_RECORD: usize = ADJACENCY_KEY + 8;
+pub(crate) const ADJACENCY_RECORD: usize = ADJACENCY_KEY + 8;
 /// Source, destination, type and edge.
-const PAIR_KEY: usize = 28;
+pub(crate) const PAIR_KEY: usize = 28;
 
 /// A number for each sort of an import.
 #[derive(Debug, Clone, Copy)]
@@ -92,22 +92,42 @@ pub(crate) struct Making<'a> {
     pub(crate) cancel: &'a CancellationToken,
 }
 
+/// Every sort of an import is planned here, so that what is foreseen for one is what it does.
+fn sort_plan(
+    name: &'static str,
+    writers: usize,
+    max_record: usize,
+    writer_bytes: usize,
+) -> SortPlan {
+    SortPlan {
+        name,
+        writers,
+        writer_bytes,
+        max_record,
+        block_bytes: BLOCK_BYTES,
+    }
+}
+
+/// The sort of the resolved ends.
+pub(crate) fn resolved_plan(writers: usize, bytes: Writers) -> SortPlan {
+    sort_plan("resolved", writers, RESOLVED_RECORD, bytes.resolved)
+}
+
+/// The sorts of the edges by their source and by their destination, whose writers are as large
+/// as those of the sorts of the two ends, which are done with by then.
+pub(crate) fn adjacency_plans(writers: usize, bytes: Writers) -> [SortPlan; 2] {
+    [("out", bytes.starts), ("in", bytes.ends)]
+        .map(|(name, bytes)| sort_plan(name, writers, ADJACENCY_RECORD, bytes))
+}
+
+/// The sort of the pairs, whose writers are as large as those of the segments.
+pub(crate) fn pair_plan(writers: usize, bytes: Writers) -> SortPlan {
+    sort_plan("pairs", writers, PAIR_KEY, bytes.segments)
+}
+
 impl Making<'_> {
     /// A sort whose memory is taken from `grant`.
-    fn sorter(
-        &self,
-        name: &'static str,
-        max_record: usize,
-        writer_bytes: usize,
-        grant: &mut Grant,
-    ) -> Result<Sorter, SortError> {
-        let plan = SortPlan {
-            name,
-            writers: self.writers,
-            writer_bytes,
-            max_record,
-            block_bytes: BLOCK_BYTES,
-        };
+    fn sorter(&self, plan: SortPlan, grant: &mut Grant) -> Result<Sorter, SortError> {
         let available = grant.bytes();
         let Some(grant) = grant.split(plan.bytes()) else {
             return Err(SortError::Budget {
@@ -188,9 +208,18 @@ pub(crate) struct SortedNodes {
 impl NodeSorts {
     pub(crate) fn new(making: &Making<'_>, grant: &mut Grant) -> Result<Self, SortError> {
         Ok(Self {
-            ids: making.sorter("ids", ID_RECORD, making.bytes.ids, grant)?,
-            labels: making.sorter("labels", LABEL_RECORD, making.bytes.labels, grant)?,
-            index: making.sorter("index", INDEX_RECORD, making.bytes.index, grant)?,
+            ids: making.sorter(
+                sort_plan("ids", making.writers, ID_RECORD, making.bytes.ids),
+                grant,
+            )?,
+            labels: making.sorter(
+                sort_plan("labels", making.writers, LABEL_RECORD, making.bytes.labels),
+                grant,
+            )?,
+            index: making.sorter(
+                sort_plan("index", making.writers, INDEX_RECORD, making.bytes.index),
+                grant,
+            )?,
         })
     }
 
@@ -271,9 +300,23 @@ pub(crate) struct SortedEdges {
 impl EdgeSorts {
     pub(crate) fn new(making: &Making<'_>, grant: &mut Grant) -> Result<Self, SortError> {
         Ok(Self {
-            starts: making.sorter("starts", ID_RECORD, making.bytes.starts, grant)?,
-            ends: making.sorter("ends", ID_RECORD, making.bytes.ends, grant)?,
-            segments: making.sorter("segments", SEGMENT_RECORD, making.bytes.segments, grant)?,
+            starts: making.sorter(
+                sort_plan("starts", making.writers, ID_RECORD, making.bytes.starts),
+                grant,
+            )?,
+            ends: making.sorter(
+                sort_plan("ends", making.writers, ID_RECORD, making.bytes.ends),
+                grant,
+            )?,
+            segments: making.sorter(
+                sort_plan(
+                    "segments",
+                    making.writers,
+                    SEGMENT_RECORD,
+                    making.bytes.segments,
+                ),
+                grant,
+            )?,
         })
     }
 
@@ -446,22 +489,24 @@ pub(crate) struct AdjacencySorts {
 pub(crate) struct AdjacencyRuns {
     out: RunWriter,
     into: RunWriter,
+    /// The edges from a node to itself.
+    loops: u64,
 }
 
 /// What [`AdjacencySorts`] gives.
 pub(crate) struct SortedAdjacency {
     pub(crate) out: Sorted,
     pub(crate) into: Sorted,
+    pub(crate) loops: u64,
     pub(crate) passes: Vec<&'static str>,
 }
 
 impl AdjacencySorts {
-    /// Their writers are as large as those of the sorts of the two ends, which are done with.
     pub(crate) fn new(making: &Making<'_>, grant: &mut Grant) -> Result<Self, SortError> {
-        let (out, into) = (making.bytes.starts, making.bytes.ends);
+        let [out, into] = adjacency_plans(making.writers, making.bytes);
         Ok(Self {
-            out: making.sorter("out", ADJACENCY_RECORD, out, grant)?,
-            into: making.sorter("in", ADJACENCY_RECORD, into, grant)?,
+            out: making.sorter(out, grant)?,
+            into: making.sorter(into, grant)?,
         })
     }
 
@@ -476,16 +521,23 @@ impl AdjacencySorts {
             Ok(AdjacencyRuns {
                 out: self.out.writer()?,
                 into: self.into.writer()?,
+                loops: 0,
             })
         };
         (0..threads).map(sink).collect()
     }
 
     pub(crate) fn finish(self, sinks: Vec<AdjacencyRuns>) -> Result<SortedAdjacency, LoadError> {
+        let loops = sinks.iter().map(|r| r.loops).sum();
         let writers = sinks.into_iter().map(|r| [r.out, r.into]);
         let Finished { sorted, passes } = finish([self.out, self.into], writers.collect())?;
         let [out, into] = sorted;
-        Ok(SortedAdjacency { out, into, passes })
+        Ok(SortedAdjacency {
+            out,
+            into,
+            loops,
+            passes,
+        })
     }
 }
 
@@ -498,6 +550,7 @@ impl AdjacencyRuns {
         edge: EdgeId,
     ) -> Result<(), SortError> {
         let key = |node: NodeId| adjacency_key(node, ty, edge);
+        self.loops += u64::from(src == dst);
         self.out.push(&key(src), &dst.get().to_be_bytes())?;
         self.into.push(&key(dst), &src.get().to_be_bytes())
     }
@@ -542,10 +595,9 @@ pub(crate) struct SortedPairs {
 }
 
 impl PairSort {
-    /// Its writers are as large as those of the segments, which are done with.
     pub(crate) fn new(making: &Making<'_>, grant: &mut Grant) -> Result<Self, SortError> {
-        let bytes = making.bytes.segments;
-        making.sorter("pairs", PAIR_KEY, bytes, grant).map(Self)
+        let plan = pair_plan(making.writers, making.bytes);
+        making.sorter(plan, grant).map(Self)
     }
 
     /// The bytes the sort takes.
@@ -615,10 +667,8 @@ pub(crate) struct SortedEnds {
 
 impl EndSorts {
     pub(crate) fn new(making: &Making<'_>, grant: &mut Grant) -> Result<Self, SortError> {
-        let bytes = making.bytes.resolved;
-        making
-            .sorter("resolved", RESOLVED_RECORD, bytes, grant)
-            .map(Self)
+        let plan = resolved_plan(making.writers, making.bytes);
+        making.sorter(plan, grant).map(Self)
     }
 
     pub(crate) fn sinks(&self, making: &Making<'_>) -> Result<Vec<EndRuns>, SortError> {

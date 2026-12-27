@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::index::Index;
 use super::SortError;
@@ -23,6 +23,8 @@ type NewOutput = Box<dyn Fn(&Path) -> io::Result<Output> + Send + Sync>;
 /// still there.
 pub struct SortFolder {
     path: PathBuf,
+    /// Given the path if the folder cannot be removed.
+    left: Arc<OnceLock<PathBuf>>,
     next: AtomicU64,
     new_output: NewOutput,
 }
@@ -39,12 +41,25 @@ impl SortFolder {
         )
     }
 
+    /// Like [`SortFolder::create`], with `left` set to the path if the folder stays.
+    pub fn create_reporting(
+        path: &Path,
+        left: Arc<OnceLock<PathBuf>>,
+    ) -> Result<Arc<Self>, SortError> {
+        let mut folder = Self::create(path)?;
+        if let Some(folder) = Arc::get_mut(&mut folder) {
+            folder.left = left;
+        }
+        Ok(folder)
+    }
+
     pub(crate) fn with_output(path: &Path, new_output: NewOutput) -> Result<Arc<Self>, SortError> {
         // Absolute, so that a change of the working folder cannot turn a removal elsewhere.
         let path = std::path::absolute(path).map_err(|source| io_error(path, source))?;
         fs::create_dir(&path).map_err(|source| io_error(&path, source))?;
         Ok(Arc::new(Self {
             path,
+            left: Arc::default(),
             next: AtomicU64::new(0),
             new_output,
         }))
@@ -59,7 +74,12 @@ impl SortFolder {
 impl Drop for SortFolder {
     fn drop(&mut self) {
         // Fails, rightly, if something not ours is in it.
-        let _ = fs::remove_dir(&self.path);
+        match fs::remove_dir(&self.path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                let _ = self.left.set(self.path.clone());
+            }
+            _ => {}
+        }
     }
 }
 

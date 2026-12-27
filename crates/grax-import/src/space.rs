@@ -5,10 +5,12 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::join::CHUNK_KEY;
 use crate::join::ENTRY_BYTES;
 use crate::load::LoadError;
-use crate::runs::{ADJACENCY_RECORD_ON_DISK, PAIR_RECORD_ON_DISK};
-use crate::sort::{BLOCK_BYTES, MAX_FAN_IN};
+use crate::runs::{ADJACENCY_RECORD, ADJACENCY_RECORD_ON_DISK};
+use crate::runs::{PAIR_KEY, PAIR_RECORD_ON_DISK};
+use crate::sort::SortPlan;
 use crate::ImportStep;
 
 /// Assumed, until measured: table bytes for 100 bytes of rows, before the node tables show it,
@@ -46,6 +48,15 @@ struct Need {
     tables: u64,
 }
 
+/// What the adjacencies are written from.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Counts {
+    pub(crate) nodes: u64,
+    pub(crate) types: u64,
+    pub(crate) edges: u64,
+    pub(crate) loops: u64,
+}
+
 /// Where the import writes, and what it is told about the room there.
 pub(crate) struct Room<'a> {
     /// The folder of the database, and one that holds the folder of the sorts.
@@ -57,13 +68,11 @@ pub(crate) struct Room<'a> {
     pub(crate) required: bool,
 }
 
-/// The room for new sorts of `bytes` in all, the largest of `largest`, each written by writers
-/// of `writer` bytes: a sort of more runs than one merge reads is merged into a copy first.
-fn with_copy(bytes: u64, largest: u64, writer: usize) -> u64 {
-    let writer = writer.max(1) as u64;
-    let merged = (writer / BLOCK_BYTES as u64).clamp(2, MAX_FAN_IN as u64);
-    match largest / writer > merged {
-        true => bytes.saturating_add(largest),
+/// The new bytes of a sort of `bytes`, of `records` of `length`: one of more runs than one merge
+/// reads is merged into a copy before it is done.
+fn sorted(plan: &SortPlan, bytes: u64, records: u64, length: usize) -> u64 {
+    match plan.merges(records, length) {
+        true => bytes.saturating_mul(2),
         false => bytes,
     }
 }
@@ -86,10 +95,12 @@ fn of(percent: u64, raw: u64) -> u64 {
 }
 
 impl Room<'_> {
-    /// The ends of `edges` relationships are resolved.
-    pub(crate) fn joins(&self, edges: u64, writer: usize) -> Result<(), LoadError> {
-        let resolved = edges.saturating_mul(2 * ENTRY_BYTES as u64 + 1);
-        let sorts = with_copy(resolved, resolved, writer);
+    /// The ends of `edges` relationships are resolved, and sorted in records of `chunk` bytes.
+    pub(crate) fn joins(&self, edges: u64, chunk: usize, sort: &SortPlan) -> Result<(), LoadError> {
+        let ends = edges.saturating_mul(2 * ENTRY_BYTES as u64);
+        let resolved = ends.saturating_add(edges);
+        let records = ends.div_ceil(chunk.max(1) as u64);
+        let sorts = sorted(sort, resolved, records, CHUNK_KEY + chunk);
         self.check(ImportStep::Joins, Need { sorts, tables: 0 })
     }
 
@@ -106,34 +117,44 @@ impl Room<'_> {
         percent: u64,
         edges: u64,
         segments: u64,
-        writer: usize,
+        sorts: &[SortPlan; 2],
     ) -> Result<(), LoadError> {
-        // A sort of either way round.
-        let each = edges.saturating_mul(ADJACENCY_RECORD_ON_DISK);
-        let sorts = with_copy(each.saturating_mul(2), each, writer);
+        // A sort of either way round, and both may be merged at once.
+        let bytes = edges.saturating_mul(ADJACENCY_RECORD_ON_DISK);
+        let each = |sort| sorted(sort, bytes, edges, ADJACENCY_RECORD);
+        let sorts = sorts.iter().map(each).fold(0, u64::saturating_add);
         let tables = of(percent, segments);
         self.check(ImportStep::Edges, Need { sorts, tables })
     }
 
+    /// `loops` of the relationships go from a node to itself.
     pub(crate) fn adjacencies(
         &self,
         percent: u64,
-        edges: u64,
         adjacency: u64,
-        degrees: u64,
-        writer: usize,
+        Counts {
+            nodes,
+            types,
+            edges,
+            loops,
+        }: Counts,
+        sort: &SortPlan,
     ) -> Result<(), LoadError> {
-        let pairs = edges.saturating_mul(PAIR_RECORD_ON_DISK);
-        let sorts = with_copy(pairs, pairs, writer);
-        let degrees = degrees.min(edges.saturating_mul(2));
-        let raw = adjacency.saturating_add(degrees.saturating_mul(DEGREE_ROW));
+        let bytes = edges.saturating_mul(PAIR_RECORD_ON_DISK);
+        let sorts = sorted(sort, bytes, edges, PAIR_KEY);
+        // A node has at most a degree row for each type and way, and a row for each type it
+        // has a loop of.
+        let each_type = nodes.saturating_mul(types);
+        let degrees = each_type.saturating_mul(2).min(edges.saturating_mul(2));
+        let rows = degrees.saturating_add(each_type.min(loops));
+        let raw = adjacency.saturating_add(rows.saturating_mul(DEGREE_ROW));
         let tables = of(percent, raw);
         self.check(ImportStep::Adjacencies, Need { sorts, tables })
     }
 
     pub(crate) fn pairs(&self, percent: u64, pairs: u64) -> Result<(), LoadError> {
-        // Each is read into a row for either way round.
-        let tables = of(percent, pairs.saturating_mul(2));
+        // A row for each relationship.
+        let tables = of(percent, pairs);
         self.check(ImportStep::Pairs, Need { sorts: 0, tables })
     }
 
@@ -191,3 +212,6 @@ fn same_volume(one: &Path, other: &Path) -> bool {
 fn same_volume(_: &Path, _: &Path) -> bool {
     true
 }
+
+#[cfg(test)]
+mod tests;

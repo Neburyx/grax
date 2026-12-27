@@ -32,12 +32,20 @@
 mod error;
 mod fields;
 mod header;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the join of ids is not written yet")
+)]
+mod lowest;
+#[cfg_attr(not(test), expect(dead_code, reason = "the loader is not written yet"))]
+mod places;
 mod row;
 mod source;
 mod value;
 
 pub use error::{Error, Reason};
 pub use header::{GroupKind, Header, SpaceId, Spaces};
+pub use places::Place;
 pub use row::{NodeRow, Parser, RelationshipRow, Row, Rows};
 pub use source::{FileReader, Piece, Source};
 

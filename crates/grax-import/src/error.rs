@@ -2,6 +2,8 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::Place;
+
 /// A refusal, with the place it was found.
 #[derive(Debug)]
 pub struct Error {
@@ -90,6 +92,17 @@ pub enum Reason {
     IdTooLong,
     #[error("no relationship type")]
     NoType,
+    #[error("duplicate id `{id}`{}; first at {first}", in_space(.space))]
+    DuplicateId {
+        id: Box<str>,
+        space: Option<Box<str>>,
+        first: Place,
+    },
+    #[error("no node has the id `{id}`{}", in_space(.space))]
+    MissingNode {
+        id: Box<str>,
+        space: Option<Box<str>>,
+    },
     #[error("empty element")]
     EmptyElement,
     #[error("`{value}` is not {expected}")]
@@ -102,6 +115,11 @@ pub enum Reason {
         value: String,
         expected: &'static str,
     },
+}
+
+fn in_space(space: &Option<Box<str>>) -> String {
+    let space = space.as_ref();
+    space.map_or_else(String::new, |name| format!(" in ID space `{name}`"))
 }
 
 /// Text from a file, fit for a message.

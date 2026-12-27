@@ -448,6 +448,47 @@ fn resolve_seek_source<R: QueryReadProduct>(
     })
 }
 
+/// What execution will do for `source`, as far as the planner can tell.
+pub(crate) enum PlannedSeek {
+    Seek(Predicate),
+    /// Nothing can match.
+    Empty,
+    /// The label is scanned, the index not being able to hold the bounds.
+    Scan,
+}
+
+/// [`PlannedSeek`] under the parameter values the planner holds; `None` when a value is not known.
+pub(crate) fn planned_seek(
+    source: &SeekSource,
+    params: &HashMap<String, Value>,
+    selected: SelectedIndex,
+) -> Option<PlannedSeek> {
+    let SeekSource::Conjuncts(atoms) = source;
+    let known = atoms.iter().all(|atom| {
+        let (SeekAtom::Eq(value)
+        | SeekAtom::Prefix(value)
+        | SeekAtom::Lower { value, .. }
+        | SeekAtom::Upper { value, .. }) = atom;
+        match value {
+            ValueSource::Literal(_) => true,
+            ValueSource::Parameter(name) => params.contains_key(name),
+            ValueSource::Correlated(_) => false,
+        }
+    });
+    if !known {
+        return None;
+    }
+    let resolved = resolve_seek_source_with(source, params, &ParamCache::default(), |predicate| {
+        Ok(Some(prepare_selected_prop_seek(selected, predicate)))
+    })
+    .ok()?;
+    Some(match resolved {
+        ResolvedSeek::Prepared(_, asked) => PlannedSeek::Seek(asked),
+        ResolvedSeek::ProvablyEmpty => PlannedSeek::Empty,
+        ResolvedSeek::ScanFallback => PlannedSeek::Scan,
+    })
+}
+
 fn resolve_seek_source_with<F>(
     source: &SeekSource,
     params: &HashMap<String, Value>,

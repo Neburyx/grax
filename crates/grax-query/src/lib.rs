@@ -101,7 +101,8 @@ pub use physical::{
 };
 pub use prepare::{
     first_unbound_parameter, intern_names_matched_after_written, prepare_statement,
-    prepare_statement_with_product, prepare_write_statement, PrepareError, PreparedStatement,
+    prepare_statement_with_product, prepare_statement_with_values, prepare_write_statement,
+    prepare_write_statement_with_values, PrepareError, PreparedStatement,
 };
 pub use profile::{ProfileOutcome, ProfiledNode, ProfiledPlanDocument};
 pub use querylog::{log_query_panic, QueryLogCtx, QueryLogOpts};

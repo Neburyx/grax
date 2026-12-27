@@ -20,6 +20,7 @@ pub use prop::{
 
 use grax_core::{LabelId, PropKeyId, Value};
 use grax_storage::{Generation, IndexId};
+use std::collections::HashMap;
 use std::ops::Bound;
 
 /// Index-layer errors.
@@ -101,6 +102,18 @@ pub trait Index {
     /// its maintained distinct-value count; `Range`/`Prefix` (concrete or their corresponding
     /// value-free basis) use the total entry count. `None` remains a valid unavailable estimate.
     fn cardinality(&self, key: IndexKey, basis: EstimateBasis<'_>) -> Option<u64>;
+
+    /// The entries a seek for `predicate` would read, to choose between indexes. For `Eq` the
+    /// stored count of the value; otherwise the entries are counted, and the number is known only
+    /// when it is under `limit`. `None` when this is not known.
+    fn hits(&self, _key: IndexKey, _predicate: &Predicate, _limit: u64) -> Option<u64> {
+        None
+    }
+
+    /// The statement's parameter values, when the caller planning it holds them.
+    fn values(&self) -> Option<&HashMap<String, Value>> {
+        None
+    }
 
     /// The exact `Online` generation selected for `(label, prop)`, if one is planner-visible.
     fn selected_index(&self, key: IndexKey) -> Option<SelectedIndex>;

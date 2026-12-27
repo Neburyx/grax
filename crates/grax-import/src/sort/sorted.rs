@@ -29,6 +29,11 @@ impl Sorted {
         self.runs
     }
 
+    #[cfg(test)]
+    pub(super) fn spare_arenas(&self) -> Vec<usize> {
+        self.shared.spare_arenas()
+    }
+
     pub fn records(&self) -> u64 {
         self.runs.iter().map(Run::records).sum()
     }
@@ -49,22 +54,25 @@ impl Sorted {
             same
         });
         let total: u64 = keys.iter().map(|&(_, blocks)| blocks).sum();
-        // In 128 bits, as the products can leave 64.
-        let off = |passed: u64, cut: usize| {
-            (u128::from(passed) * ranges as u128).abs_diff(u128::from(total) * cut as u128)
-        };
         let mut cuts = Vec::new();
-        // A cut at `keys[at]` leaves `passed` blocks before it.
+        // A cut at `keys[at]` leaves `passed` blocks before it, and `done` before the last cut.
         let (mut at, mut passed) = (1, keys.first().map_or(0, |key| key.1));
-        for cut in 1..ranges {
+        let mut done = 0;
+        for left in (2..=ranges).rev() {
             if at >= keys.len() {
                 break;
             }
-            while at + 1 < keys.len() && off(passed + keys[at].1, cut) <= off(passed, cut) {
+            // How far a range up to `passed` is from its part of what is left. In 128 bits,
+            // as the product can leave 64.
+            let off = |passed: u64| {
+                (u128::from(passed - done) * left as u128).abs_diff(u128::from(total - done))
+            };
+            while at + 1 < keys.len() && off(passed + keys[at].1) <= off(passed) {
                 passed += keys[at].1;
                 at += 1;
             }
             cuts.push(keys[at].0.to_vec());
+            done = passed;
             passed += keys[at].1;
             at += 1;
         }
@@ -79,6 +87,6 @@ impl Sorted {
         if open >= self.shared.plan.writers {
             return Err(SortError::Plan("more ranges open than planned"));
         }
-        Merge::new(&self.runs, from, to, &self.shared.cancel, Some(slot))
+        Merge::new(&self.shared, &self.runs, from, to, Some(slot))
     }
 }

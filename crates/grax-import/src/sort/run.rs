@@ -1,5 +1,6 @@
 //! From records in any order to sorted runs.
 
+use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use grax_core::CancellationToken;
@@ -7,10 +8,14 @@ use grax_core::CancellationToken;
 use super::disk::{RunBuilder, BLOCK_HEADER, RECORD_HEADER};
 use super::{merge, Grant, Run, SortError, SortFolder, Sorted, Threads};
 
-/// Key prefix, offset, key length, payload length.
+/// Key prefix, offset, key length, payload length. The prefix is compared first; keys that
+/// share their first eight bytes are compared in the arena, which makes sorting them several
+/// times as dear.
 const ENTRY: usize = 16;
 /// Keeps offsets in 32 bits and the time one sort cannot be cancelled to seconds.
 const MAX_WRITER_BYTES: usize = 512 << 20;
+/// The block size to plan with: larger ones gain little and cost memory.
+pub const BLOCK_BYTES: usize = 128 << 10;
 /// The most runs one merge reads.
 const MAX_FAN_IN: usize = 512;
 /// Keeps the runs, and so what is held for each outside the budget, few.
@@ -90,8 +95,83 @@ pub(super) struct Shared {
     pub(super) plan: SortPlan,
     pub(super) cancel: CancellationToken,
     done: Mutex<Done>,
+    /// The buffers of finished writers, which the merges use in turn: memory that is freed
+    /// and asked for again may be taken twice from the system.
+    arenas: Pool,
+    blocks: Pool,
     /// Held as long as a writer or a reader can hold memory, so it is last.
     _grant: Grant,
+}
+
+type Pool = Mutex<Vec<Vec<u8>>>;
+
+/// A buffer of a pool, back in it when dropped. There are never more of a kind in use than
+/// writers, so no more than those are made.
+pub(super) struct Buffer<'a> {
+    bytes: Vec<u8>,
+    pool: &'a Pool,
+}
+
+/// A buffer of the pool, or a new one; [`give`] puts it back.
+fn take(pool: &Pool, bytes: usize) -> Vec<u8> {
+    let spare = pool.lock().unwrap_or_else(PoisonError::into_inner).pop();
+    spare.unwrap_or_else(|| vec![0; bytes])
+}
+
+fn give(pool: &Pool, bytes: Vec<u8>) {
+    pool.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(bytes);
+}
+
+impl Deref for Buffer<'_> {
+    type Target = Vec<u8>;
+
+    fn deref(&self) -> &Vec<u8> {
+        &self.bytes
+    }
+}
+
+impl DerefMut for Buffer<'_> {
+    fn deref_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.bytes
+    }
+}
+
+impl Drop for Buffer<'_> {
+    fn drop(&mut self) {
+        give(self.pool, std::mem::take(&mut self.bytes));
+    }
+}
+
+impl Shared {
+    fn arena_bytes(&self) -> usize {
+        self.plan.writer_bytes - self.plan.block_limit() - self.plan.index_bytes()
+    }
+
+    /// Room for a block of each run a merge reads.
+    pub(super) fn arena(&self) -> Buffer<'_> {
+        Buffer {
+            bytes: take(&self.arenas, self.arena_bytes()),
+            pool: &self.arenas,
+        }
+    }
+
+    /// Room for the block a writer or a merge writes.
+    pub(super) fn block(&self) -> Buffer<'_> {
+        Buffer {
+            bytes: take(&self.blocks, self.plan.block_limit()),
+            pool: &self.blocks,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn spare_arenas(&self) -> Vec<usize> {
+        let arenas = self.arenas.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut places: Vec<_> = arenas.iter().map(|arena| arena.as_ptr() as usize).collect();
+        places.sort_unstable();
+        places
+    }
 }
 
 #[derive(Default)]
@@ -125,6 +205,8 @@ impl Sorter {
             plan,
             cancel,
             done: Mutex::default(),
+            arenas: Pool::default(),
+            blocks: Pool::default(),
             _grant: grant,
         })))
     }
@@ -137,12 +219,14 @@ impl Sorter {
             return Err(SortError::Plan("more writers than planned"));
         }
         done.started += 1;
-        let arena = plan.writer_bytes - plan.block_limit() - plan.index_bytes();
+        // Kept by the writer, and given back to the pools when it finishes.
+        let arena = take(&self.0.arenas, self.0.arena_bytes());
+        let block = take(&self.0.blocks, plan.block_limit());
         Ok(RunWriter {
-            arena: vec![0; arena],
             data: 0,
-            entries: arena,
-            block: Vec::with_capacity(plan.block_limit()),
+            entries: arena.len(),
+            arena,
+            block,
             runs: Vec::new(),
             shared: Arc::clone(&self.0),
         })
@@ -257,9 +341,9 @@ impl RunWriter {
         self.write_run()?;
         // Cancelled during the last flush still means cancelled.
         self.check_cancel()?;
-        // Gone before the sort can be told that all writers are done.
-        self.arena = Vec::new();
-        self.block = Vec::new();
+        // In the pools before the sort can be told that all writers are done.
+        give(&self.shared.arenas, std::mem::take(&mut self.arena));
+        give(&self.shared.blocks, std::mem::take(&mut self.block));
         let mut done = self
             .shared
             .done

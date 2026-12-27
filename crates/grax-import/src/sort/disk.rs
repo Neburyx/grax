@@ -100,8 +100,11 @@ impl Run {
     }
 
     #[cfg(test)]
-    pub(crate) fn reader(&self) -> RunReader<'_> {
-        self.reader_from(None)
+    pub(crate) fn reader(&self) -> Alone<'_> {
+        Alone {
+            reader: self.reader_from(None),
+            block: vec![0; self.largest_block],
+        }
     }
 
     /// A reader that starts at or before the first record with the key `from`.
@@ -111,7 +114,7 @@ impl Run {
             run: self,
             offset,
             left: self.records - before,
-            block: Vec::with_capacity(self.largest_block),
+            filled: 0,
             at: 0,
             current: (0, 0, 0),
             failed: false,
@@ -203,8 +206,8 @@ impl<'a> RunBuilder<'a> {
         let key = usize::from(u16::from_le_bytes([first[0], first[1]]));
         let before = self.run.records - u64::from(self.in_block);
         let key = &first[RECORD_HEADER..RECORD_HEADER + key];
-        self.run.index.offer(self.blocks, self.offset, before, key);
-        while self.run.index.bytes() > self.index_bytes && self.run.index.thin() {}
+        let index = &mut self.run.index;
+        index.offer(self.blocks, self.offset, before, key, self.index_bytes);
         self.offset += self.block.len() as u64;
         self.blocks += 1;
         self.block.truncate(BLOCK_HEADER);
@@ -226,12 +229,14 @@ impl<'a> RunBuilder<'a> {
 /// A key and its payload, lent by a reader.
 pub type Lent<'a> = (&'a [u8], &'a [u8]);
 
-/// The records of a run in order. The file is open only while a block is read.
+/// The records of a run in order, read into a block of at least [`Run::read_bytes`] that the
+/// caller hands to every call. The file is open only while a block is read.
 pub struct RunReader<'a> {
     run: &'a Run,
     offset: u64,
     left: u64,
-    block: Vec<u8>,
+    /// The bytes of the block that hold records.
+    filled: usize,
     at: usize,
     /// Where the current record's key starts and ends, and where its payload ends.
     current: (usize, usize, usize),
@@ -240,41 +245,32 @@ pub struct RunReader<'a> {
 }
 
 impl RunReader<'_> {
-    #[cfg(test)]
-    pub(crate) fn next(&mut self) -> Result<Option<Lent<'_>>, SortError> {
-        Ok(if self.advance()? {
-            Some(self.current())
-        } else {
-            None
-        })
-    }
-
     /// The record the last `advance` went to, empty if it went to none.
-    pub(crate) fn current(&self) -> Lent<'_> {
+    pub(crate) fn current<'b>(&self, block: &'b [u8]) -> Lent<'b> {
         let (start, middle, end) = self.current;
-        (&self.block[start..middle], &self.block[middle..end])
+        (&block[start..middle], &block[middle..end])
     }
 
     /// Goes to the next record; false when there is none. After an error it only fails.
-    pub(crate) fn advance(&mut self) -> Result<bool, SortError> {
+    pub(crate) fn advance(&mut self, block: &mut [u8]) -> Result<bool, SortError> {
         // Nothing of the block is shown until a record of it has passed.
         self.current = (0, 0, 0);
         if self.failed {
             return Err(damaged(&self.run.path, "was not read after an error"));
         }
-        let advanced = self.step();
+        let advanced = self.step(block);
         self.failed = advanced.is_err();
         advanced
     }
 
-    fn step(&mut self) -> Result<bool, SortError> {
+    fn step(&mut self, block: &mut [u8]) -> Result<bool, SortError> {
         if self.left == 0 {
             return Ok(false);
         }
-        if self.at == self.block.len() {
-            self.read_block()?;
+        if self.at == self.filled {
+            self.read_block(block)?;
         }
-        let record = &self.block[self.at..];
+        let record = &block[self.at..self.filled];
         let lengths = record.first_chunk::<RECORD_HEADER>();
         let lengths = lengths.map(|&[a, b, c, d]| {
             let key = usize::from(u16::from_le_bytes([a, b]));
@@ -300,13 +296,13 @@ impl RunReader<'_> {
         let length = fs::metadata(path)
             .map_err(|source| io_error(path, source))?
             .len();
-        if self.at != self.block.len() || length != self.offset {
+        if self.at != self.filled || length != self.offset {
             return Err(damaged(path, "does not end with its last record"));
         }
         Ok(())
     }
 
-    fn read_block(&mut self) -> Result<(), SortError> {
+    fn read_block(&mut self, block: &mut [u8]) -> Result<(), SortError> {
         let path = &self.run.path;
         let short = |source: io::Error| match source.kind() {
             io::ErrorKind::UnexpectedEof => damaged(path, "is shorter than what was written"),
@@ -322,14 +318,34 @@ impl RunReader<'_> {
         if length == 0 || length + BLOCK_HEADER > self.run.largest_block {
             return Err(damaged(path, "holds a broken block length"));
         }
-        self.block.resize(length, 0);
-        file.read_exact(&mut self.block).map_err(short)?;
-        if checksum(self.run.number, self.offset, records, &self.block) != u64::from_le_bytes(sum) {
+        let body = &mut block[..length];
+        file.read_exact(body).map_err(short)?;
+        if checksum(self.run.number, self.offset, records, body) != u64::from_le_bytes(sum) {
             return Err(damaged(path, "does not match its checksum"));
         }
         self.offset += (BLOCK_HEADER + length) as u64;
+        self.filled = length;
         self.at = 0;
         Ok(())
+    }
+}
+
+/// A reader with a block of its own, for tests.
+#[cfg(test)]
+pub(crate) struct Alone<'a> {
+    reader: RunReader<'a>,
+    block: Vec<u8>,
+}
+
+#[cfg(test)]
+impl Alone<'_> {
+    pub(crate) fn next(&mut self) -> Result<Option<Lent<'_>>, SortError> {
+        let found = self.reader.advance(&mut self.block)?;
+        Ok(found.then(|| self.reader.current(&self.block)))
+    }
+
+    pub(crate) fn current(&self) -> Lent<'_> {
+        self.reader.current(&self.block)
     }
 }
 

@@ -8,7 +8,7 @@ use grax_core::CancellationToken;
 
 use super::disk::{RunBuilder, RunReader};
 use super::index::Index;
-use super::run::Shared;
+use super::run::{Buffer, Shared};
 use super::{Lent, Run, SortError, Threads};
 
 /// Records between two looks at the cancellation.
@@ -26,6 +26,9 @@ impl Drop for Slot<'_> {
 /// The records of some runs whose keys are in a range, in order.
 pub struct Merge<'a> {
     readers: Vec<RunReader<'a>>,
+    /// A block for each reader, in their order.
+    arena: Buffer<'a>,
+    block_bytes: usize,
     /// The readers that have a record, as a binary heap with the smallest first.
     heap: Vec<usize>,
     to: Option<Vec<u8>>,
@@ -33,36 +36,39 @@ pub struct Merge<'a> {
     lent: bool,
     count: u32,
     cancel: &'a CancellationToken,
-    /// After the readers, so that their memory is freed first.
+    /// After the arena, so that it is back before another merge may open.
     _slot: Option<Slot<'a>>,
 }
 
 impl<'a> Merge<'a> {
     /// The keys from `from` up to and without `to`; `None` leaves that end open.
     pub(super) fn new(
+        shared: &'a Shared,
         runs: &'a [Run],
         from: Option<&[u8]>,
         to: Option<&[u8]>,
-        cancel: &'a CancellationToken,
         slot: Option<Slot<'a>>,
     ) -> Result<Self, SortError> {
         let mut merge = Self {
             readers: Vec::with_capacity(runs.len()),
+            arena: shared.arena(),
+            block_bytes: shared.plan.block_limit(),
             heap: Vec::with_capacity(runs.len()),
             to: to.map(<[u8]>::to_vec),
             lent: false,
             count: 0,
-            cancel,
+            cancel: &shared.cancel,
             _slot: slot,
         };
         for run in runs {
             let mut reader = run.reader_from(from);
             let found = loop {
                 merge.tick()?;
-                if !reader.advance()? {
+                let block = merge.block(merge.readers.len());
+                if !reader.advance(block)? {
                     break false;
                 }
-                if from.is_none_or(|from| reader.current().0 >= from) {
+                if from.is_none_or(|from| reader.current(block).0 >= from) {
                     break true;
                 }
             };
@@ -82,7 +88,10 @@ impl<'a> Merge<'a> {
     pub fn next(&mut self) -> Result<Option<Lent<'_>>, SortError> {
         self.tick()?;
         if self.lent {
-            if !self.readers[self.heap[0]].advance()? {
+            let first = self.heap[0];
+            let start = first * self.block_bytes;
+            let block = &mut self.arena[start..start + self.block_bytes];
+            if !self.readers[first].advance(block)? {
                 self.heap.swap_remove(0);
             }
             self.sift_down(0);
@@ -91,13 +100,23 @@ impl<'a> Merge<'a> {
         let Some(&first) = self.heap.first() else {
             return Ok(None);
         };
-        let record = self.readers[first].current();
+        let record = self.record(first);
         if self.to.as_deref().is_some_and(|to| record.0 >= to) {
             self.heap.clear();
             return Ok(None);
         }
         self.lent = true;
-        Ok(Some(record))
+        Ok(Some(self.record(first)))
+    }
+
+    fn block(&mut self, reader: usize) -> &mut [u8] {
+        let start = reader * self.block_bytes;
+        &mut self.arena[start..start + self.block_bytes]
+    }
+
+    fn record(&self, reader: usize) -> Lent<'_> {
+        let block = &self.arena[reader * self.block_bytes..];
+        self.readers[reader].current(block)
     }
 
     fn tick(&mut self) -> Result<(), SortError> {
@@ -112,7 +131,7 @@ impl<'a> Merge<'a> {
         loop {
             let mut least = at;
             for child in [2 * at + 1, 2 * at + 2] {
-                let record = |i: usize| self.readers[self.heap[i]].current();
+                let record = |i: usize| self.record(self.heap[i]);
                 if child < self.heap.len() && record(child) < record(least) {
                     least = child;
                 }
@@ -204,7 +223,7 @@ fn merge_runs(shared: &Shared, mut runs: Vec<Run>) -> Result<Run, SortError> {
         .iter_mut()
         .map(|run| std::mem::replace(&mut run.index, Index::new()).bytes())
         .sum();
-    let mut block = Vec::with_capacity(plan.block_limit());
+    let mut block = shared.block();
     let mut output = RunBuilder::new(
         &shared.folder,
         plan.name,
@@ -212,7 +231,7 @@ fn merge_runs(shared: &Shared, mut runs: Vec<Run>) -> Result<Run, SortError> {
         plan.block_limit(),
         index_bytes,
     )?;
-    let mut merge = Merge::new(&runs, None, None, &shared.cancel, None)?;
+    let mut merge = Merge::new(shared, &runs, None, None, None)?;
     while let Some((key, payload)) = merge.next()? {
         output.push(key, payload)?;
     }

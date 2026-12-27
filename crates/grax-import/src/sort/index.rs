@@ -24,17 +24,31 @@ impl Index {
         }
     }
 
-    pub(crate) fn offer(&mut self, block: u64, offset: u64, before: u64, key: &[u8]) {
-        if !block.is_multiple_of(self.step) {
-            return;
-        }
-        // Grown by a quarter, not doubled: the share is counted in what is allocated.
-        if self.entries.len() == self.entries.capacity() {
-            self.entries.reserve_exact(self.entries.len() / 4 + 1);
-        }
-        if self.keys.capacity() - self.keys.len() < key.len() {
-            self.keys.reserve_exact(key.len().max(self.keys.len() / 4));
-        }
+    /// Notes the block, if it is one to note and the index then holds at most `limit` bytes,
+    /// thinned first if it must be. Nothing is allocated past the limit.
+    pub(crate) fn offer(&mut self, block: u64, offset: u64, before: u64, key: &[u8], limit: usize) {
+        let (entries, keys) = loop {
+            if !block.is_multiple_of(self.step) {
+                return;
+            }
+            // Grown by a quarter, not doubled: the share is counted in what is allocated.
+            let mut entries = self.entries.capacity();
+            if self.entries.len() == entries {
+                entries += entries / 4 + 1;
+            }
+            let mut keys = self.keys.capacity();
+            if keys - self.keys.len() < key.len() {
+                keys = self.keys.len() + key.len().max(self.keys.len() / 4);
+            }
+            if keys + entries * size_of::<Entry>() <= limit {
+                break (entries, keys);
+            }
+            if self.entries.len() < 2 || !self.thin() {
+                return;
+            }
+        };
+        self.entries.reserve_exact(entries - self.entries.len());
+        self.keys.reserve_exact(keys - self.keys.len());
         self.keys.extend_from_slice(key);
         self.entries.push(Entry {
             offset,

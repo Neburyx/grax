@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use grax_core::CancellationToken;
 
+use super::index::Index;
 use super::*;
 
 /// An empty place for one test's folders.
@@ -811,5 +812,75 @@ fn no_range_is_empty_where_a_cut_exists() {
             assert_eq!(sorted.boundaries(ranges), [b"b"], "{first} and {second}");
         }
     }
+    fs::remove_dir_all(place).unwrap();
+}
+
+#[test]
+fn merges_read_in_the_memory_the_writers_had() {
+    let place = place("memory");
+    let folder = SortFolder::create(&place.join("s")).unwrap();
+    let records: Vec<Record> = (0..3000).map(record).collect();
+    let cancel = CancellationToken::new();
+    // Three writers planned, and only two used: a third arena is made when first needed.
+    for writers in [3, 2] {
+        let grant = Budget::new(1 << 20).reserve(3072, &cancel).unwrap();
+        let sorter = Sorter::new(&folder, plan(3), grant, cancel.clone()).unwrap();
+        fill(&sorter, writers, &records);
+        let sorted = sorter.finish_on(&scoped).unwrap();
+        let after_passes = sorted.spare_arenas();
+        // A pass may run more threads than there were writers, up to the plan.
+        assert!((writers..=3).contains(&after_passes.len()));
+        let open: Vec<_> = (0..3).map(|_| sorted.range(None, None).unwrap()).collect();
+        assert!(sorted.spare_arenas().is_empty());
+        drop(open);
+        let after_ranges = sorted.spare_arenas();
+        assert_eq!(after_ranges.len(), 3);
+        assert!(after_passes
+            .iter()
+            .all(|arena| after_ranges.contains(arena)));
+        drop(sorted.range(None, None).unwrap());
+        assert_eq!(sorted.spare_arenas(), after_ranges);
+    }
+    fs::remove_dir_all(place).unwrap();
+}
+
+#[test]
+fn an_entry_that_does_not_fit_is_left_out_before_memory_is_taken() {
+    let mut index = Index::new();
+    for block in 0..4 {
+        index.offer(block, block, block, &[block as u8; 40 << 10], 64 << 10);
+        assert!(index.bytes() <= 64 << 10, "{} bytes", index.bytes());
+    }
+    let kept: Vec<_> = index.keys().map(|(key, _)| key[0]).collect();
+    assert_eq!(kept, [0]);
+}
+
+#[test]
+fn each_cut_shares_out_what_the_ones_before_left() {
+    let place = place("shares");
+    let folder = SortFolder::create(&place.join("s")).unwrap();
+    let plan = SortPlan {
+        writer_bytes: 64 << 10,
+        block_bytes: 120,
+        // Four ranges are read at once.
+        ..plan(4)
+    };
+    let cancel = CancellationToken::new();
+    let grant = Budget::new(256 << 10).reserve(256 << 10, &cancel).unwrap();
+    let sorter = Sorter::new(&folder, plan, grant, cancel).unwrap();
+    // One record a block: one key 60 times, then 40 others.
+    let records: Vec<Record> = (0..100)
+        .map(|i| {
+            let key = if i < 60 { "a".into() } else { format!("b{i}") };
+            (key.into_bytes(), vec![0; 90])
+        })
+        .collect();
+    fill(&sorter, 1, &records);
+    let sorted = sorter.finish().unwrap();
+    let sizes: Vec<_> = ranges(&sorted, &sorted.boundaries(4))
+        .iter()
+        .map(Vec::len)
+        .collect();
+    assert_eq!(sizes, [60, 13, 14, 13]);
     fs::remove_dir_all(place).unwrap();
 }

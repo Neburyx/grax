@@ -24,6 +24,7 @@ use super::{
     quiesce::{await_quiescence, EngineWork, Rule},
     read_phase::{self, Planned},
     reads,
+    record::named,
     record::{Figure, PhaseRecord, Record, RunMode},
     Outcome,
 };
@@ -441,6 +442,7 @@ pub struct Ran<'a> {
 /// engine's kind, or whose baseline or hash is not one.
 pub fn check(details: &Details, ran: &Ran<'_>) -> Result<(), String> {
     let engine = ran.engine;
+    named(engine)?;
     let rocksdb = engine == "rocksdb";
     let report = &details.report;
     if !is_sha256(&report.side_sha256) {
@@ -1034,6 +1036,21 @@ mod tests {
         series.boundary("reads", &database, &host_answers).unwrap();
         let side = scratch.0.join("side");
         let report = finish(&side, reads_witness()).unwrap();
+        let details = Details {
+            asked: Scenario::LargestReads { seed: 1, count: 1 },
+            report: finish(&side, reads_witness()).unwrap(),
+        };
+        let ran = Ran {
+            engine: "other",
+            measuring: false,
+            base: Seen {
+                commit_seq: 0,
+                edges: 0,
+            },
+            end: 0,
+            largest: ("out-8", 8),
+        };
+        assert_eq!(check(&details, &ran).unwrap_err(), "no engine of that name");
         let other = Command::new("sha256sum").arg(&side).output().unwrap();
         assert!(other.status.success());
         let other = String::from_utf8(other.stdout).unwrap();

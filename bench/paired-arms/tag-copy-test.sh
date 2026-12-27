@@ -36,21 +36,32 @@ printed() { # name
 }
 # The driver's sources, listed here and not read from the script.
 sources=("$bench"/graxbench/src/bin/paired-driver.rs
+    "$bench"/graxbench/src/paired/{chain,chain_input}.rs
     "$bench"/graxbench/src/paired/{mod,compaction,denominators,disk,drive,engine_log}.rs
     "$bench"/graxbench/src/paired/{engine_records,gate,identity,latency,lookup,memory,mix}.rs
     "$bench"/graxbench/src/paired/{observe,parity,quiesce,record,settings}.rs
     "$bench"/graxbench/src/paired/second/{mod,expected,interval}.rs
-    "$bench"/graxbench/src/paired/{fixture,fixture_store,reads,memory_series,scenario}.rs
+    "$bench"/graxbench/src/paired/{space,fixture,fixture_store,reads,memory_series,scenario}.rs
     "$bench"/graxbench/src/paired/{read_phase,prepared,fixture_run,prefix}.rs
     "$bench"/frozen-replay/{mapping,projection}.rs)
 source_hash=$(digest "${sources[@]}") || exit 1
 
 bash "$script" "$tree" >"$work/out" 2>"$work/err"
-check "a tree that is not there is made" test $? -eq 0 || tail -n 3 "$work/err"
+made=$?
+check "a tree that is not there is made" test "$made" -eq 0
+# The checks after this one say little when it failed; why it did is here.
+[[ $made -eq 0 ]] || { echo "tag-copy.sh ended with $made:" && tail -n 20 "$work/err"; }
 tagged=$(git -C "$arms" for-each-ref --format='%(*objectname)' refs/tags/redb-final)
 check "at the commit the tag names" test "$(git -C "$tree" rev-parse HEAD)" = "$tagged"
-check "with nothing changed outside the harness and the lock" test -z \
-    "$(git -C "$tree" status --porcelain --untracked-files=all -- . ':!bench' ':!Cargo.lock')"
+change=$arms/survivor_tag.patch
+changed=$(git -C "$tree" status --porcelain --untracked-files=all -- . ':!bench' ':!Cargo.lock')
+check "with nothing changed outside the harness and the lock but what the patch names" test \
+    "$(awk '{ print $2 }' <<<"$changed")" = "$(awk '$1 == "+++" && $2 !~ /^b\/bench\// { print substr($2, 3) }' "$change" | sort)"
+check "and those changed as the patch has them" \
+    patch -d "$tree" -p1 -R -f -s --dry-run -i "$change"
+check "the patch's hash" test "$(printed tag-patch)" = "$("${hash[@]}" <"$change" | cut -d' ' -f1)"
+check "the call that skips edge ids, as this tree has it" \
+    cmp "$arms/survivor_arm.rs" "$tree/bench/paired-arms/survivor_arm.rs"
 check "its lock holds the workload" grep -q 'name = "rocksdb-spike-workload"' "$tree/Cargo.lock"
 check "the lock's hash" test "$(printed lock)" = "$("${hash[@]}" "$tree/Cargo.lock" | cut -d' ' -f1)"
 check "the adapters' hash" test "$(printed adapters)" = \

@@ -981,6 +981,7 @@ mod tests {
             settings: Requested::defaults(32 << 20),
             input: Source::Fixture(fixture_input()),
             phases,
+            chain: None,
         }
     }
 

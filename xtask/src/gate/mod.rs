@@ -72,6 +72,8 @@ pub enum Action {
     Clippy(Leg),
     /// One nextest leg.
     Runtime(RuntimeLeg),
+    /// The product packages resolve no `edge-id-skip`, then its own test runs.
+    EdgeIdSkip,
     /// `cargo test --doc`, one library package per invocation.
     Doctests,
     /// The Python tests, one `python3` per file.
@@ -127,6 +129,7 @@ pub fn stages(release: bool) -> Vec<Stage> {
         clippy("clippy-bench", Leg::Bench),
         clippy("clippy-bench-unit", Leg::BenchUnit),
         clippy("clippy-control-test", Leg::ControlTest),
+        clippy("clippy-edge-id-skip", Leg::EdgeIdSkip),
         Stage {
             name: "feature-policy",
             action: Action::FeaturePolicy,
@@ -187,6 +190,10 @@ pub fn stages(release: bool) -> Vec<Stage> {
                 "--test",
                 "statement_height",
             ]),
+        },
+        Stage {
+            name: "runtime-edge-id-skip",
+            action: Action::EdgeIdSkip,
         },
         Stage {
             name: "doctests",
@@ -398,6 +405,33 @@ fn control_test_selection(selection: &Selection) -> Result<(), String> {
     Ok(())
 }
 
+/// Stops at the first failure.
+fn edge_id_skip(stage: &str, counted: &mut counts::Counts) -> bool {
+    let absent = crate::feature_policy::edge_id_skip_violations();
+    for violation in &absent {
+        eprintln!("gate: {violation}");
+    }
+    // Two of the runs are of one package, so the counts are summed before they are recorded.
+    let mut tests = std::collections::BTreeMap::new();
+    let passed = absent.is_empty()
+        && runtime::edge_id_skip_runs().iter().all(|args| {
+            let mut cargo = cargo();
+            cargo.args(args);
+            succeeds(cargo, &format!("cargo {}", args.join(" ")))
+                && reported(listing(&runtime::listing_of(args)).map(|listing| {
+                    for (package, count) in counts::listed(&listing) {
+                        *tests.entry(package).or_insert(0) += count;
+                    }
+                }))
+        });
+    if passed {
+        for (package, count) in tests {
+            counts::add(counted, stage, &package, count);
+        }
+    }
+    passed
+}
+
 /// Runs `command` to completion with inherited output; a spawn failure is reported and fails.
 fn succeeds(mut command: Command, shown: &str) -> bool {
     match command.status() {
@@ -604,6 +638,7 @@ impl Runner for SystemRunner {
             Action::ProductionBinary => crate::production_binary::run(),
             Action::WireCorpusClean => reported(corpus_is_clean(&workspace_root(), CORPUS_DIR)),
             Action::Runtime(leg) => runtime_leg(*leg, stage.name, &mut self.counted),
+            Action::EdgeIdSkip => edge_id_skip(stage.name, &mut self.counted),
             Action::Doctests => reported(doctests(stage.name, &mut self.counted)),
             Action::PythonTests => {
                 reported(python::run("python3", &workspace_root()).map(|files| {
@@ -761,6 +796,7 @@ mod tests {
                 "clippy-bench",
                 "clippy-bench-unit",
                 "clippy-control-test",
+                "clippy-edge-id-skip",
                 "feature-policy",
                 "wire-contract",
                 "wire-corpus-clean",
@@ -771,6 +807,7 @@ mod tests {
                 "runtime-query",
                 "runtime-control-test",
                 "release-statement-height",
+                "runtime-edge-id-skip",
                 "doctests",
                 "python-tests",
                 "coverage",

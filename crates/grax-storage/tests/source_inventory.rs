@@ -1,7 +1,7 @@
 //! What this crate's production sources are, checked from their syntax.
 //!
 //! - Every `.rs` file under `src/` is in the module graph of the production build (no `cfg(test)`,
-//!   no `fault-injection`), or is named in [`TEST_ONLY`] with its route and reason.
+//!   no `fault-injection`, no `edge-id-skip`), or is named in [`TEST_ONLY`] with its route and reason.
 //! - Every bang macro in every production file is on [`MACROS`], gated items and inline test modules
 //!   included.
 //!
@@ -18,13 +18,20 @@ use syn::buffer::{Cursor, TokenBuffer};
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
 
-/// How a file that is not in the production build is compiled.
+/// How a file that is not in the production build is compiled: which builds that are no unit-test
+/// build compile it, by the features they turn on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Route {
-    /// Only in the crate's unit-test build.
+    /// Only in unit-test builds.
     CfgTest,
-    /// In the unit-test build and in builds with the `fault-injection` feature.
+    /// Also in builds with the `fault-injection` feature.
     FaultInjection,
+    /// Also in builds with the `edge-id-skip` feature, which a benchmark turns on.
+    EdgeIdSkip,
+    /// Also in builds with either of the two features.
+    EitherFeature,
+    /// Also in builds with both features, and with neither alone.
+    BothFeatures,
 }
 
 /// A new or changed entry needs review: it says that a file takes no part in the product.
@@ -183,20 +190,32 @@ const MACROS: &[&str] = &[
 struct Build {
     test: bool,
     fault_injection: bool,
+    /// A feature for tests only: no product build turns it on.
+    edge_id_skip: bool,
 }
 
-const PRODUCTION: Build = Build {
-    test: false,
-    fault_injection: false,
-};
-const FAULT_INJECTION: Build = Build {
-    test: false,
-    fault_injection: true,
-};
-const TEST: Build = Build {
-    test: true,
-    fault_injection: true,
-};
+const fn build(test: bool, fault_injection: bool, edge_id_skip: bool) -> Build {
+    Build {
+        test,
+        fault_injection,
+        edge_id_skip,
+    }
+}
+
+const PRODUCTION: Build = build(false, false, false);
+/// The other builds that are no unit-test build: each feature alone, then both.
+const WITH_FEATURES: [Build; 3] = [
+    build(false, true, false),
+    build(false, false, true),
+    build(false, true, true),
+];
+/// Unit-test builds, with every combination of the features.
+const UNIT_TEST: [Build; 4] = [
+    build(true, false, false),
+    build(true, true, false),
+    build(true, false, true),
+    build(true, true, true),
+];
 
 /// The value of a `cfg` predicate in `build`; `None` for what depends on the platform.
 fn evaluate(predicate: &syn::Meta, build: Build) -> Option<bool> {
@@ -209,6 +228,7 @@ fn evaluate(predicate: &syn::Meta, build: Build) -> Option<bool> {
             }) => match name.value().as_str() {
                 "default" => true,
                 "fault-injection" => build.fault_injection,
+                "edge-id-skip" => build.edge_id_skip,
                 _ => false,
             },
             _ => false,
@@ -278,7 +298,7 @@ fn unknown(predicate: &syn::Meta, found: &mut Vec<String>) {
                 }) => name.value(),
                 _ => String::new(),
             };
-            if name != "default" && name != "fault-injection" {
+            if !["default", "fault-injection", "edge-id-skip"].contains(&name.as_str()) {
                 found.push(format!("has unknown feature `{name}`"));
             }
         }
@@ -497,21 +517,36 @@ fn rs_files(src: &Path, dir: &Path, out: &mut BTreeSet<String>) {
 /// Every breach of the two rules in the sources under `src`.
 fn violations(src: &Path, test_only: &[TestOnly], macros: &[&str]) -> Vec<String> {
     let (production, mut found) = module_graph(src, PRODUCTION);
-    let (fault_injection, refused) = module_graph(src, FAULT_INJECTION);
-    found.extend(refused);
-    let (test, refused) = module_graph(src, TEST);
-    found.extend(refused);
+    let mut reached = |build| {
+        let (files, refused) = module_graph(src, build);
+        found.extend(refused);
+        files
+    };
+    let with_features = WITH_FEATURES.map(&mut reached);
+    let unit_test = UNIT_TEST.map(&mut reached);
     let mut on_disk = BTreeSet::new();
     rs_files(src, src, &mut on_disk);
 
     for file in on_disk.difference(&production) {
-        let route = if fault_injection.contains(file) {
-            Route::FaultInjection
-        } else if test.contains(file) {
-            Route::CfgTest
-        } else {
-            found.insert(format!("{file}: no build compiles it"));
-            continue;
+        let compiled_with = with_features.each_ref().map(|files| files.contains(file));
+        let route = match compiled_with {
+            [true, false, true] => Route::FaultInjection,
+            [false, true, true] => Route::EdgeIdSkip,
+            [true, true, true] => Route::EitherFeature,
+            [false, false, true] => Route::BothFeatures,
+            [false, false, false] if unit_test.iter().any(|files| files.contains(file)) => {
+                Route::CfgTest
+            }
+            [false, false, false] => {
+                found.insert(format!("{file}: no build compiles it"));
+                continue;
+            }
+            _ => {
+                found.insert(format!(
+                    "{file}: compiled by features that no route describes"
+                ));
+                continue;
+            }
         };
         match test_only.iter().find(|entry| entry.0 == file) {
             None => found.insert(format!(
@@ -653,6 +688,7 @@ fn a_production_file_behind_a_test_route_fails() {
         "#[cfg(all(test, unix))]",
         "#![cfg(test)]",
         "#[cfg(feature = \"fault-injection\")]",
+        "#[cfg(feature = \"edge-id-skip\")]",
     ] {
         let tree = Planted::new();
         if gate.starts_with("#!") {
@@ -668,6 +704,65 @@ fn a_production_file_behind_a_test_route_fails() {
             "{gate}"
         );
     }
+}
+
+#[test]
+fn a_file_that_the_feature_alone_compiles_is_not_listed_as_unit_test_only() {
+    for gate in [
+        "#[cfg(feature = \"edge-id-skip\")]",
+        "#[cfg(any(test, feature = \"edge-id-skip\"))]",
+    ] {
+        let tree = Planted::new();
+        tree.append("lib.rs", &format!("{gate}\nmod moved;\n"));
+        tree.write("moved.rs", "");
+        let mut listed = PLANTED_TEST_ONLY.to_vec();
+        listed.push(("moved.rs", Route::CfgTest, "planted"));
+        assert_eq!(
+            tree.violations(&listed),
+            ["moved.rs: listed as CfgTest, compiled as EdgeIdSkip"],
+            "{gate}"
+        );
+        listed.pop();
+        listed.push(("moved.rs", Route::EdgeIdSkip, "planted"));
+        assert!(tree.violations(&listed).is_empty(), "{gate}");
+    }
+}
+
+#[test]
+fn a_file_is_listed_by_every_combination_of_features_that_compiles_it() {
+    let fault = "feature = \"fault-injection\"";
+    let skip = "feature = \"edge-id-skip\"";
+    for (predicate, route) in [
+        (format!("all(test, not({skip}))"), Route::CfgTest),
+        (format!("all(test, not({fault}), {skip})"), Route::CfgTest),
+        (format!("any({fault}, {skip})"), Route::EitherFeature),
+        (format!("all({fault}, {skip})"), Route::BothFeatures),
+    ] {
+        let tree = Planted::new();
+        tree.append("lib.rs", &format!("#[cfg({predicate})]\nmod moved;\n"));
+        tree.write("moved.rs", "");
+        let mut listed = PLANTED_TEST_ONLY.to_vec();
+        listed.push(("moved.rs", route, "planted"));
+        let found = tree.violations(&listed);
+        assert!(found.is_empty(), "{predicate}: {found:#?}");
+        listed.pop();
+        listed.push(("moved.rs", Route::FaultInjection, "planted"));
+        assert_eq!(
+            tree.violations(&listed),
+            [format!(
+                "moved.rs: listed as FaultInjection, compiled as {route:?}"
+            )],
+            "{predicate}"
+        );
+    }
+    let tree = Planted::new();
+    let predicate = format!("all({fault}, not({skip}))");
+    tree.append("lib.rs", &format!("#[cfg({predicate})]\nmod moved;\n"));
+    tree.write("moved.rs", "");
+    assert_eq!(
+        tree.violations(PLANTED_TEST_ONLY),
+        ["moved.rs: compiled by features that no route describes"]
+    );
 }
 
 #[test]

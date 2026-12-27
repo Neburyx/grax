@@ -13,6 +13,8 @@ description = "Grax storage seams: Catalog/Storage traits, ReadView, WriteGate."
 # non-default feature is the real gate; grax-storage's own `[dev-dependencies]` self-reference below
 # turns it on for this crate's own integration tests under any `--workspace` build.
 fault-injection = []
+# Test-only: the call that leaves gaps in the edge ids. No default or product build turns it on.
+edge-id-skip = []
 # Empty, and kept so that `xtask feature-policy` can pin what this crate resolves.
 default = []
 

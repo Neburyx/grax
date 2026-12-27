@@ -863,6 +863,47 @@ pub fn storage_feature_violations() -> Vec<Violation> {
     }
 }
 
+/// The test-only feature of `grax-storage` that leaves gaps in the edge ids.
+const SKIP_FEATURE: &str = "edge-id-skip";
+
+/// The ordinary builds of the workspace, of each package that ships and of the benchmark harness.
+#[rustfmt::skip]
+pub const EDGE_ID_SKIP_QUERIES: [RootedQuery; 5] = [
+    RootedQuery { label: "workspace-normal", root: STORAGE, read: Read::RootFeatures,
+        args: &["--workspace", "-e", "normal,features", "--target", "all", "-i", STORAGE] },
+    RootedQuery { label: "grax-normal", root: STORAGE, read: Read::RootFeatures,
+        args: &["-p", "grax", "-e", "normal,features", "--target", "all", "-i", STORAGE] },
+    RootedQuery { label: "grax-server-normal", root: STORAGE, read: Read::RootFeatures,
+        args: &["-p", "grax-server", "-e", "normal,features", "--target", "all", "-i", STORAGE] },
+    RootedQuery { label: "grax-cli-normal", root: STORAGE, read: Read::RootFeatures,
+        args: &["-p", "grax-cli", "-e", "normal,features", "--target", "all", "-i", STORAGE] },
+    RootedQuery { label: "graxbench-normal", root: STORAGE, read: Read::RootFeatures,
+        args: &["-p", "graxbench", "-e", "normal,features", "--target", "all", "-i", STORAGE] },
+];
+
+/// None of [`EDGE_ID_SKIP_QUERIES`] resolves the feature. A build that takes `grax-storage` without
+/// defaults resolves nothing there, and a query that does not reach it fails before this rule.
+pub fn check_edge_id_skip(facts: &Facts) -> Vec<Violation> {
+    let mut violations = Vec::new();
+    for query in &EDGE_ID_SKIP_QUERIES {
+        if names_with_label(facts, query.label).any(|feature| feature == SKIP_FEATURE) {
+            violations.push(Violation(format!(
+                "{STORAGE} feature {SKIP_FEATURE} is enabled in an ordinary build ({})",
+                query.label
+            )));
+        }
+    }
+    violations
+}
+
+/// [`check_edge_id_skip`] over live evidence.
+pub fn edge_id_skip_violations() -> Vec<Violation> {
+    match live_facts(&EDGE_ID_SKIP_QUERIES, keep_all) {
+        Ok(facts) => check_edge_id_skip(&facts),
+        Err(errors) => errors,
+    }
+}
+
 const ROCKSDB: &str = "rocksdb";
 
 /// The only version requirement the RocksDB dependency may declare.
@@ -2066,6 +2107,57 @@ mod tests {
     #[test]
     fn a_correct_storage_resolution_passes() {
         assert_eq!(check_storage_features(&storage_feature_facts()), Vec::new());
+    }
+
+    #[test]
+    fn an_ordinary_build_that_resolves_the_edge_id_skip_is_rejected() {
+        assert_eq!(edge_id_skip_violations(), Vec::new());
+        for query in &EDGE_ID_SKIP_QUERIES {
+            let label = query.label;
+            let leaked = with_extra(Facts::new(), label, "edge-id-skip");
+            assert_eq!(
+                check_edge_id_skip(&leaked),
+                vec![Violation(format!(
+                    "grax-storage feature edge-id-skip is enabled in an ordinary build ({label})"
+                ))]
+            );
+        }
+    }
+
+    #[test]
+    fn the_edge_id_skip_queries_are_pinned_and_read_a_tree_that_enables_it() {
+        let line = |package: &str| {
+            format!(
+                "tree --locked --prefix depth --color never {package} -e normal,features \
+                 --target all -i grax-storage"
+            )
+        };
+        assert_eq!(
+            EDGE_ID_SKIP_QUERIES.map(|query| query.command_args().join(" ")),
+            [
+                line("--workspace"),
+                line("-p grax"),
+                line("-p grax-server"),
+                line("-p grax-cli"),
+                line("-p graxbench"),
+            ]
+        );
+        // What `cargo tree` prints for a build that turns the feature on.
+        let tree = "0grax-storage v0.1.0 (/w/crates/grax-storage)\n\
+                    1grax-storage feature \"edge-id-skip\"\n\
+                    2graxbench v0.0.0 (/w/bench/graxbench)\n\
+                    1grax v0.1.0 (/w/crates/grax)\n";
+        let nodes = parse_feature_tree(tree).expect("parses");
+        for query in &EDGE_ID_SKIP_QUERIES {
+            let facts = query_facts(&nodes, query, |_| true).expect("reads");
+            assert_eq!(
+                check_edge_id_skip(&facts),
+                vec![Violation(format!(
+                    "grax-storage feature edge-id-skip is enabled in an ordinary build ({})",
+                    query.label
+                ))]
+            );
+        }
     }
 
     #[test]

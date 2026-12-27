@@ -9,7 +9,7 @@ use super::{
     gate::Run,
     identity::sha256_hex,
     prefix,
-    record::{BaseCheck, Record},
+    record::{named, BaseCheck, Record},
     second::{Base, Edge, Property, Stream, RELATION_TYPES},
     Outcome,
 };
@@ -235,6 +235,7 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
 /// A read-back program's text, whole and unaltered, of a store of `arm`: its families in order,
 /// each with the count and digest the rows give.
 pub(super) fn read(text: &str, arm: &str) -> Outcome<Store> {
+    named(arm)?;
     let families = &FAMILIES[..FAMILIES.len() - usize::from(arm == "redb")];
     let mut lines = text
         .strip_suffix('\n')
@@ -562,6 +563,9 @@ mod tests {
             assert!(read(&altered, "rocksdb").is_err(), "{altered}");
         }
         assert!(read(&text, "redb").is_err());
+        let text = render(&some_arm("rocksdb"), "other");
+        let refused = read(&text, "other").unwrap_err().to_string();
+        assert_eq!(refused, "no engine of that name");
     }
 
     #[test]

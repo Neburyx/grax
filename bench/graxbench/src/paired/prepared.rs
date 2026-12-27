@@ -29,7 +29,7 @@ mod prepared_arm;
 const PIECE: usize = 1 << 20;
 
 /// How many calls of `maintain` a preparation may take to reach a fixed point.
-const CALLS: usize = 4;
+pub(super) const CALLS: usize = 4;
 
 /// What one call of `maintain` reported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,7 +134,7 @@ fn prepare_with(
 }
 
 /// Calls `maintain` until it reports a fixed point.
-fn maintain(database: &mut Database) -> Outcome<Vec<Maintained>> {
+pub(super) fn maintain(database: &mut Database) -> Outcome<Vec<Maintained>> {
     until_fixed(&mut || {
         Ok(match database.maintain()? {
             MaintenanceOutcome::WorkPerformed => Maintained::WorkPerformed,

@@ -15,11 +15,12 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-use grax_core::{EdgeId, NodeId, PropKeyId, PropMap, RelTypeId, Value};
+use grax_core::{NodeId, PropKeyId, PropMap, RelTypeId, Value};
 use grax_storage::Database;
 use serde::{Deserialize, Serialize};
 
 use super::{
+    chain_input::{self, Selection},
     compaction, disk, engine_log, engine_records,
     fixture::Order,
     fixture_run::{self, Admitted, FixtureInput},
@@ -46,8 +47,8 @@ use super::{
     },
     scenario::{self, Scenario, Witness},
     second::{
-        Base, Edge, Grouping, Interval, Loaded, Payload, Property, State, StateBuilder, Stream,
-        HOLDOUT, RELATION_TYPES, TUNING,
+        Base, Edge, Grouping, Interval, Loaded, Payload, Property, State, Stream, HOLDOUT,
+        RELATION_TYPES, TUNING,
     },
     settings::Requested,
     Outcome,
@@ -105,7 +106,7 @@ impl From<Input> for Source {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Input {
-    /// `tuning`, `holdout` or `remapped-prefix-300`.
+    /// `tuning`, `holdout`, `remapped-prefix-300` or `frozen`.
     pub profile: String,
     pub payload: Payload,
     /// The length of the stream.
@@ -135,6 +136,9 @@ impl Input {
         if self.is_prefix() {
             return prefix::stream(self);
         }
+        if self.profile == prefix::FROZEN {
+            return prefix::frozen(self);
+        }
         let profile = [TUNING, HOLDOUT]
             .into_iter()
             .find(|profile| profile.name == self.profile)
@@ -142,7 +146,7 @@ impl Input {
         Ok(Stream::new(profile, self.edges, self.payload)?)
     }
 
-    fn loaded(&self, stream: &Stream) -> Outcome<Loaded> {
+    pub(super) fn loaded(&self, stream: &Stream) -> Outcome<Loaded> {
         let grouping = Grouping {
             nodes_per_commit: self.nodes_per_commit,
             edges_per_commit: self.edges_per_commit,
@@ -349,7 +353,7 @@ pub(super) fn expect_from(
 }
 
 /// Interns every name the stream uses and checks that the ids are the ones this driver assumes.
-fn intern_names(database: &Database) -> Outcome<()> {
+pub(super) fn intern_names(database: &Database) -> Outcome<()> {
     let write = database.begin_write()?;
     for relation in 0..RELATION_TYPES {
         let id = write.intern_reltype(&format!("relation-{relation}"))?;
@@ -384,7 +388,10 @@ fn properties(edge: &Edge) -> Outcome<PropMap> {
 }
 
 /// The edges of `ids` of the stream, as they are handed to the store.
-fn rows(stream: &Stream, ids: Range<u64>) -> Outcome<Vec<(NodeId, NodeId, RelTypeId, PropMap)>> {
+pub(super) fn rows(
+    stream: &Stream,
+    ids: Range<u64>,
+) -> Outcome<Vec<(NodeId, NodeId, RelTypeId, PropMap)>> {
     ids.filter_map(|id| stream.edge(id))
         .map(|edge| {
             Ok((
@@ -401,7 +408,7 @@ fn rows(stream: &Stream, ids: Range<u64>) -> Outcome<Vec<(NodeId, NodeId, RelTyp
 /// edge the store created and how many it created. With a clock, the commit's time goes into the
 /// histogram: from before the write transaction begins to the return of its commit, the edges
 /// prepared before it. The engines do their work at different points within that.
-fn commit(
+pub(super) fn commit(
     database: &Database,
     edges: Vec<(NodeId, NodeId, RelTypeId, PropMap)>,
     write_path: WritePath,
@@ -448,11 +455,11 @@ fn commit(
     })
 }
 
-struct Committed {
+pub(super) struct Committed {
     sequence: u64,
     /// The first edge it created, and how many.
-    first: u64,
-    count: u64,
+    pub(super) first: u64,
+    pub(super) count: u64,
     /// The clock before it began and after it returned, when timed.
     span: Option<(Duration, Duration)>,
 }
@@ -659,63 +666,11 @@ fn fill_prefix(path: &Path, settings: &Requested, input: &Input) -> Outcome<Data
     Ok(database)
 }
 
-/// What the store holds, read back row by row. A node with a label or a property is refused.
+/// What a store with no deleted edge holds, read back row by row. A node with a label or a
+/// property is refused.
 fn observe_state(database: &Database, nodes: u64) -> Outcome<State> {
-    if database.node_count()? != nodes {
-        return Err("the store does not hold the stream's nodes".into());
-    }
-    let mut state = StateBuilder::new(nodes);
-    let edges = database.edge_count()?;
-    for id in 0..edges {
-        let edge = database
-            .edge(EdgeId(id))?
-            .ok_or_else(|| format!("edge {id} is missing"))?;
-        let properties = edge
-            .props
-            .into_iter()
-            .map(|(key, value)| {
-                let key = *PROPERTY_KEYS
-                    .get(key.0 as usize)
-                    .ok_or("a property key the driver does not know")?;
-                let value = match value {
-                    Value::Int(value) => Property::Int(value),
-                    Value::Str(value) => Property::Text(value),
-                    _ => return Err("a property value the driver does not write"),
-                };
-                Ok((key, value))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        state.edge(&Edge {
-            id,
-            src: edge.src.0,
-            dst: edge.dst.0,
-            relation: u64::from(edge.ty.0),
-            properties,
-        })?;
-    }
-    for node in 0..nodes {
-        let snapshot = database
-            .node(NodeId(node))?
-            .ok_or_else(|| format!("node {node} is missing"))?;
-        if !snapshot.labels.is_empty() || !snapshot.props.is_empty() {
-            return Err(format!("node {node} has a label or a property").into());
-        }
-        let mut out: Vec<_> = database
-            .out_neighbors(NodeId(node))?
-            .into_iter()
-            .map(|(edge, other, relation)| (edge.0, u64::from(relation.0), other.0))
-            .collect();
-        out.sort_unstable();
-        state.out_adjacency(node, &out)?;
-    }
-    for node in 0..nodes {
-        let mut degree = 0;
-        for relation in 0..RELATION_TYPES {
-            degree += database.degree(NodeId(node), 1, RelTypeId(relation.try_into()?))?;
-        }
-        state.in_degree(node, degree)?;
-    }
-    Ok(state.finish()?)
+    let none = Selection::none(database.edge_count()?)?;
+    chain_input::observe(database, nodes, &none)
 }
 
 fn observed(database: &Database, nodes: u64, own_commits: u64) -> Outcome<Base> {
@@ -777,6 +732,8 @@ impl BaseCheck {
             fixture,
             store: None,
             when: BASE_CHECKED.into(),
+            write_path: None,
+            chain_sha256: None,
         })
     }
 }
@@ -795,7 +752,7 @@ impl StoreSeen {
     }
 
     /// Refuses a store that is not the one seen, as it was seen.
-    fn holds(&self, store: &Path) -> Outcome<()> {
+    pub(super) fn holds(&self, store: &Path) -> Outcome<()> {
         let now = StoreSeen::of(store)?;
         if now.root != self.root {
             return Err(NOT_THE_STORE.into());
@@ -1627,6 +1584,7 @@ pub(in crate::paired) mod tests {
                 apply(WritePath::Ordinary, 4, 23),
                 apply(WritePath::Ingest, 6, 40),
             ],
+            chain: None,
         }
     }
 

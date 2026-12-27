@@ -19,6 +19,12 @@
 //!   `paired-driver measure <store> <run.json> <expected.json> <go-ahead.json> [<filter-proofs.json>]`
 //!   opens the base with the run's settings, warms it up if the run says so, runs its phases and
 //!   checks what a reopen finds.
+//! - `paired-driver chain-prepare <new-base> <run.json>` makes the prepared base of the chain the
+//!   run file asks for. `chain-restore <base> <new-folder> <run.json>` makes a full copy of it,
+//!   checks it and prints the check.
+//! - `paired-driver chain-check <folder> <run.json> <check.json>` or
+//!   `chain-measure <folder> <run.json> <check.json> <go-ahead.json>` takes the chain's steps on
+//!   that copy, unused, and publishes or prints their record. Only `chain-measure` keeps sizes.
 //! - `paired-driver pair <report> <report>` refuses halves of a pair from another machine, boot or
 //!   session.
 //! - `paired-driver reopened-clean <store> <old-logs>` refuses a store that does not keep that many
@@ -71,7 +77,7 @@ fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
     let store = Path::new(first);
     match (command.to_str(), rest) {
         (Some("expect"), []) => {
-            let run: paired::Run = read_json(first)?;
+            let run = run_file(first)?;
             let expected = paired::expect_cell(&run)?;
             print(&(serde_json::to_string(&expected)? + "\n"))
         }
@@ -84,11 +90,11 @@ fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
             Ok(paired::reopened_clean(store, old_logs)?)
         }
         (Some("load"), [run]) => {
-            let run: paired::Run = read_json(run)?;
+            let run = run_file(run)?;
             paired::load(store, &run.cell.settings, &run.cell.input)
         }
         (Some("prepare"), [run, proof]) => {
-            let run: paired::Run = read_json(run)?;
+            let run = run_file(run)?;
             let start = Instant::now();
             paired::prepare(
                 store,
@@ -105,10 +111,17 @@ fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
             })?)
         }
         (Some("verify"), [run, expected]) => {
-            let run: paired::Run = read_json(run)?;
+            let run = run_file(run)?;
             let check = paired::verify(store, &run, &read_json(expected)?)?;
             print(&(serde_json::to_string(&check)? + "\n"))
         }
+        (Some("chain-prepare"), [run]) => paired::chain_prepare(store, &read_json(run)?),
+        (Some("chain-restore"), [folder, run]) => {
+            let check = paired::chain_restore(store, Path::new(folder), &read_json(run)?)?;
+            print(&(serde_json::to_string(&check)? + "\n"))
+        }
+        (Some("chain-check"), [run, check]) => chain(store, run, check, None),
+        (Some("chain-measure"), [run, check, go_ahead]) => chain(store, run, check, Some(go_ahead)),
         (Some("compact-check"), [run, record]) => compact(store, run, record, None),
         (Some("compact"), [run, record, go_ahead]) => compact(store, run, record, Some(go_ahead)),
         (Some("check"), [run, expected]) => drive(store, run, expected, None),
@@ -122,7 +135,7 @@ fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
             Some("parity"),
             [redb_base, rocks_base, redb_end, rocks_end, redb_record, rocks_record],
         ) => {
-            let run: paired::Run = read_json(first)?;
+            let run = run_file(first)?;
             let text = |path: &OsString| fs::read_to_string(path);
             let dumps = [redb_base, rocks_base, redb_end, rocks_end];
             let [redb_base, rocks_base, redb_end, rocks_end] = dumps.map(text);
@@ -134,7 +147,7 @@ fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
             print(&paired::parity(&run, &files)?)
         }
         (Some("denominators"), [record, base, end]) => {
-            let run: paired::Run = read_json(first)?;
+            let run = run_file(first)?;
             let text = |path: &OsString| fs::read_to_string(path);
             let report = paired::denominators(&run, &text(record)?, &text(base)?, &text(end)?)?;
             print(&report)
@@ -142,6 +155,15 @@ fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
         (Some("exercise"), numbers) => exercise(store, numbers),
         _ => Err("usage".into()),
     }
+}
+
+/// The run file of a command that drives phases or reads what one did.
+fn run_file(path: &OsString) -> Result<paired::Run, Box<dyn Error>> {
+    let run: paired::Run = read_json(path)?;
+    if run.cell.chain.is_some() {
+        return Err("a chain's run file is taken by the chain's commands".into());
+    }
+    Ok(run)
 }
 
 /// The files that `measure` needs.
@@ -153,7 +175,7 @@ fn drive(
     expected: &OsString,
     permission: Option<Permission<'_>>,
 ) -> Result<(), Box<dyn Error>> {
-    let run: paired::Run = read_json(run)?;
+    let run = run_file(run)?;
     let expected: paired::Expected = read_json(expected)?;
     // All of it is decided before the store is touched.
     let filter = || {
@@ -224,28 +246,12 @@ fn compact(
     record: &OsString,
     go_ahead: Option<&OsString>,
 ) -> Result<(), Box<dyn Error>> {
-    let run: paired::Run = read_json(run)?;
+    let run = run_file(run)?;
     let record = fs::read_to_string(record)?;
-    let mut process = paired::Process {
+    let (mode, host) = step_mode(&run, go_ahead)?;
+    let process = paired::Process {
         commit: option_env!("PAIRED_BUILD_COMMIT"),
-        host: None,
-    };
-    let mode = match go_ahead {
-        None => paired::Mode::Check,
-        Some(go_ahead) => {
-            let go_ahead = fs::read_to_string(go_ahead)?;
-            paired::covered(&go_ahead, &run, arm::ARM)?;
-            let host = paired::identify(&|path| fs::read_to_string(path), &run.session)?;
-            let filter = paired::filter_state(
-                run.supplied.launcher.as_ref(),
-                fs::read_to_string("/proc/self/status"),
-                &|path| fs::read_to_string(path),
-            )?;
-            let authorised =
-                paired::authorise(&go_ahead, &run, arm::ARM, &filter, &host.machine, None)?;
-            process.host = Some(host);
-            paired::Mode::Measure(authorised)
-        }
+        host,
     };
     let start = Instant::now();
     let sources = paired::Sources {
@@ -262,6 +268,57 @@ fn compact(
     })?;
     eprintln!("arm {}", arm::ARM);
     Ok(())
+}
+
+/// The mode of a step that has a process of its own, and the machine a measuring one is on.
+fn step_mode(
+    run: &paired::Run,
+    go_ahead: Option<&OsString>,
+) -> Result<(paired::Mode, Option<paired::Host>), Box<dyn Error>> {
+    let Some(go_ahead) = go_ahead else {
+        return Ok((paired::Mode::Check, None));
+    };
+    let go_ahead = fs::read_to_string(go_ahead)?;
+    paired::covered(&go_ahead, run, arm::ARM)?;
+    let host = paired::identify(&|path| fs::read_to_string(path), &run.session)?;
+    let filter = paired::filter_state(
+        run.supplied.launcher.as_ref(),
+        fs::read_to_string("/proc/self/status"),
+        &|path| fs::read_to_string(path),
+    )?;
+    let authorised = paired::authorise(&go_ahead, run, arm::ARM, &filter, &host.machine, None)?;
+    Ok((paired::Mode::Measure(authorised), Some(host)))
+}
+
+/// The steps of the chain whose restored base is in `folder`.
+fn chain(
+    folder: &Path,
+    run: &OsString,
+    check: &OsString,
+    go_ahead: Option<&OsString>,
+) -> Result<(), Box<dyn Error>> {
+    let run: paired::Run = read_json(run)?;
+    let (mode, host) = step_mode(&run, go_ahead)?;
+    let program = paired::Program {
+        commit: option_env!("PAIRED_BUILD_COMMIT"),
+        host,
+    };
+    let start = Instant::now();
+    let sources = paired::Sources {
+        clock: &mut || start.elapsed(),
+        wall: &mut std::time::SystemTime::now,
+        read: &|path| fs::read_to_string(path),
+        pause: &mut std::thread::sleep,
+    };
+    let record = paired::chain_run(folder, &run, &read_json(check)?, &mode, program, sources)?;
+    match &run.supplied.record {
+        Some(to) => {
+            paired::publish(&record.write()?, Path::new(to), &mut |_| {})?;
+            eprintln!("arm {}", arm::ARM);
+            Ok(())
+        }
+        None => print(&record.write()?),
+    }
 }
 
 fn exercise(store: &Path, numbers: &[OsString]) -> Result<(), Box<dyn Error>> {
@@ -462,6 +519,74 @@ mod tests {
             );
         }
         fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn the_chain_commands_publish_a_record_without_sizes() {
+        let folder = std::env::temp_dir().join(format!("paired-chain-{}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        let file = |name: &str| folder.join(name).to_str().unwrap().to_owned();
+        let (base, run_file, check) = (file("base"), file("run"), file("check"));
+        let (steps, record) = (file("steps"), file("steps/record"));
+        let asked = serde_json::json!({
+            "scope": "s", "repetition": 0, "session": "n", "binary_sha256": "",
+            "cell": {
+                "name": "c", "warm": false, "disk_waits": true,
+                "settings": {
+                    "store_cache_bytes": 32 << 20, "total_ceiling_bytes": 1 << 30,
+                    "write_buffer_percent": 25, "log_flush_trigger_bytes": 512 << 20
+                },
+                "input": {
+                    "profile": "tuning", "payload": "one_property", "edges": 40,
+                    "nodes_per_commit": 6, "edges_per_commit": 6, "loaded": 40
+                },
+                "phases": [],
+                "chain": {"base": 12, "seed": 7}
+            },
+            "supplied": {"record": record}
+        });
+        fs::write(&run_file, asked.to_string()).unwrap();
+        outcome_of(&["chain-prepare", &base, &run_file]).unwrap();
+        let run: paired::Run = serde_json::from_value(asked).unwrap();
+        let made = paired::chain_restore(Path::new(&base), Path::new(&steps), &run).unwrap();
+        fs::write(&check, serde_json::to_string(&made).unwrap()).unwrap();
+
+        outcome_of(&["chain-check", &steps, &run_file, &check]).unwrap();
+        let published: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&record).unwrap()).unwrap();
+        assert_eq!(published["mode"], "check");
+        assert_eq!(published["base_check"]["write_path"], "ingest");
+        assert_eq!(published["steps"][2]["name"], "delete");
+        assert_eq!(published["steps"][0]["sizes"], serde_json::json!({}));
+        // The store has been used since its check.
+        fs::remove_file(&record).unwrap();
+        let again = outcome(&["chain-check", &steps, &run_file, &check]);
+        assert!(again.starts_with("the store was used"), "{again}");
+        // No command that drives phases or reads what one did takes a chain's run file.
+        for command in [
+            vec!["expect", &run_file],
+            vec!["load", &steps, &run_file],
+            vec!["prepare", &steps, &run_file, &check],
+            vec!["verify", &steps, &run_file, &check],
+            vec!["check", &steps, &run_file, &check],
+            vec!["measure", &steps, &run_file, &check, &check],
+            vec!["measure", &steps, &run_file, &check, &check, &check],
+            vec![
+                "parity", &run_file, &check, &check, &check, &check, &check, &check,
+            ],
+            vec!["denominators", &run_file, &check, &check, &check],
+            vec!["compact-check", &steps, &run_file, &check],
+            vec!["compact", &steps, &run_file, &check, &check],
+        ] {
+            let why = outcome(&command);
+            assert!(why.starts_with("a chain's run file"), "{command:?}: {why}");
+        }
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    fn outcome_of(arguments: &[&str]) -> Result<(), Box<dyn Error>> {
+        let arguments: Vec<OsString> = arguments.iter().map(OsString::from).collect();
+        run(&arguments)
     }
 
     #[test]

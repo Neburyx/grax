@@ -7,7 +7,8 @@ use std::{ops::Range, sync::OnceLock};
 
 use grax_core::Value;
 use rocksdb_spike_workload::{
-    materialize_edge_record, EdgeInput, GraphState, PayloadKind, Regime, Transaction,
+    materialize_edge_record, EdgeInput, EdgeStream, GraphState, Manifest, PayloadKind, Regime,
+    Transaction,
 };
 use serde::{Deserialize, Serialize};
 
@@ -113,6 +114,34 @@ pub fn stream(input: &Input) -> Outcome<Stream> {
     }
     let edges = held.get().ok_or("no edges")?;
     Ok(Stream::held(REMAPPED_NODES, edges))
+}
+
+/// The profile an input names to run on the frozen stream itself.
+pub const FROZEN: &str = "frozen";
+
+/// The frozen stream at its longest growth; a shorter one is its start.
+fn whole() -> Option<&'static EdgeStream> {
+    static WHOLE: OnceLock<Option<EdgeStream>> = OnceLock::new();
+    let made = || {
+        let manifest = Manifest::frozen();
+        let longest = manifest.growth_edge_sweep.iter().copied().max()?;
+        EdgeStream::new(&manifest, longest).ok()
+    };
+    WHOLE.get_or_init(made).as_ref()
+}
+
+fn frozen_edge(id: u64, payload: Payload) -> Option<Edge> {
+    edge(whole()?.edge(id).ok()?, payload).ok()
+}
+
+/// The first `input.edges` edges of the frozen stream, over all of its nodes.
+pub fn frozen(input: &Input) -> Outcome<Stream> {
+    let whole = whole().ok_or("no frozen stream")?;
+    if input.edges == 0 || input.edges > whole.len() {
+        return Err(format!("the frozen stream has at most {} edges", whole.len()).into());
+    }
+    let nodes = whole.node_count();
+    Ok(Stream::made(nodes, input.edges, input.payload, frozen_edge))
 }
 
 /// The replay's transactions of `edges`, at a grouping it approves for the write path.
@@ -260,5 +289,32 @@ mod tests {
         replayed.agree(5, 3).unwrap();
         assert!(replayed.agree(5, 4).is_err());
         assert!(replayed.agree(6, 3).is_err());
+    }
+
+    #[test]
+    fn the_frozen_profile_is_the_frozen_stream_itself() {
+        let nodes = whole().unwrap().node_count();
+        let input = |edges| Input {
+            profile: FROZEN.into(),
+            payload: Payload::ThreeProperty,
+            edges,
+            nodes_per_commit: 10_000,
+            edges_per_commit: 10_000,
+            loaded: edges,
+        };
+        let stream = input(EDGES).stream().unwrap();
+        assert_eq!((stream.nodes(), stream.edges()), (nodes, EDGES));
+        // Its endpoints are not folded.
+        let unfolded = projection::prefix_edges(nodes).unwrap();
+        for (id, drawn) in unfolded.into_iter().enumerate() {
+            let made = edge(drawn, Payload::ThreeProperty).unwrap();
+            assert_eq!(stream.edge(id as u64), Some(made));
+        }
+        assert_eq!(stream.edge(EDGES), None);
+        // The run plan's base and interval, and nothing past the longest growth.
+        let long = input(10_000_000).stream().unwrap();
+        assert_eq!(long.edge(9_999_999).unwrap().id, 9_999_999);
+        assert!(input(15_000_001).stream().is_err());
+        assert!(input(0).stream().is_err());
     }
 }

@@ -4784,6 +4784,46 @@ impl Batch<'_, '_> {
     }
 }
 
+/// Leaves gaps in the edge ids, so that a test can rebuild the survivors of deletions under the
+/// ids they had. In no default or product build.
+#[cfg(feature = "edge-id-skip")]
+mod edge_id_skip {
+    use super::*;
+
+    /// Moves the next edge id forward to `next`, so that no later edge gets a lower one.
+    fn batch_skip(tables: &mut impl MutationBatch, next: u64) -> Result<WriteCost, StorageError> {
+        if next < batch_read_u64(tables, CfId::Meta, LogicalValue::Utf8(M_NEXT_EDGE))? {
+            return Err(StorageError::InvalidArgument {
+                reason: "the next edge id only moves forward",
+            });
+        }
+        tables.blind_put(
+            CfId::Meta,
+            LogicalValue::Utf8(M_NEXT_EDGE),
+            LogicalValue::Bytes(&next.to_be_bytes()),
+        )?;
+        let mut cost = WriteCost::default();
+        cost.add(1, 8);
+        Ok(cost)
+    }
+
+    impl WriteTxn<'_> {
+        pub fn skip_edge_ids_to(&self, next: u64) -> Result<(), StorageError> {
+            self.check_not_poisoned()?;
+            let cost = batch_skip(&mut self.batch_core()?, next)?;
+            self.charge(cost)
+        }
+    }
+
+    impl Batch<'_, '_> {
+        pub fn skip_edge_ids_to(&mut self, next: u64) -> Result<(), StorageError> {
+            self.txn.check_not_poisoned()?;
+            let cost = batch_skip(&mut self.tables, next)?;
+            self.txn.charge(cost)
+        }
+    }
+}
+
 // ---- explicit write transaction -----------------------------------------------------------
 
 /// The write lane held for one index statement: nothing else can be written through it, so the
@@ -12401,6 +12441,162 @@ mod identity_validator_tests {
         assert_eq!(
             validator_source_findings(&format!("{committed}{signature}")),
             ["signature occurs 2 times"]
+        );
+    }
+}
+
+/// A method of the type itself wins over a trait's, so this compiles only while neither type has
+/// the call.
+#[cfg(all(test, not(feature = "edge-id-skip")))]
+mod edge_id_skip_absent {
+    use super::{Batch, WriteTxn};
+
+    struct Absent;
+
+    trait NoCall {
+        fn skip_edge_ids_to(&self, _: u64) -> Absent {
+            Absent
+        }
+    }
+    impl NoCall for WriteTxn<'_> {}
+
+    trait NoBatchCall {
+        fn skip_edge_ids_to(&mut self, _: u64) -> Absent {
+            Absent
+        }
+    }
+    impl NoBatchCall for Batch<'_, '_> {}
+
+    fn witness(write: &WriteTxn<'_>, batch: &mut Batch<'_, '_>) {
+        let Absent = write.skip_edge_ids_to(0);
+        let Absent = batch.skip_edge_ids_to(0);
+    }
+
+    #[test]
+    fn a_build_without_the_feature_has_no_call_that_skips_edge_ids() {
+        let _: fn(&WriteTxn<'_>, &mut Batch<'_, '_>) = witness;
+    }
+}
+
+#[cfg(all(test, feature = "edge-id-skip"))]
+mod edge_id_skip_tests {
+    use super::*;
+
+    struct Store(std::path::PathBuf);
+
+    impl Store {
+        fn new(name: &str) -> Self {
+            let name = format!("grax-edge-id-skip-{name}-{}", std::process::id());
+            Store(std::env::temp_dir().join(name))
+        }
+    }
+
+    impl Drop for Store {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A store with one node and one relationship type, and no edge.
+    fn seeded(store: &Store) -> (Database, NodeId, RelTypeId) {
+        let database = Database::create(&store.0).unwrap();
+        let write = database.begin_write().unwrap();
+        let ty = write.intern_reltype("KNOWS").unwrap();
+        let node = write.create_node(vec![], PropMap::new()).unwrap();
+        write.commit().unwrap();
+        (database, node, ty)
+    }
+
+    fn refused(skip: Result<(), StorageError>) {
+        assert!(
+            matches!(
+                skip,
+                Err(StorageError::InvalidArgument {
+                    reason: "the next edge id only moves forward"
+                })
+            ),
+            "{skip:?}"
+        );
+    }
+
+    #[test]
+    fn a_plain_write_and_an_ingest_batch_move_the_next_edge_id_forward_only() {
+        let store = Store::new("forward");
+        let (database, node, ty) = seeded(&store);
+        let write = database.begin_write().unwrap();
+        let edge = || write.create_edge(node, node, ty, PropMap::new()).unwrap();
+        assert_eq!(edge(), EdgeId(0));
+        write.skip_edge_ids_to(5).unwrap();
+        refused(write.skip_edge_ids_to(4));
+        write.skip_edge_ids_to(5).unwrap();
+        assert_eq!(edge(), EdgeId(5));
+        refused(write.skip_edge_ids_to(5));
+        write
+            .ingest(|batch| {
+                batch.skip_edge_ids_to(9)?;
+                refused(batch.skip_edge_ids_to(8));
+                let first = batch.create_edge(node, node, ty, PropMap::new())?;
+                batch.skip_edge_ids_to(12)?;
+                let second = batch.create_edge(node, node, ty, PropMap::new())?;
+                assert_eq!((first, second), (EdgeId(9), EdgeId(12)));
+                batch.skip_edge_ids_to(20)
+            })
+            .unwrap();
+        write.commit().unwrap();
+        drop(database);
+
+        let database = Database::open(&store.0).unwrap();
+        assert_eq!(database.edge_count().unwrap(), 4);
+        for id in 0..20 {
+            let present = database.edge(EdgeId(id)).unwrap().is_some();
+            assert_eq!(present, [0, 5, 9, 12].contains(&id), "edge {id}");
+        }
+        let write = database.begin_write().unwrap();
+        let next = write.create_edge(node, node, ty, PropMap::new()).unwrap();
+        assert_eq!(next, EdgeId(20));
+    }
+
+    #[test]
+    fn a_skip_commits_alone_and_rolls_back_with_its_transaction() {
+        let store = Store::new("rollback");
+        let (database, node, ty) = seeded(&store);
+        let write = database.begin_write().unwrap();
+        write.skip_edge_ids_to(3).unwrap();
+        write.commit().unwrap();
+        let write = database.begin_write().unwrap();
+        write.skip_edge_ids_to(7).unwrap();
+        write.rollback();
+        let write = database.begin_write().unwrap();
+        let next = write.create_edge(node, node, ty, PropMap::new()).unwrap();
+        assert_eq!(next, EdgeId(3));
+    }
+
+    #[test]
+    fn a_skip_counts_against_the_write_limits() {
+        let store = Store::new("limits");
+        drop(seeded(&store));
+        let limits = WriteLimits {
+            max_write_mutations: 1,
+            ..WriteLimits::default()
+        };
+        let database = Database::open_with_limits(&store.0, limits).unwrap();
+        let write = database.begin_write().unwrap();
+        write.skip_edge_ids_to(1).unwrap();
+        too_large(write.skip_edge_ids_to(2));
+        too_large(write.commit().map(drop));
+
+        let write = database.begin_write().unwrap();
+        too_large(write.ingest(|batch| {
+            batch.skip_edge_ids_to(1)?;
+            batch.skip_edge_ids_to(2)
+        }));
+        too_large(write.commit().map(drop));
+    }
+
+    fn too_large(result: Result<(), StorageError>) {
+        assert!(
+            matches!(result, Err(StorageError::WriteTooLarge { .. })),
+            "{result:?}"
         );
     }
 }

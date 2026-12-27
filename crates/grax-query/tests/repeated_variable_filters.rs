@@ -1,6 +1,8 @@
 //! A `WHERE` conjunct on a variable the pattern names more than once is held once. The rows each
 //! statement returns, and the rows and work of every operator, are recorded here as they were when
-//! each occurrence held its own copy, under both the cost-based and the naive planner.
+//! each occurrence held its own copy, under both the cost-based and the naive planner. The one
+//! change since: a seek whose entry answers its condition does not count a second unit of work
+//! for testing it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -169,11 +171,11 @@ const RECORDED: &[[&str; 2]] = &[
         "[1, 1];[1, 3];[3, 1];[3, 3] | Projection:4/0 Expand:4/4 Expand:2/2 LabelScan:1/8",
     ],
     [
-        "[1, 1];[1, 3];[3, 1];[3, 3] | Projection:0/0 IndexSeekScan:2/4 Projection:4/0 Expand:4/4 Expand:2/2 ResidualFilter:1/2 Unit:2/0",
+        "[1, 1];[1, 3];[3, 1];[3, 3] | Projection:0/0 IndexSeekScan:2/2 Projection:4/0 Expand:4/4 Expand:2/2 ResidualFilter:1/2 Unit:2/0",
         "[1, 1];[1, 3];[3, 1];[3, 3] | Projection:0/0 LabelScan:2/8 Projection:4/0 Expand:4/4 Expand:2/2 ResidualFilter:1/2 Unit:2/0",
     ],
     [
-        "[1, 2, 1];[1, 2, 2];[2, 2, 1];[2, 2, 2];[2, 3, 1];[2, 3, 2] | Projection:6/0 Expand:6/6 Expand:3/6 Expand:3/6 IndexSeekScan:1/2",
+        "[1, 2, 1];[1, 2, 2];[2, 2, 1];[2, 2, 2];[2, 3, 1];[2, 3, 2] | Projection:6/0 Expand:6/6 Expand:3/6 Expand:3/6 IndexSeekScan:1/1",
         "[1, 2, 1];[1, 2, 2];[2, 2, 1];[2, 2, 2];[2, 3, 1];[2, 3, 2] | Projection:6/0 Expand:6/6 Expand:3/19 Expand:7/7 LabelScan:4/4",
     ],
     [

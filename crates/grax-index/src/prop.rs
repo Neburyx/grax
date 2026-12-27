@@ -181,7 +181,24 @@ fn prepared_outcome(lo: RangeEnd, hi: RangeEnd) -> PrepareOutcome {
     }
 }
 
+fn is_nan(value: &Value) -> bool {
+    matches!(value, Value::Float(number) if number.is_nan())
+}
+
+/// The range a seek reads never holds an entry the predicate is false for, so a caller may leave
+/// the predicate untested. `NaN` needs care: its key sorts above every number, but it equals
+/// nothing and compares with nothing.
 fn predicate_range(index_id: u32, generation: u32, predicate: &Predicate) -> PrepareOutcome {
+    let asks_nan = match predicate {
+        Predicate::Eq(v) => is_nan(v),
+        Predicate::Range { lo, hi } => [lo, hi]
+            .into_iter()
+            .any(|end| matches!(end, Bound::Included(v) | Bound::Excluded(v) if is_nan(v))),
+        Predicate::Prefix(_) => false,
+    };
+    if asks_nan {
+        return PrepareOutcome::ProvablyEmpty;
+    }
     match predicate {
         Predicate::Eq(v) => {
             let Ok(lo) = value_key(index_id, generation, v, 0) else {
@@ -220,6 +237,14 @@ fn predicate_range(index_id: u32, generation: u32, predicate: &Predicate) -> Pre
             };
             let hi_end = match hi {
                 Bound::Unbounded => match lo {
+                    // Numbers end before `NaN`, the last key of their domain.
+                    Bound::Included(Value::Int(_) | Value::Float(_))
+                    | Bound::Excluded(Value::Int(_) | Value::Float(_)) => {
+                        let Ok(nan) = order_key::encode(&Value::Float(f64::NAN)) else {
+                            unreachable!("NaN has a key");
+                        };
+                        RangeEnd::Excluded(type_boundary_key(index_id, generation, &nan))
+                    }
                     Bound::Included(v) | Bound::Excluded(v) => {
                         let Ok(boundary) = order_key::type_domain_upper(v) else {
                             return PrepareOutcome::ProvablyEmpty;

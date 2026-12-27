@@ -173,6 +173,72 @@ fn range_seek_matches_brute_force_oracle_across_bound_kinds() {
 }
 
 #[test]
+fn a_seek_never_yields_an_entry_its_predicate_is_false_for_because_of_nan() {
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("prop-seek-nan").unwrap());
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    let key = IndexKey {
+        label: LabelId(1),
+        prop: PropKeyId(1),
+    };
+    let one = db.create_node(vec![], Props::new()).unwrap();
+    let nan = db.create_node(vec![], Props::new()).unwrap();
+    let infinity = db.create_node(vec![], Props::new()).unwrap();
+    seed_online_index(
+        db,
+        key.label,
+        key.prop,
+        &[
+            (Value::Int(1), one),
+            (Value::Float(f64::NAN), nan),
+            (Value::Float(f64::INFINITY), infinity),
+        ],
+    );
+
+    let not_a_number = || Value::Float(f64::NAN);
+    let range = |lo, hi| Predicate::Range { lo, hi };
+    for asks_nan in [
+        Predicate::Eq(not_a_number()),
+        range(Bound::Unbounded, Bound::Excluded(not_a_number())),
+        range(Bound::Unbounded, Bound::Included(not_a_number())),
+        range(Bound::Included(not_a_number()), Bound::Unbounded),
+        range(Bound::Excluded(not_a_number()), Bound::Unbounded),
+        range(
+            Bound::Excluded(Value::Int(0)),
+            Bound::Included(not_a_number()),
+        ),
+    ] {
+        assert!(
+            seek_nodes(db, key, &asks_nan).is_empty(),
+            "{asks_nan:?} is true of nothing"
+        );
+    }
+    // `NaN` sorts above every number and compares with none, so an open end stops before it.
+    assert_eq!(
+        seek_nodes(
+            db,
+            key,
+            &range(Bound::Included(Value::Int(1)), Bound::Unbounded)
+        ),
+        BTreeSet::from([one.get(), infinity.get()])
+    );
+    assert!(seek_nodes(
+        db,
+        key,
+        &range(
+            Bound::Excluded(Value::Float(f64::INFINITY)),
+            Bound::Unbounded
+        )
+    )
+    .is_empty());
+
+    drop(borrowed);
+    owned.close().unwrap();
+}
+
+#[test]
 fn prefix_seek_matches_brute_force_oracle() {
     let authority = TemporaryCleanupAuthority::new(
         TemporaryDatabaseTarget::reserve("prop-seek-prefix").unwrap(),

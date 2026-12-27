@@ -1,7 +1,7 @@
 //! Single-hop expansion.
 
 use grax_core::{Direction, RelTypeId};
-use grax_topology::Topology;
+use grax_topology::{Share, Topology};
 
 use crate::cell::EvalCell;
 use crate::cursor::{self, Counted};
@@ -14,7 +14,8 @@ use crate::profile::ProfileSink;
 /// of one type) into `edge_slot` and its other end into `to`, in the topology's order. A
 /// relationship its clause has already bound is examined but skipped (ADR-040, [`Expand::in_clause`]).
 ///
-/// The neighbor stream opens lazily per input row and is dropped at its end. After the input ends,
+/// The neighbor stream opens lazily per input row and is dropped at its end; what it opened may
+/// serve the next. After the input ends,
 /// or after any error, the operator holds nothing and returns `Ok(false)` (crate rule R-F).
 pub struct Expand<'t, P, T: Topology + ?Sized> {
     id: OpId,
@@ -26,6 +27,7 @@ pub struct Expand<'t, P, T: Topology + ?Sized> {
     direction: Direction,
     rel_type: Option<RelTypeId>,
     stream: Option<Counted<T::Neighbors<'t>>>,
+    share: Share,
     pushed: bool,
     clause: u32,
     pace: Pace,
@@ -53,6 +55,7 @@ impl<'t, P, T: Topology + ?Sized> Expand<'t, P, T> {
             direction,
             rel_type,
             stream: None,
+            share: Share::default(),
             pushed: false,
             clause: 0,
             pace: Pace::default(),
@@ -69,6 +72,7 @@ impl<'t, P, T: Topology + ?Sized> Expand<'t, P, T> {
     fn fuse(&mut self, error: TraverseError) -> TraverseError {
         self.stream = None;
         self.input = None;
+        self.share = Share::default();
         error
     }
 }
@@ -111,12 +115,14 @@ impl<P: ProfileSink, T: Topology + ?Sized> Operator<P> for Expand<'_, P, T> {
                 Ok(true) => {}
                 Ok(false) => {
                     self.input = None;
+                    self.share = Share::default();
                     return Ok(false);
                 }
                 Err(e) => return Err(self.fuse(e)),
             }
             let opened = frame.node_at(self.from).and_then(|node| {
-                cursor::adjacent(self.topology, node, self.direction, self.rel_type)
+                let share = &mut self.share;
+                cursor::adjacent_sharing(self.topology, share, node, self.direction, self.rel_type)
                     .map_err(TraverseError::from)
             });
             match opened {
@@ -129,7 +135,9 @@ impl<P: ProfileSink, T: Topology + ?Sized> Operator<P> for Expand<'_, P, T> {
 
 #[cfg(test)]
 mod tests {
-    use grax_core::{Direction, EdgeId, EdgeRef, MemoryGovernor, NodeId, PropMap, RelTypeId};
+    use grax_core::{
+        Direction, EdgeId, EdgeRef, MemoryGovernor, MemoryOwner, NodeId, PropMap, RelTypeId,
+    };
     use grax_storage::Database;
     use grax_testkit::{
         OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
@@ -290,6 +298,83 @@ mod tests {
             assert_eq!(rows_and_work(&selector, a, direction, rel_type), rows);
             if direction == Direction::Both {
                 assert_eq!(rows.last(), Some(&(c, ca)), "outgoing before incoming");
+            }
+        }
+    }
+
+    #[test]
+    fn what_expansions_keep_between_sources_is_let_go_however_they_end() {
+        let owned = temp_db("expand-shared");
+        let db = owned.handle();
+        let from = nodes(db, 4);
+        let to = nodes(db, 2);
+        for (i, a) in from.iter().enumerate() {
+            edge(db, *a, to[i % 2], 0);
+            edge(db, *a, to[(i + 1) % 2], 0);
+        }
+        let gov = MemoryGovernor::new(1 << 20);
+        let topo =
+            StoreProductTopology::with_governor(db.snapshot_read().expect("snapshot"), gov.clone());
+        let held = || gov.in_use_by(MemoryOwner::Query);
+        let profile = CollectProfile::new(3);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let two = || {
+            let first = expand(
+                1,
+                seed(from.clone()),
+                &topo,
+                0,
+                1,
+                Direction::Outgoing,
+                None,
+            );
+            expand(2, first, &topo, 1, 3, Direction::Incoming, None)
+        };
+
+        // To the end; then left in the middle, as a LIMIT or a cancel leaves it.
+        let (mut op, mut frame) = (two(), Frame::new(5, 8));
+        let mut most = 0;
+        while op.next(&mut frame, &ctx).expect("pull") {
+            most = most.max(held());
+        }
+        assert_eq!(held(), 0, "the operator is still alive");
+        // Each expansion: one cursor and the iterator it keeps.
+        let one = 4096;
+        assert!(most > 2 * one && most <= 4 * one, "{most}");
+        let (mut op, mut frame) = (two(), Frame::new(5, 8));
+        for _ in 0..6 {
+            assert!(op.next(&mut frame, &ctx).expect("pull"));
+        }
+        assert!(held() > 0);
+        drop(op);
+        assert_eq!(held(), 0);
+
+        // An input that fails after its sources.
+        let input = Box::new(Then(seed(from.clone()), Failing));
+        let mut op = expand(1, input, &topo, 0, 1, Direction::Outgoing, None);
+        let mut frame = Frame::new(3, 8);
+        let failed = loop {
+            match op.next(&mut frame, &ctx) {
+                Ok(true) => {}
+                other => break other,
+            }
+        };
+        assert!(failed.is_err(), "{failed:?}");
+        assert_eq!(held(), 0, "the operator is still alive");
+    }
+
+    /// The rows of one operator, then what the other answers.
+    struct Then<'t>(Boxed<'t>, Failing);
+
+    impl Operator<CollectProfile> for Then<'_> {
+        fn next(
+            &mut self,
+            frame: &mut Frame,
+            ctx: &ExecCtx<'_, CollectProfile>,
+        ) -> Result<bool, TraverseError> {
+            match self.0.next(frame, ctx)? {
+                true => Ok(true),
+                false => self.1.next(frame, ctx),
             }
         }
     }

@@ -10,7 +10,7 @@
 
 use grax_core::{Direction, LabelId, MemoryGovernor, NodeId, RelTypeId};
 use grax_storage::{IndexReadProduct, StorageError, TraversalScanProduct};
-use grax_topology::{Topology, TopologyError};
+use grax_topology::{Share, Topology, TopologyError};
 
 #[cfg(any(test, feature = "control-test"))]
 use std::cell::RefCell;
@@ -126,6 +126,19 @@ pub(crate) fn adjacent<'t, T: Topology + ?Sized>(
 ) -> Result<Counted<T::Neighbors<'t>>, TopologyError> {
     topology
         .neighbors(node, direction, rel_type)
+        .map(Counted::new)
+}
+
+/// As [`adjacent`], for one source of an expansion that holds `share`.
+pub(crate) fn adjacent_sharing<'t, T: Topology + ?Sized>(
+    topology: &'t T,
+    share: &mut Share,
+    node: NodeId,
+    direction: Direction,
+    rel_type: Option<RelTypeId>,
+) -> Result<Counted<T::Neighbors<'t>>, TopologyError> {
+    topology
+        .neighbors_sharing(share, node, direction, rel_type)
         .map(Counted::new)
 }
 

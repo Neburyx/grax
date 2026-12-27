@@ -144,6 +144,8 @@ pub(super) struct Scan {
     position: Position,
     end: Bound<Vec<u8>>,
     unit_values: bool,
+    /// The removed records one move of the iterator may pass over, 0 for any number.
+    pub(super) skip_limit: u64,
     /// Where a failure of the iterator is recorded: the scan has no owner to reach it through.
     latch: Arc<WriteLatch>,
 }
@@ -161,6 +163,7 @@ impl Scan {
             position: Position::Start(encode_bound(family, bounds.start)?),
             end: encode_bound(family, bounds.end)?,
             unit_values: family.descriptor().value == Codec::Unit,
+            skip_limit: 0,
         })
     }
 
@@ -170,6 +173,7 @@ impl Scan {
     /// with these options. Keys order bytewise, so no key lies between an included end and that
     /// end followed by a zero byte.
     pub(super) fn bound_engine(&mut self, options: &mut ReadOptions) {
+        options.set_max_skippable_internal_keys(self.skip_limit);
         match std::mem::replace(&mut self.end, Bound::Unbounded) {
             Bound::Included(mut end) => {
                 end.reserve_exact(1);

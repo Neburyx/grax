@@ -19,7 +19,7 @@
 use std::marker::PhantomData;
 
 use grax_core::{Direction, EdgeId, EdgeRef, ErrorCode, MemoryGovernor, NodeId, RelTypeId};
-use grax_storage::StorageError;
+use grax_storage::{AdjShare, StorageError};
 
 /// Storage `degree` direction tags (`grax_storage::Database::degree`).
 const DEGREE_OUTGOING: u8 = 0;
@@ -62,6 +62,19 @@ pub trait Topology {
         t: Option<RelTypeId>,
     ) -> Result<Self::Neighbors<'_>, TopologyError>;
 
+    /// As [`Topology::neighbors`], for one source of an expansion that holds `share`: what is
+    /// opened for one source may be used for the next.
+    fn neighbors_sharing(
+        &self,
+        share: &mut Share,
+        n: NodeId,
+        d: Direction,
+        t: Option<RelTypeId>,
+    ) -> Result<Self::Neighbors<'_>, TopologyError> {
+        let _ = share;
+        self.neighbors(n, d, t)
+    }
+
     /// The number of successful items [`Topology::neighbors`] yields for the same arguments.
     fn degree(&self, n: NodeId, d: Direction, t: Option<RelTypeId>) -> Result<u64, TopologyError>;
 
@@ -75,6 +88,13 @@ pub trait Topology {
         d: Direction,
         t: Option<RelTypeId>,
     ) -> Result<Self::Neighbors<'_>, TopologyError>;
+}
+
+/// What one expansion keeps from one source to the next. Dropping it lets all of it go.
+#[derive(Default)]
+pub struct Share {
+    out: AdjShare,
+    inc: AdjShare,
 }
 
 /// Streaming neighbor cursor over an outgoing then an incoming cursor: a node's adjacency, or the
@@ -194,6 +214,34 @@ impl<R: grax_storage::TopologyReadProduct> StoreProductTopology<R> {
     }
 }
 
+impl<R: grax_storage::TopologyReadProduct> StoreProductTopology<R> {
+    /// The stream of `node`'s adjacency in direction `d`, over the cursors `open` gives, outgoing
+    /// for `true`.
+    fn stream<'t>(
+        node: u64,
+        d: Direction,
+        mut open: impl FnMut(bool) -> Result<R::AdjCursor<'t>, StorageError>,
+    ) -> Result<Neighbors<'t, R::AdjCursor<'t>>, TopologyError> {
+        // Every cursor is opened here, before the stream exists, so an open (or governor) failure
+        // is this call's `Err`, never a later stream item.
+        let out = match d {
+            Direction::Outgoing | Direction::Both => Some(open(true)?),
+            Direction::Incoming => None,
+        };
+        let inc = match d {
+            Direction::Incoming | Direction::Both => Some(open(false)?),
+            Direction::Outgoing => None,
+        };
+        Ok(Neighbors::Store(Box::new(StoreCursor {
+            out,
+            inc,
+            node,
+            skip_incoming_self_loops: matches!(d, Direction::Both),
+            _borrow: PhantomData,
+        })))
+    }
+}
+
 impl<R: grax_storage::TopologyReadProduct> Topology for StoreProductTopology<R> {
     type Neighbors<'read>
         = Neighbors<'read, R::AdjCursor<'read>>
@@ -206,28 +254,34 @@ impl<R: grax_storage::TopologyReadProduct> Topology for StoreProductTopology<R> 
         d: Direction,
         t: Option<RelTypeId>,
     ) -> Result<Self::Neighbors<'_>, TopologyError> {
-        let node = n.get();
-        let ty = t.map(RelTypeId::get);
+        let (node, ty) = (n.get(), t.map(RelTypeId::get));
         let governor = self.governor.as_ref();
-        // Every cursor is opened here, before the stream exists, so an open (or governor) failure
-        // is this call's `Err`, never a later stream item.
-        let out = match d {
-            Direction::Outgoing | Direction::Both => {
-                Some(self.read.out_cursor(node, ty, governor)?)
+        Self::stream(node, d, |outgoing| {
+            if outgoing {
+                self.read.out_cursor(node, ty, governor)
+            } else {
+                self.read.in_cursor(node, ty, governor)
             }
-            Direction::Incoming => None,
-        };
-        let inc = match d {
-            Direction::Incoming | Direction::Both => Some(self.read.in_cursor(node, ty, governor)?),
-            Direction::Outgoing => None,
-        };
-        Ok(Neighbors::Store(Box::new(StoreCursor {
-            out,
-            inc,
-            node,
-            skip_incoming_self_loops: matches!(d, Direction::Both),
-            _borrow: PhantomData,
-        })))
+        })
+    }
+
+    fn neighbors_sharing(
+        &self,
+        share: &mut Share,
+        n: NodeId,
+        d: Direction,
+        t: Option<RelTypeId>,
+    ) -> Result<Self::Neighbors<'_>, TopologyError> {
+        let (node, ty) = (n.get(), t.map(RelTypeId::get));
+        let governor = self.governor.as_ref();
+        Self::stream(node, d, |outgoing| {
+            let share = if outgoing {
+                &mut share.out
+            } else {
+                &mut share.inc
+            };
+            self.read.shared_cursor(share, outgoing, node, ty, governor)
+        })
     }
 
     fn degree(&self, n: NodeId, d: Direction, t: Option<RelTypeId>) -> Result<u64, TopologyError> {
@@ -327,6 +381,18 @@ impl<R: grax_storage::TopologyReadProduct> Topology for TopologyImpl<R> {
     ) -> Result<Self::Neighbors<'_>, TopologyError> {
         match self {
             Self::Store(topology) => topology.neighbors(n, d, t),
+        }
+    }
+
+    fn neighbors_sharing(
+        &self,
+        share: &mut Share,
+        n: NodeId,
+        d: Direction,
+        t: Option<RelTypeId>,
+    ) -> Result<Self::Neighbors<'_>, TopologyError> {
+        match self {
+            Self::Store(topology) => topology.neighbors_sharing(share, n, d, t),
         }
     }
 

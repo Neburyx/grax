@@ -174,6 +174,8 @@ impl<'t, R: QueryReadProduct> LabelBitmaps<'t, R> {
             return Ok(State::Off);
         }
         check_control(self.cancel.as_ref(), self.deadline)?;
+        #[cfg(test)]
+        tests::CURSORS_OPENED.with(|opened| opened.set(opened.get() + 1));
         let cursor = match self.view.label_cursor(label.get(), Some(self.governor)) {
             Ok(cursor) => cursor,
             Err(StorageError::Resource(_)) => return Ok(State::Off),
@@ -190,14 +192,64 @@ impl<'t, R: QueryReadProduct> LabelBitmaps<'t, R> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::collections::HashMap;
+
     use grax_core::{CancellationToken, MemoryGovernor, NodeId, PropMap};
-    use grax_storage::{Database, SnapshotRead};
+    use grax_storage::{Database, RefCatalog, SnapshotRead};
     use grax_testkit::{
         OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
     };
+    use grax_topology::StoreProductTopology;
     use grax_traverse::TraverseError;
 
+    use crate::{execute, parse_statement, prepare_statement, Caps};
+
     use super::{LabelBitmaps, LabelBits, State, LEAST_TESTS, SHARE};
+
+    thread_local! {
+        /// The label cursors this thread's bitmaps have asked for.
+        pub(super) static CURSORS_OPENED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn the_checks_of_two_segments_share_one_bitmap() {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("one-bitmap").unwrap());
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        let db = owned.handle();
+        let write = db.begin_write().unwrap();
+        let a = write.intern_label("A").unwrap();
+        let b = write.intern_label("B").unwrap();
+        let r = write.intern_reltype("R").unwrap();
+        for i in 0..300 {
+            let to = write.create_node(vec![b], PropMap::new()).unwrap();
+            if i < 200 {
+                let from = write.create_node(vec![a], PropMap::new()).unwrap();
+                write.create_edge(from, to, r, PropMap::new()).unwrap();
+            }
+        }
+        write.commit().unwrap();
+        let src = "MATCH (x:A)-[:R]->(y:B) WITH x MATCH (x)-[:R]->(z:B) RETURN count(*)";
+        let topology = StoreProductTopology::new(db.snapshot_read().unwrap());
+        let prepared = prepare_statement(&parse_statement(src).unwrap(), topology.read()).unwrap();
+        let catalog = RefCatalog::new(topology.read());
+        let governor = MemoryGovernor::new(1 << 24);
+        CURSORS_OPENED.set(0);
+        execute(
+            &prepared.physical,
+            &prepared.scopes,
+            &topology,
+            &catalog,
+            &HashMap::new(),
+            db.database_id(),
+            &governor,
+            Caps::default(),
+        )
+        .unwrap();
+        assert_eq!(CURSORS_OPENED.get(), 1);
+    }
 
     /// Runs `body` over `nodes` nodes of one label.
     fn over_label(nodes: usize, body: impl FnOnce(&SnapshotRead, grax_core::LabelId, &[NodeId])) {

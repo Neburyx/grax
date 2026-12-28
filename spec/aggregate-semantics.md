@@ -54,6 +54,10 @@ which counts **rows** and so counts a row even when a projected value is `NULL`.
   (any `NaN` input ⇒ `NaN`). `f64` accumulation may lose precision for very large integer inputs —
   acceptable for an average, and explicitly the reason `avg` never errors where `sum` (which is
   exact for `Int`) does.
+- **Order of `Float` addition** — where every grouping key is a property of one expanded node, the
+  rows may be folded node by node and the partial sums of nodes with equal keys then added. A
+  `Float` `sum` or an `avg` can differ in the last digits from adding the rows in turn, and values
+  near the `f64` limit can overflow, to `±Inf` or `NaN`, where that order did not.
 - **Non-numeric inputs** — a non-null, non-numeric input to `sum`/`avg` (a `String`, `Bool`, entity,
   list, …) is **skipped**, exactly like a `NULL` (§1); it does not error. This keeps aggregation
   total, consistent with the read evaluator's type-mismatch-→-`NULL` rule (a `sum` over an all-string

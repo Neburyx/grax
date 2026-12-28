@@ -162,6 +162,13 @@ fn entry_bytes(aggs: usize) -> usize {
         + size_of::<(u64, usize)>()
         + size_of::<usize>()
         + aggs * (size_of::<Accumulator>() + size_of::<u64>())
+        + merge_bytes(aggs)
+}
+
+/// The part of [`entry_bytes`] that lasts until the merge ends: the node's place in the list of
+/// keys and in the table of the rows that set each `min`/`max`.
+fn merge_bytes(aggs: usize) -> usize {
+    size_of::<Vec<EvalCell>>() + size_of::<Vec<u64>>() + aggs * size_of::<u64>()
 }
 
 fn keys_bytes(keys: &[EvalCell]) -> Result<usize, TraverseError> {
@@ -273,8 +280,10 @@ impl<P: ProfileSink> Aggregate<'_, P> {
         frame: &mut Frame,
         ctx: &ExecCtx<'_, P>,
     ) -> Result<Option<Vec<Vec<EvalCell>>>, TraverseError> {
+        ctx.check_control()?;
         let mut by_id: Vec<usize> = (0..partials.table.len()).collect();
         by_id.sort_unstable_by_key(|&at| partials.table[at].node);
+        ctx.check_control()?;
         let mut keys = vec![Vec::new(); partials.table.len()];
         let mut charged = 0;
         for at in by_id {
@@ -312,7 +321,7 @@ impl<P: ProfileSink> Aggregate<'_, P> {
         let mut since: Vec<Vec<u64>> = Vec::new();
         for (at, partial) in partials.table.into_iter().enumerate() {
             ctx.check_control()?;
-            let mut bytes = entry_bytes(partial.accs.len());
+            let mut bytes = entry_bytes(partial.accs.len()) - merge_bytes(partial.accs.len());
             for acc in &partial.accs {
                 if let State::Extreme(Some(cell)) = &acc.state {
                     bytes += cell_bytes(cell, 0)?;
@@ -362,7 +371,10 @@ impl<P: ProfileSink> Aggregate<'_, P> {
 
 #[cfg(test)]
 mod tests {
-    use grax_core::{DatabaseId, MemoryGovernor, NodeId, Value};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use grax_core::{CancellationToken, DatabaseId, MemoryGovernor, NodeId, Value};
 
     use super::{Aggregate, SAMPLE_ROWS};
     use crate::aggregate::{AggColumn, AggKind, GroupColumn};
@@ -407,8 +419,31 @@ mod tests {
         by_node: Option<u64>,
         cap: usize,
     ) -> Result<Vec<String>, TraverseError> {
+        run(rows, kinds, by_node, cap, Watch::default())
+    }
+
+    /// What a test sees of a run, or does to it.
+    #[derive(Default)]
+    struct Watch {
+        /// Set when the rows go over to folding by key.
+        told: Rc<Cell<bool>>,
+        /// Cancelled by the first key read.
+        cancel: Option<CancellationToken>,
+    }
+
+    fn run(
+        rows: &[Row],
+        kinds: &[AggKind],
+        by_node: Option<u64>,
+        cap: usize,
+        watch: Watch,
+    ) -> Result<Vec<String>, TraverseError> {
+        let cancel = watch.cancel.clone();
         let key = GroupColumn {
-            key: Box::new(|frame: &Frame| {
+            key: Box::new(move |frame: &Frame| {
+                if let Some(cancel) = &cancel {
+                    cancel.cancel();
+                }
                 Ok(match frame.get(0) {
                     EvalCell::NodeRef(id) => EvalCell::Value(Value::Int((id.0 % 5) as i64)),
                     _ => EvalCell::Value(Value::Null),
@@ -432,12 +467,15 @@ mod tests {
         let mut op: Aggregate<'_, NoProfile> =
             Aggregate::new(OpId(0), input, vec![key], aggs, DatabaseId(0));
         if let Some(sample) = by_node {
-            op = op.grouping_by_node(0);
+            op = op.grouping_by_node(0).telling_when_by_key(watch.told);
             op.sample = sample;
         }
         let governor = MemoryGovernor::new(cap);
         let profile = NoProfile;
-        let ctx = ExecCtx::new(&profile, &governor, Caps::default());
+        let mut ctx = ExecCtx::new(&profile, &governor, Caps::default());
+        if let Some(cancel) = watch.cancel {
+            ctx = ctx.with_cancel(cancel);
+        }
         let mut frame = Frame::new(3 + kinds.len(), 0);
         let mut out = Vec::new();
         let result = loop {
@@ -536,6 +574,39 @@ mod tests {
             let count = groups(&rows, &[], Some(sample), 1 << 24).unwrap();
             assert_eq!(count, groups(&rows, &[], None, 1 << 24).unwrap());
         }
+    }
+
+    #[test]
+    fn the_sample_gives_up_only_where_nearly_every_row_has_its_own_node() {
+        let gave_up = |nodes: u64, sample: u64| {
+            let rows: Vec<Row> = (0..200)
+                .map(|i| (Some(i % nodes), EvalCell::Value(Value::Int(1))))
+                .collect();
+            let watch = Watch::default();
+            let told = Rc::clone(&watch.told);
+            run(&rows, &[AggKind::Sum], Some(sample), 1 << 24, watch).unwrap();
+            told.get()
+        };
+        assert!(gave_up(200, 100));
+        assert!(gave_up(96, 100));
+        assert!(!gave_up(95, 100));
+        assert!(!gave_up(200, 201));
+    }
+
+    #[test]
+    fn a_cancel_while_the_keys_are_read_ends_the_statement() {
+        let watch = Watch {
+            cancel: Some(CancellationToken::new()),
+            ..Watch::default()
+        };
+        let result = run(
+            &rows(),
+            &[AggKind::Count],
+            Some(SAMPLE_ROWS),
+            1 << 24,
+            watch,
+        );
+        assert!(matches!(result, Err(TraverseError::Cancelled)));
     }
 
     #[test]

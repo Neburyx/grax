@@ -43,8 +43,9 @@ fn mark_segment(plan: &mut PhysicalPlan, scope: &BTreeMap<String, Slot>) {
 /// statement that writes nothing.
 ///
 /// `collect` is left out: its list is in row order. A float `sum` or `avg` over several nodes that
-/// share a key value adds node by node, so it can differ in the last digits from adding the rows
-/// in turn. An `Int` `sum` is exact, and its range is checked on the total alone.
+/// share a key value adds partial sums, one a node, so it can differ in the last digits from
+/// adding the rows in turn, and values near the float limit can overflow where that order did
+/// not. An `Int` `sum` is exact, and its range is checked on the total alone.
 pub(crate) fn key_variable(items: &[AggregateItem]) -> Option<&str> {
     let mut variable = None;
     for item in items {

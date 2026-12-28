@@ -4,11 +4,9 @@ import type { Kind } from '../state/label-colours.ts';
 import { DbText } from './db-text.tsx';
 import { tinted, useStyles } from './style-panel.tsx';
 
-/** A label of the drawing: `undefined` for nodes with none, which have no sign. */
+/** A label of the drawing: `undefined` for nodes with none. */
 export interface LegendEntry {
   label: string | undefined;
-  /** Two letters of its own. Not drawn. */
-  sign: string;
   /** Its colour, 1 to 6 by its name; 0 is grey, for no label. */
   slot: number;
   count: number;

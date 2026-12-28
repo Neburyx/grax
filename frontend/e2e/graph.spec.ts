@@ -145,7 +145,9 @@ async function token(page: Page, name: string): Promise<Colour> {
     (property) => getComputedStyle(document.documentElement).getPropertyValue(property).trim(),
     name,
   );
-  expect(hex, name).toMatch(/^#[0-9a-f]{6}$/);
+  expect(hex, name).toMatch(/^#([0-9a-f]{3}){1,2}$/);
+  if (hex.length === 4)
+    return [...hex.slice(1)].map((one) => Number.parseInt(one + one, 16)) as Colour;
   return [1, 3, 5].map((at) => Number.parseInt(hex.slice(at, at + 2), 16)) as Colour;
 }
 
@@ -196,12 +198,17 @@ function across(a: Point, b: Point, share: number, reach: number): Point[] {
 }
 /** Where along a line it is read across: clear of the type in its middle. */
 const AT = 0.2;
-/** A thin line is blurred over two pixels: more than a third of it counts, well off the canvas. */
-const BLUR = 70;
+/**
+ * A thin line is blurred over two pixels, faint where it lies between them: whatever is not the
+ * canvas is a line, so `colour` is the canvas's.
+ */
+const inked = (shot: Shot, point: Point, colour: Colour) => !is(shot, point, colour, 8);
 const runs = (shot: Shot, points: Point[], colour: Colour) => {
-  const on = points.map((point) => is(shot, point, colour, BLUR));
+  const on = points.map((point) => inked(shot, point, colour));
   return on.filter((one, at) => one && !on[at - 1]).length;
 };
+/** A node's radius at the first fit. */
+const NODE = 28;
 /**
  * The widest the line from `a` to `b` is near `b`, clear of the node, in half pixels: the longest
  * unbroken run across it, so that a label beside the line is not counted with it.
@@ -210,8 +217,8 @@ function widest(shot: Shot, a: Point, b: Point, colour: Colour): number {
   const length = Math.hypot(b.x - a.x, b.y - a.y);
   const runsAt = Array.from({ length: 16 }, (_, at) => {
     let [run, most] = [0, 0];
-    for (const point of across(a, b, (length - 10 - at) / length, 7)) {
-      run = is(shot, point, colour, BLUR) ? run + 1 : 0;
+    for (const point of across(a, b, (length - NODE - 1 - at) / length, 7)) {
+      run = inked(shot, point, colour) ? run + 1 : 0;
       most = Math.max(most, run);
     }
     return most;
@@ -227,7 +234,10 @@ app('one node is at the centre in its label colour', async ({ page, browser, app
   );
   const shot = await screenshot(browser, page);
   const centre = { x: shot.width / 2, y: shot.height / 2 };
-  expect(is(shot, centre, await token(page, '--graph-n1')), 'node').toBe(true);
+  // Above the middle, where the name is written.
+  expect(is(shot, { ...centre, y: centre.y - 20 }, await token(page, '--graph-n1')), 'node').toBe(
+    true,
+  );
   expect(is(shot, { x: 5, y: 5 }, await token(page, '--graph-canvas'), 3), 'canvas').toBe(true);
 });
 
@@ -238,14 +248,14 @@ app('two nodes are arranged, fitted and joined by an arrow', async ({ page, brow
   expect(workers.filter((url) => /\/layout\.worker-[^/]*\.js$/.test(url))).toHaveLength(1);
   const shot = await screenshot(browser, page);
   const [first] = patches(shot, await token(page, '--graph-n1'));
-  const [second] = patches(shot, await token(page, '--graph-n2'));
+  const [second] = patches(shot, await token(page, '--graph-n3'));
   if (!first || !second) throw new Error('a label colour is not drawn');
   // Fitted after the layout has moved them apart: each in the drawing, and well away.
-  expect(Math.hypot(second.x - first.x, second.y - first.y)).toBeGreaterThan(200);
-  const line = await token(page, '--graph-edge');
+  expect(Math.hypot(second.x - first.x, second.y - first.y)).toBeGreaterThan(150);
+  const line = await token(page, '--graph-canvas');
   expect(runs(shot, across(first, second, AT, 30), line), 'edge').toBe(1);
-  expect(widest(shot, first, second, line), 'head at the target').toBeGreaterThan(8);
-  expect(widest(shot, second, first, line), 'none at the source').toBeLessThan(8);
+  expect(widest(shot, first, second, line), 'head at the target').toBeGreaterThan(6);
+  expect(widest(shot, second, first, line), 'none at the source').toBeLessThan(6);
   // Where the layout had got to is kept: drawn again, it is not arranged again.
   await tab(page, 'Table').click();
   await drawnOf(page);
@@ -271,22 +281,48 @@ app(
   },
 );
 
+/** The middles of the dashed circles: what is written over the drawing in the ring's colour. */
+async function rings(page: Page): Promise<Point[]> {
+  const colour = await token(page, '--control');
+  return stage(page)
+    .locator('canvas.graph-marks')
+    .evaluate((element, wanted) => {
+      const sheet = element as HTMLCanvasElement;
+      const context = sheet.getContext('2d') as CanvasRenderingContext2D;
+      const { data, width } = context.getImageData(0, 0, sheet.width, sheet.height);
+      const dots = sheet.width / sheet.clientWidth;
+      const at: { x: number; y: number }[] = [];
+      for (let index = 0; index < data.length; index += 4) {
+        const near = wanted.every((part, i) => Math.abs((data[index + i] ?? 0) - part) <= 24);
+        if (near && (data[index + 3] ?? 0) > 100)
+          at.push({ x: ((index / 4) % width) / dots, y: Math.floor(index / 4 / width) / dots });
+      }
+      // Two circles side by side: each is its half of what is found.
+      const xs = at.map(({ x }) => x);
+      const middle = (Math.min(...xs) + Math.max(...xs)) / 2;
+      return [at.filter(({ x }) => x < middle), at.filter(({ x }) => x >= middle)]
+        .filter((half) => half.length > 20)
+        .map((half) => {
+          const x = half.map((each) => each.x);
+          const y = half.map((each) => each.y);
+          return {
+            x: (Math.min(...x) + Math.max(...x)) / 2,
+            y: (Math.min(...y) + Math.max(...y)) / 2,
+          };
+        });
+    }, colour);
+}
+
 app('a path alone gives hollow placeholders and no head', async ({ page, browser, app: _ }) => {
   await drawnOf(page, 'paths');
   await expect(newest(page).getByRole('img')).toHaveAccessibleName(/^Graph of 2 nodes and 1 rel/);
+  const found = await rings(page);
+  expect(found, 'two rings').toHaveLength(2);
+  const [a, b] = found as [Point, Point];
   const shot = await screenshot(browser, page);
-  const grey = await token(page, '--graph-n0');
   const canvas = await token(page, '--graph-canvas');
-  // The rings, told from the label beside each by their round shape about an empty middle.
-  const rings = patches(shot, grey, 20, 48)
-    .filter((one) => is(shot, one, canvas, 8))
-    .slice(0, 2);
-  expect(rings, 'two rings').toHaveLength(2);
-  const [a, b] = rings;
-  if (!a || !b) throw new Error('no rings');
-  const leftToRight = Array.from({ length: 29 }, (_, at) => ({ x: a.x - 14 + at, y: a.y }));
-  expect(runs(shot, leftToRight, grey), 'ring on both sides').toBeGreaterThanOrEqual(1);
-  const line = await token(page, '--graph-edge');
+  for (const one of [a, b]) expect(is(shot, { ...one, y: one.y - 18 }, canvas, 8)).toBe(true);
+  const line = await token(page, '--graph-canvas');
   expect(runs(shot, across(a, b, AT, 20), line), 'edge').toBe(1);
   expect(widest(shot, a, b, line), 'no head').toBeLessThan(8);
   expect(widest(shot, b, a, line), 'no head').toBeLessThan(8);
@@ -297,9 +333,9 @@ app('parallel relationships and a loop are each drawn', async ({ page, browser, 
   const shot = await screenshot(browser, page);
   const [a, b] = patches(shot, await token(page, '--graph-n1'));
   if (!a || !b) throw new Error('two nodes are not drawn');
-  const line = await token(page, '--graph-edge');
+  const line = await token(page, '--graph-canvas');
   expect(runs(shot, across(a, b, AT, 80), line), 'the pair').toBe(2);
-  // Around each node, away from where the pair leaves it and from its label: only the loop's.
+  // Around each node, away from where the pair leaves it: only the loop's.
   const [loose = 0, looped = 0] = [a, b]
     .map((at, node) => {
       const other = node === 0 ? b : a;
@@ -307,13 +343,12 @@ app('parallel relationships and a loop are each drawn', async ({ page, browser, 
       return Array.from({ length: 72 }, (_, step) => (step * Math.PI) / 36)
         .filter((angle) => Math.cos(angle - towards) < 0.7)
         .flatMap((angle) =>
-          [11, 12, 13, 14, 15, 17, 19].map((radius) => ({
+          Array.from({ length: 30 }, (_, at) => NODE + 4 + at).map((radius) => ({
             x: at.x + radius * Math.cos(angle),
             y: at.y + radius * Math.sin(angle),
           })),
         )
-        .filter(({ x, y }) => !(x > at.x + 9 && Math.abs(y - at.y) < 9))
-        .filter((point) => is(shot, point, line, BLUR)).length;
+        .filter((point) => inked(shot, point, line)).length;
     })
     .sort((one, two) => one - two);
   expect(looped, 'the loop').toBeGreaterThan(5);
@@ -334,12 +369,21 @@ app(
     await expect(card.getByRole('img', { name: /^Graph of/ })).toBeVisible();
     const scrolled = () =>
       drawing.evaluate((element) => Math.round(element.getBoundingClientRect().top));
-    const image = () => drawing.screenshot();
+    // The middle only: the page's scroll bar is drawn over the edge for a while.
+    const image = async () => {
+      const at = await drawing.boundingBox();
+      if (!at) throw new Error('no drawing');
+      const middle = at.y + at.height / 2;
+      return page.screenshot({
+        clip: { x: at.x + 20, y: middle - 100, width: at.width - 40, height: 200 },
+      });
+    };
     const box = await drawing.boundingBox();
-    const heading = await card.getByRole('heading').boundingBox();
-    if (!box || !heading) throw new Error('no drawing');
+    const list = await card.boundingBox();
+    if (!box || !list) throw new Error('no drawing');
     const inside = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
-    const outside = { x: heading.x + 2, y: heading.y + 2 };
+    // Beside the card: its head may be out of sight.
+    const outside = { x: list.x - 6, y: inside.y };
     const session = await page.context().newCDPSession(page);
     /** A wheel at a place and at a time of its own, in seconds. */
     const wheel = (at: { x: number; y: number }, deltaY: number, timestamp: number, deltaX = 0) =>
@@ -365,32 +409,39 @@ app(
       expect(await scrolled()).toBe(top);
     }
     await wheel(inside, 100, later());
-    const left = await image();
+    let left = await image();
+    await expect
+      .poll(async () => {
+        const was = left;
+        left = await image();
+        return left.equals(was);
+      })
+      .toBe(true);
     expect(await scrolled()).toBe(top);
     await wheel(inside, 0, later(), 80);
-    expect((await image()).equals(left), 'sideways').toBe(true);
+    await expect.poll(async () => (await image()).equals(left), 'sideways').toBe(true);
 
     // A scroll that began outside goes on over the drawing, until the wheel has rested.
-    await wheel(outside, 10, later());
-    await expect.poll(scrolled).toBe(top - 10);
-    await wheel(inside, 10, later(0.1));
-    await expect.poll(scrolled).toBe(top - 20);
+    await wheel(outside, -10, later());
+    await expect.poll(scrolled).toBe(top + 10);
     await wheel(inside, -10, later(0.1));
-    await expect.poll(scrolled).toBe(top - 10);
-    expect((await image()).equals(left), 'the drawing is left').toBe(true);
+    await expect.poll(scrolled).toBe(top + 20);
+    await wheel(inside, 10, later(0.1));
+    await expect.poll(scrolled).toBe(top + 10);
+    await expect.poll(async () => (await image()).equals(left), 'the drawing is left').toBe(true);
     await wheel(inside, -60, later());
     await expect.poll(async () => (await image()).equals(left)).toBe(false);
-    expect(await scrolled()).toBe(top - 10);
+    expect(await scrolled()).toBe(top + 10);
 
     // With no drawing there, the page scrolls.
     await card.getByRole('tab', { name: 'Table' }).click();
     const before = await card.evaluate((element) =>
       Math.round(element.getBoundingClientRect().top),
     );
-    await wheel(outside, 20, later());
+    await wheel(outside, -20, later());
     await expect
       .poll(() => card.evaluate((element) => Math.round(element.getBoundingClientRect().top)))
-      .toBe(before - 20);
+      .toBe(before + 20);
   },
 );
 
@@ -418,26 +469,25 @@ app('a change of theme draws again in its colours', async ({ page, browser, app:
     const shot = await screenshot(browser, page);
     const canvas = await token(page, '--graph-canvas');
     const [full] = patches(shot, await token(page, '--graph-n1'));
-    const grey = await token(page, '--graph-n0');
-    // A ring about an empty middle: a letter of the type has an empty middle too.
-    const hollow = patches(shot, grey, 20, 48).find(
-      (one) => is(shot, one, canvas, 8) && about(shot, one, 5, 10, grey, 10) > 4,
-    );
-    if (!full || !hollow) return { full: !!full, hollow: !!hollow };
-    const line = await token(page, '--graph-edge');
-    const text = await token(page, '--text');
-    // Right of the node, where its caption is.
-    const words = { x: full.x + 24, y: full.y };
+    if (!full) return { full: false };
+    const ink = await token(page, '--graph-i1');
     return {
       canvas: is(shot, { x: 5, y: 5 }, canvas, 3),
       full: true,
-      hollow: true,
-      ring: about(shot, hollow, 5, 10, grey, 10) > 4,
-      edge: runs(shot, across(full, hollow, AT, 20), line) === 1,
-      caption: about(shot, words, 0, 10, text, 40) > 4,
+      // The name, in its circle.
+      caption: about(shot, full, 0, 14, ink, 60) > 4,
+      // The line, by the tint of the colour set for it.
+      edge: shot.data.some(
+        (red, at) =>
+          at % 4 === 0 &&
+          red - (shot.data[at + 1] as number) > 30 &&
+          (shot.data[at + 2] as number) - (shot.data[at + 1] as number) > 30,
+      ),
+      // The dashed circle of the node that the statement did not return.
+      ring: (await rings(page)).length > 0,
     };
   };
-  const all = { canvas: true, full: true, hollow: true, ring: true, edge: true, caption: true };
+  const all = { canvas: true, full: true, caption: true, edge: true, ring: true };
   const light = await token(page, '--graph-n1');
   await page.emulateMedia({ colorScheme: 'dark' });
   expect(await token(page, '--graph-n1')).not.toEqual(light);
@@ -456,7 +506,7 @@ app('the wheel zooms about the pointer, in and out', async ({ page, browser, app
   const nodes = async () => {
     const shot = await screenshot(browser, page);
     const [one] = patches(shot, await token(page, '--graph-n1'));
-    const [two] = patches(shot, await token(page, '--graph-n2'));
+    const [two] = patches(shot, await token(page, '--graph-n3'));
     if (!one || !two) throw new Error('two nodes are not drawn');
     return { one, two, apart: Math.hypot(two.x - one.x, two.y - one.y) };
   };
@@ -488,20 +538,21 @@ app('a drawing follows its box when a drawer narrows it', async ({ page, browser
   const nodes = async () => {
     const shot = await screenshot(browser, page);
     const [one] = patches(shot, await token(page, '--graph-n1'));
-    const [two] = patches(shot, await token(page, '--graph-n2'));
+    const [two] = patches(shot, await token(page, '--graph-n3'));
     if (!one || !two) return { in: false, spread: 0 };
     const inside = [one, two].every(
       ({ x, y }) => x > 15 && y > 15 && x < shot.width - 15 && y < shot.height - 15,
     );
     return { in: inside, spread: Math.abs(two.x - one.x) / shot.width };
   };
+  const spread = (await nodes()).spread;
   const opener = page.getByRole('button', { name: 'Schema', exact: true });
   await opener.click();
   await expect.poll(width).toBeLessThan(wide - 60);
   await expect.poll(async () => (await nodes()).in, 'narrowed').toBe(true);
   await opener.click();
   await expect.poll(width).toBe(wide);
-  await expect.poll(async () => (await nodes()).spread, 'filled again').toBeGreaterThan(0.7);
+  await expect.poll(async () => (await nodes()).spread, 'filled again').toBeCloseTo(spread, 2);
 });
 
 app('relationships that run both ways are both drawn', async ({ page, browser, app: _ }) => {
@@ -509,7 +560,7 @@ app('relationships that run both ways are both drawn', async ({ page, browser, a
   const shot = await screenshot(browser, page);
   const [a, b] = patches(shot, await token(page, '--graph-n1'));
   if (!a || !b) throw new Error('two nodes are not drawn');
-  const line = await token(page, '--graph-edge');
+  const line = await token(page, '--graph-canvas');
   expect(runs(shot, across(a, b, AT, 80), line), 'two lines').toBe(2);
 });
 
@@ -639,7 +690,7 @@ for (const [used, use] of [
     `a table ${used} while rows arrive keeps or gives its place`,
     async ({ page, app: served }) => {
       await run(page, 'held many');
-      await expect(newest(page).locator('.count')).toHaveText('200 rows');
+      await expect(newest(page).locator('.count')).toHaveText('200 rows so far');
       await expect(tab(page, 'Graph')).toHaveCount(0);
       await use(page);
       served.release();

@@ -38,7 +38,7 @@ const RESULTS: Record<string, unknown[]> = {
     edge('8', '1', '9'),
   ],
   two: [[node('1'), node('2', ['City'])], edge('5', '1', '2', 'MAINTAINS_SOME')],
-  // A type longer than the line is in a narrow window.
+  // A type longer than the line between the two circles.
   long: [[node('1'), node('2', ['City'])], edge('5', '1', '2', 'W'.repeat(40))],
 };
 
@@ -176,56 +176,68 @@ app('paths with no whole node have a hint, and their ids', async ({ page, browse
   await expect(card(page).locator('.graph-hint')).toHaveText(
     'This result has paths but none of their nodes. Return the nodes too, to see their labels and names.',
   );
-  await expect(legend(page)).toHaveText(['Id only 2']);
+  // The legend is over the drawing while the panel is closed.
+  await button(page, 'Close details').click();
+  await expect(legend(page)).toHaveText(['Id only (2)']);
   // The id of the edge, along its line.
   await expect.poll(async () => (await seen(browser, page, MARK)).count).toBeGreaterThan(5);
   await drawn(page, 'pathsAndNode');
   await expect(card(page).locator('.graph-hint')).toHaveCount(0);
 });
 
-app('the legend names each label, with a sign of its own', async ({ page, app: _ }) => {
+app('the legend names each label and counts its nodes', async ({ page, app: _ }) => {
   await drawn(page, 'labels');
+  await button(page, 'Close details').click();
   await expect(legend(page)).toHaveText([
-    'Pe Person 2',
-    'P2 Pet 1',
-    'Ci City 1',
-    'No label 1',
-    'Id only 1',
+    'Person (2)',
+    'Pet (1)',
+    'City (1)',
+    'No label (1)',
+    'Id only (1)',
   ]);
   // Each swatch in the colour its nodes are drawn in.
   const colours = await legend(page)
-    .locator('.graph-swatch')
+    .locator('span.graph-mark')
     .evaluateAll((all) => all.map((each) => getComputedStyle(each).backgroundColor));
-  const tokens = await Promise.all([1, 2, 3, 0].map((at) => token(page, `--graph-n${at}`)));
+  const tokens = await Promise.all([1, 3, 2, 0].map((at) => token(page, `--graph-n${at}`)));
   const rgb = (hex: string) =>
     `rgb(${[1, 3, 5].map((at) => Number.parseInt(hex.slice(at, at + 2), 16)).join(', ')})`;
   expect(colours.slice(0, 4)).toEqual(tokens.map(rgb));
 });
 
-app(
-  'a type is on its line where it fits, and not where it does not',
-  async ({ page, browser, app: _ }) => {
-    await marked(page);
-    await drawn(page, 'long');
-    const type = async () => (await seen(browser, page, MARK)).count;
-    // In a wide window the line is longer than the text; in a narrow one shorter, and no part of
-    // the type is shown. The camera stays, so that the captions of the nodes do.
-    await expect.poll(type).toBeGreaterThan(30);
-    await page.setViewportSize({ width: 480, height: 800 });
-    await expect.poll(type).toBe(0);
-    await page.setViewportSize({ width: 1280, height: 720 });
-    await expect.poll(type).toBeGreaterThan(30);
-  },
-);
+app('a type is on its line where it fits, and not where it does not', async ({ page, app: _ }) => {
+  await marked(page);
+  // Of what is written over the drawing only: the panel has the colour too.
+  const type = () =>
+    stage(page)
+      .locator('canvas.graph-marks')
+      .evaluate((element) => {
+        const sheet = element as HTMLCanvasElement;
+        const context = sheet.getContext('2d') as CanvasRenderingContext2D;
+        const { data } = context.getImageData(0, 0, sheet.width, sheet.height);
+        return data.filter(
+          (red, at) =>
+            at % 4 === 0 &&
+            red > 150 &&
+            (data[at + 1] as number) < 40 &&
+            (data[at + 2] as number) > 150,
+        ).length;
+      });
+  // Longer than the line between the circles: no part of it is shown.
+  await drawn(page, 'long');
+  await expect.poll(type).toBe(0);
+  await drawn(page, 'two');
+  await expect.poll(type).toBeGreaterThan(30);
+});
 
 /** Where the two nodes are, and how far apart. */
 async function nodes(browser: Browser, page: Page) {
   const one = await seen(browser, page, await token(page, '--graph-n1'));
-  const two = await seen(browser, page, await token(page, '--graph-n2'));
+  const two = await seen(browser, page, await token(page, '--graph-n3'));
   return { one, apart: Math.hypot(two.x - one.x, two.y - one.y) };
 }
 
-app('the buttons zoom, fit and move the drawing', async ({ page, browser, app: _ }) => {
+app('the buttons zoom and fit the drawing', async ({ page, browser, app: _ }) => {
   await drawn(page, 'two');
   const fitted = await nodes(browser, page);
   /** How far apart the nodes are, against the fitted drawing: sizes on screen stay. */
@@ -238,25 +250,7 @@ app('the buttons zoom, fit and move the drawing', async ({ page, browser, app: _
   await button(page, 'Zoom out').click();
   await expect.poll(ratio).toBeCloseTo(1 / 1.5 ** 2, 1);
 
-  // The view moves the way named, so what is drawn moves the other way, by a fifth. Zoomed out,
-  // so that no node leaves the drawing.
-  const { one: start } = await nodes(browser, page);
-  const { width, height } = start;
-  for (const [name, x, y] of [
-    ['Move right', -width / 5, 0],
-    ['Move left', 0, 0],
-    ['Move down', 0, -height / 5],
-    ['Move up', 0, 0],
-  ] as const) {
-    await button(page, name).click();
-    await expect
-      .poll(async () => {
-        const { one } = await nodes(browser, page);
-        return Math.hypot(one.x - start.x - x, one.y - start.y - y);
-      }, name)
-      .toBeLessThan(6);
-  }
-  await button(page, 'Fit').click();
+  await button(page, 'Fit to view').click();
   await expect.poll(ratio).toBeCloseTo(1, 1);
 
   // Let go, they are there and do nothing.
@@ -326,7 +320,7 @@ app('keys work on the focused drawing alone', async ({ page, browser, app: _ }) 
     expect(await press(key), key).toBe(false);
   }
   // Away from the drawing nothing is taken.
-  await button(page, 'Fit').focus();
+  await page.getByRole('button', { name: 'Run', exact: true }).focus();
   for (const key of ['+', 'ArrowDown']) expect(await press(key), key).toBe(false);
   await expect.poll(async () => (await now()).ratio).toBeCloseTo(1, 1);
   await expect.poll(async () => Math.abs((await now()).y)).toBeLessThan(3);

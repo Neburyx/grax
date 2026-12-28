@@ -1,6 +1,7 @@
 import type { Cell } from '@grax/wire';
 import { describe, expect, it } from 'vitest';
 import type { Table } from '../src/format/json.ts';
+import { labelSlot } from '../src/state/label-colours.ts';
 import {
   colours,
   countsNote,
@@ -79,10 +80,11 @@ describe('a caption', () => {
 describe('the colours of a drawing', () => {
   const given = colours((name) => name);
 
-  it('are one for each of six labels in turn, then grey, as is a node with none', () => {
+  // No case above meets a label: the table of the page is still empty.
+  it('are one for each label as it is met, over again after six, and grey with none', () => {
     const labels = ['a', 'b', 'a', 'c', 'd', 'e', 'f', 'g', undefined, 'b'];
     expect(labels.map((label) => given.label(label))).toEqual(
-      [1, 2, 1, 3, 4, 5, 6, 0, 0, 2].map((at) => `--graph-n${at}`),
+      [1, 3, 1, 2, 4, 5, 6, 1, 0, 3].map((at) => `--graph-n${at}`),
     );
     expect([given.placeholder, given.edge]).toEqual(['--graph-n0', '--graph-edge']);
   });
@@ -129,42 +131,39 @@ describe('what is said of a drawing', () => {
     const drawn = graphOf(table(node('1'), node('2')), 2);
     expect(countsNote(drawn)).toBeUndefined();
     expect(countsNote({ ...drawn, leftOutNodes: 1_204 })).toBe(
-      'Drawn: 2 of 1,206 nodes and 0 of 0 relationships. The Table view holds all of them.',
+      'Drawn: 2 of 1,206 nodes. The Table view holds all of them.',
     );
     expect(countsNote({ ...drawn, leftOutEdges: 1 })).toBe(
       'Drawn: 2 of 2 nodes and 0 of 1 relationship. The Table view holds all of them.',
     );
   });
 
-  it('gives each label a sign of its own for its nodes, and counts by label', () => {
+  it('gives each node the colour of its first label, and counts by label', () => {
     const cells = [
       labelled('1', ['Person', 'Pet']),
       labelled('2', ['Pet']),
-      labelled('3', ['Peak']),
-      labelled('4', []),
-      labelled('5', ['Person']),
+      labelled('3', []),
+      labelled('4', ['Person']),
     ];
-    const drawn = graphOf(table(...cells), 5);
-    expect(drawn.nodes.map(({ caption, sign, slot }) => [caption, sign, slot])).toEqual([
-      ['1', 'Pe', 1],
-      ['2', 'P2', 2],
-      ['3', 'P3', 3],
-      ['4', '', 0],
-      ['5', 'Pe', 1],
-    ]);
+    const drawn = graphOf(table(...cells), 4);
+    const [person, pet] = [labelSlot('Person'), labelSlot('Pet')];
+    expect(drawn.nodes.map(({ slot }) => slot)).toEqual([person, pet, 0, person]);
     const { entries, idOnly } = legendOf(drawn);
-    expect(entries.map(({ sign, slot, count }) => [sign, slot, count])).toEqual([
-      ['Pe', 1, 2],
-      ['P2', 2, 1],
-      ['P3', 3, 1],
-      ['', 0, 1],
+    expect(entries.map(({ label, slot, count }) => [label, slot, count])).toEqual([
+      ['Person', person, 2],
+      ['Pet', pet, 1],
+      [undefined, 0, 1],
     ]);
     expect(idOnly).toBe(0);
   });
 
-  it('makes a sign with no control in it', () => {
-    const [only] = graphOf(table(labelled('1', ['\u202eab'])), 1).nodes;
-    expect(only?.sign).toBe('\\u202Ea');
+  it('has the whole name, bounded and escaped, where the caption is cut', () => {
+    const [long, hostile] = graphOf(
+      table(node('1', 'n'.repeat(500)), node('2', 'a\u202eb')),
+      2,
+    ).nodes;
+    expect([long?.caption.length, long?.whole.length]).toEqual([40, 200]);
+    expect(hostile?.whole).toBe('a\\u202Eb');
   });
 
   it('says why nodes are bare, where some are', () => {

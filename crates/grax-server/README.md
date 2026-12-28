@@ -132,13 +132,18 @@ What may be split is an aggregation in a plain read, over the scan of one label 
 more and the expansions from it. Writes, `EXPLAIN`, `PROFILE` and reads in a write transaction are
 not split. A statement takes what is free and never waits for more: with fewer than 3 free, it runs
 on its own thread. The threads work within the same memory budget, and a statement that is refused
-memory, or whose threads cannot be started, is run again on one thread. A `Float` sum or average of
-a split statement can differ in its last digits from one thread's.
+memory, or whose threads cannot be started, is run again on one thread.
+
+What is worked out in floating point, which is `avg`, also over integers alone, and `sum` with a
+`Float` among its inputs, can differ between one thread and several by rounding: usually in the last
+digits, more where large values of opposite sign cancel. A condition or an order on such a value can
+then decide differently. `threads = 1` gives one fixed order. A `sum` of integers alone is exact, or
+an error where the total does not fit, and `count`, `min`, `max` and `collect` do not differ.
 
 `EXPLAIN` of a read that may be split shows `split: id ranges` on that aggregation; whether it gets
 threads depends on what is free when it runs, and where few rows reach the aggregation it stays on
-one. `PROFILE` runs on one thread and shows `split: not under PROFILE` there, so its `Float` digits
-can differ from the plain read's. The query log's `threads` field gives the threads a statement
+one. `PROFILE` runs on one thread and shows `split: not under PROFILE` there, so its floating-point
+results can differ from the plain read's in the same way. The query log's `threads` field gives the threads a statement
 folded on, 1 when it was not split or fell back to its own thread; a statement ended by a panic logs
 no number. `GET /metrics` gives `store_query_extra_threads_in_use` and
 `store_query_splits_without_threads_total`.

@@ -893,6 +893,27 @@ mod tests {
         assert_eq!(text(&seeded(Sum, sum, int(1))), text(&overflow("sum")));
     }
 
+    /// A split statement's `avg` can differ from one thread's by more than its last digits.
+    #[test]
+    fn an_avg_added_in_pieces_differs_where_large_values_cancel() {
+        let big = 1_i64 << 54;
+        let gov = MemoryGovernor::new(1 << 10);
+        let mut none = gov.try_reserve(MemoryOwner::Query, 0).unwrap();
+        let piece = |inputs: &[i64]| {
+            let mut acc = Accumulator::new(Avg);
+            for &x in inputs {
+                acc.push(int(x), DB).unwrap();
+            }
+            acc
+        };
+        check(Avg, vec![int(big), int(-big), int(1)], ok(flt(1.0 / 3.0)));
+        let mut pieces = piece(&[big]);
+        pieces
+            .merge(piece(&[-big, 1]), false, DB, &mut none)
+            .unwrap();
+        assert_eq!(text(&pieces.finish()), text(&ok(flt(0.0))));
+    }
+
     #[test]
     fn min_max_nesting_is_bounded() {
         for kind in [Min, Max] {

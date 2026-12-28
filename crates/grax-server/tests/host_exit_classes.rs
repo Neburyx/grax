@@ -418,18 +418,19 @@ fn a_default_run_creates_the_default_database_and_reports_every_key_and_the_dige
         format!("event=setting key={key} source={source}")
     }));
     expected.push("event=memory limit_mib=1024 cache_mib=256".to_owned());
+    // From 8 cores on, the default splits statements and says so.
+    let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+    if cores >= 8 {
+        let extra = (cores - 1).min(1024);
+        expected.push(format!(
+            "event=query_threads threads=4 extra={extra} source=default"
+        ));
+    }
     expected.push(summary(&digest));
     expected.push(READY.to_owned());
     expected.push(CLOSED.to_owned());
     assert_eq!(outcome.class, ExitClass::Clean);
-    // With 8 cores or more the default splits statements, and one more line says so.
-    let mut lines = startup_and_close(&outcome);
-    lines.retain(|line| {
-        let threads = line.starts_with("event=query_threads ");
-        assert!(!threads || line.ends_with(" source=default"), "{line}");
-        !threads
-    });
-    assert_eq!(lines, expected);
+    assert_eq!(startup_and_close(&outcome), expected);
     // The unselected file and the database, and nothing else.
     assert_eq!(std::fs::read_dir(&fixture.root).unwrap().count(), 2);
     assert!(fixture.root.join("grax.db").is_dir());

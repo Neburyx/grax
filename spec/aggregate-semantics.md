@@ -54,15 +54,18 @@ which counts **rows** and so counts a row even when a projected value is `NULL`.
   (any `NaN` input ⇒ `NaN`). `f64` accumulation may lose precision for very large integer inputs —
   acceptable for an average, and explicitly the reason `avg` never errors where `sum` (which is
   exact for `Int`) does.
-- **Order of `Float` addition** — where every grouping key is a property of one expanded node, the
-  rows may be folded node by node and the partial sums of nodes with equal keys then added. A
-  `Float` `sum` or an `avg` can differ in the last digits from adding the rows in turn, and values
-  near the `f64` limit can overflow, to `±Inf` or `NaN`, where that order did not.
-  A statement that may be folded on several threads adds the rows of fixed pieces of its input
-  apart and then puts the pieces' sums together, in the order of the rows, whether or not threads
-  are free at the time. Such a result can differ in the last digits from one thread's, but it is
-  the same on any number of threads from two up. Where memory is refused to the threads, or a
-  thread cannot be started, the statement is folded again on one, and gives one thread's result.
+- **Order of `Float` addition** — `avg`, also over `Int` inputs alone, and `sum` with a `Float`
+  among its inputs are worked out in `f64`, so their result depends on the order of adding. (`Int`
+  inputs whose running total stays within 2^53 add exactly in any order.) Where every grouping key is
+  a property of one expanded node, the rows may be folded node by node and the partial sums of nodes
+  with equal keys then added. A statement that may be folded on several threads adds the rows of
+  fixed pieces of its input apart and then puts the pieces' sums together, in the order of the rows,
+  whether or not threads are free at the time. Either can differ by rounding from adding the rows in
+  turn: usually in the last digits, more where large values of opposite sign cancel, so that a
+  condition or an order on the value can decide differently. Values near the `f64` limit can also
+  overflow, to `±Inf` or `NaN`, where adding in turn did not. A split statement gives the same
+  result on any number of threads from two up. Where memory is refused to the threads, or a thread
+  cannot be started, the statement is folded again on one, and gives one thread's result.
 - **Non-numeric inputs** — a non-null, non-numeric input to `sum`/`avg` (a `String`, `Bool`, entity,
   list, …) is **skipped**, exactly like a `NULL` (§1); it does not error. This keeps aggregation
   total, consistent with the read evaluator's type-mismatch-→-`NULL` rule (a `sum` over an all-string

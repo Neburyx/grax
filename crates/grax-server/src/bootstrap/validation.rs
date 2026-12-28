@@ -210,7 +210,8 @@ impl ValidatedBootstrapPlan {
     }
 
     /// The threads that may fold one statement. Its own thread takes in what they give meanwhile.
-    /// Unless set, 4 where the process may use 8 cores or more, else 1; see [`default_query_threads`].
+    /// Unless set, 4 where the process may use 8 cores or more, else 1; 1 also where
+    /// `query.extra_threads` is set below 3.
     pub fn query_threads(&self) -> usize {
         let config = self.candidate.config();
         let threads = config

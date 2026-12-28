@@ -3,7 +3,7 @@
 //! `grax`, `grax-cli`, `grax-server` and the benchmark harness), and `grax-storage`'s own dev edges.
 //!
 //! A test-only feature (`fault-injection`, `control-test`, `host-selectors`, `occupier-hold`,
-//! `edge-id-skip`) is requested only by a pinned dependency edge, and no feature table turns one on,
+//! `edge-id-skip`, `test-hooks`) is requested only by a pinned dependency edge, and no feature table turns one on,
 //! except as [`FORWARDS`] pins. Both are read from the declarations in `cargo metadata`, so an
 //! unreviewed edge, a feature request on an edge, or a `default` that enables a test feature is
 //! visible there. The support crates' own builds are also read from the resolved graph in
@@ -43,7 +43,10 @@ pub const CONSUMERS: [Consumer; 10] = [
         name: "grax-traverse",
         features: &["control-test"],
     },
-    consumer("grax-query"),
+    Consumer {
+        name: "grax-query",
+        features: &["test-hooks"],
+    },
     consumer("grax-import"),
     consumer("grax"),
     consumer("grax-cli"),
@@ -100,7 +103,7 @@ const fn with_features(
 /// its self-reference, which enables the test-only `fault-injection` feature), and each consumer's
 /// edges to `grax-storage` and to the other consumers. An edge that is not listed fails the rule, so
 /// a new one is a reviewed change.
-pub const EDGES: [Edge; 49] = [
+pub const EDGES: [Edge; 50] = [
     edge(STORAGE, "grax-testkit", DependencyKind::Dev),
     edge(STORAGE, "grax-index", DependencyKind::Dev),
     edge(STORAGE, "grax-topology", DependencyKind::Dev),
@@ -155,6 +158,12 @@ pub const EDGES: [Edge; 49] = [
     edge("grax-server", "grax-query", DependencyKind::Normal),
     edge("grax-server", STORAGE, DependencyKind::Normal),
     edge("grax-server", "grax-cli", DependencyKind::Dev),
+    with_features(
+        "grax-server",
+        "grax-query",
+        DependencyKind::Dev,
+        &["test-hooks"],
+    ),
     with_features(
         "grax-server",
         "grax-server",

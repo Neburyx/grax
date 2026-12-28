@@ -14,6 +14,8 @@ pub const LISTENER_PANIC: &str = "selected panic of the listener";
 pub const LISTENER_JOIN_FAILURE: &str = "selected failure at the join";
 pub const STEP_FAILURE: &str = "selected failure of a shutdown step";
 pub const COORDINATOR_PANIC: &str = "selected panic of the shutdown coordinator";
+/// Written again in `grax-query`, whose hook at a chunk of a split statement it is.
+pub const CHUNK_PANIC: &str = "grax-query test hook: a panic at a chunk";
 
 /// The failures of a start.
 pub const NAMES: [&str; 12] = [
@@ -47,7 +49,7 @@ pub const SERVING_NAMES: [&str; 9] = [
 
 /// The texts above that are not names of selectors.
 #[allow(dead_code)] // read by the check
-pub const TEXTS: [&str; 7] = [
+pub const TEXTS: [&str; 8] = [
     SELECTOR_VARIABLE,
     HOLD_DIRECTORY_VARIABLE,
     HOLDS_THREAD,
@@ -55,4 +57,5 @@ pub const TEXTS: [&str; 7] = [
     LISTENER_JOIN_FAILURE,
     STEP_FAILURE,
     COORDINATOR_PANIC,
+    CHUNK_PANIC,
 ];

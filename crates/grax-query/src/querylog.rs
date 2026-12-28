@@ -98,6 +98,19 @@ pub(crate) fn log_query(
     outcome: Result<u64, &ExecError>,
     ctx: QueryLogCtx<'_>,
 ) {
+    log_split_query(src, params, physical, duration, outcome, ctx, 1);
+}
+
+/// [`log_query`] of a statement that folded on `threads` threads.
+pub(crate) fn log_split_query(
+    src: &str,
+    params: &HashMap<String, Value>,
+    physical: &PhysicalParsedStatement,
+    duration: Duration,
+    outcome: Result<u64, &ExecError>,
+    ctx: QueryLogCtx<'_>,
+    threads: usize,
+) {
     let normalized = normalize(src);
     let hash = plan_hash(&render_plan(physical));
     let mut param_names: Vec<&str> = params.keys().map(String::as_str).collect();
@@ -120,6 +133,7 @@ pub(crate) fn log_query(
                 plan_hash = hash,
                 duration_us = duration.as_micros() as u64,
                 row_count,
+                threads,
                 status = "ok",
                 raw_statement = ?raw_statement,
                 raw_params = ?raw_params,
@@ -133,6 +147,7 @@ pub(crate) fn log_query(
                 param_names = ?param_names,
                 plan_hash = hash,
                 duration_us = duration.as_micros() as u64,
+                threads,
                 status = "error",
                 error_kind = error_kind(e),
                 raw_statement = ?raw_statement,

@@ -1,10 +1,11 @@
 //! The last reading of every series, and its rendering as text.
 
 use std::fmt::Write as _;
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use grax::log::DroppedEvents;
+use grax_query::QueryThreads;
 
 use super::catalogue::{Group, Kind, Metric, Signal, ENGINE, METRICS, UNIMPLEMENTED};
 use super::memory::HighWater;
@@ -71,6 +72,8 @@ pub(super) struct Registry {
     pub(super) high_water: HighWater,
     /// Read at each render.
     pub(super) log_dropped: OnceLock<DroppedEvents>,
+    /// Read at each render.
+    pub(super) query_threads: OnceLock<Arc<QueryThreads>>,
 }
 
 fn series_of(group: Group) -> impl Iterator<Item = Signal> {
@@ -90,6 +93,7 @@ fn index(group: Group) -> usize {
         Group::Health => 5,
         Group::Readiness => 6,
         Group::Log => 7,
+        Group::QueryThreads => 8,
     }
 }
 
@@ -98,6 +102,7 @@ impl Registry {
         Self {
             high_water: HighWater::default(),
             log_dropped: OnceLock::new(),
+            query_threads: OnceLock::new(),
             samples: Mutex::new(Group::ALL.map(|group| {
                 Sample {
                     observed: None,
@@ -216,6 +221,14 @@ impl Registry {
             ages[index(Group::Log)] = Some(Duration::ZERO);
             readings[index(Group::Log)] = vec![Reading::Value(dropped.count())].into_iter();
         }
+        if let Some(threads) = self.query_threads.get() {
+            ages[index(Group::QueryThreads)] = Some(Duration::ZERO);
+            readings[index(Group::QueryThreads)] = vec![
+                Reading::Value(u64::try_from(threads.in_use()).unwrap_or(u64::MAX)),
+                Reading::Value(threads.unserved()),
+            ]
+            .into_iter();
+        }
 
         let mut out = String::new();
         let mut unavailable = Vec::new();
@@ -332,7 +345,8 @@ fn answered(
         | Group::Index
         | Group::Process
         | Group::Recovery
-        | Group::Log => None,
+        | Group::Log
+        | Group::QueryThreads => None,
     }
 }
 

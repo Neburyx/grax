@@ -81,7 +81,7 @@ use crate::physical::{
     PhysicalVarTarget,
 };
 use crate::profile::{annotate, ProfileOutcome};
-use crate::querylog::{log_query, QueryLogCtx};
+use crate::querylog::{log_query, log_split_query, QueryLogCtx};
 use crate::statement::{OrderItem, ReturnItem};
 use crate::statement_catalog::StatementCatalog;
 use crate::stored_count::{skipped_operators, stored_total, Total};
@@ -3186,6 +3186,7 @@ where
         inner: sink,
         rows: 0,
     };
+    let folded_on = Rc::new(Cell::new(1));
     let result = chunked_into_sink(
         physical,
         scopes,
@@ -3200,13 +3201,24 @@ where
         batch_rows,
         profile,
         &mut counting,
-        threads.map_or(Threads::Each(1), Threads::Shared),
+        threads.map_or(Threads::Each(1), |threads| {
+            Threads::Shared(threads, Rc::clone(&folded_on))
+        }),
     );
     let outcome: Result<u64, &ExecError> = match &result {
         Ok(()) => Ok(counting.rows),
         Err(e) => Err(e),
     };
-    log_query(src, params, physical, start.elapsed(), outcome, ctx);
+    let elapsed = start.elapsed();
+    log_split_query(
+        src,
+        params,
+        physical,
+        elapsed,
+        outcome,
+        ctx,
+        folded_on.get(),
+    );
     result
 }
 

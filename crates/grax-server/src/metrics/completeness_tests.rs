@@ -2,7 +2,7 @@
 //! is published or listed as a gap.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -10,6 +10,7 @@ use axum::http::Request;
 use grax::log::{DroppedEvents, LogConfig, LogSink};
 use grax::{Database, StorageHealthState};
 use grax_core::MemoryGovernor;
+use grax_query::QueryThreads;
 use grax_storage::{
     Availability, Database as StorageDatabase, FaultPlan, Figure, FigureAnswer, FigureProperty,
     MeasurementAvailability, MemoryAccounting, StorageError,
@@ -524,6 +525,13 @@ const WANTED: &[(&str, &[&str])] = &[
     ),
     ("log records dropped", &["store_log_records_dropped_total"]),
     (
+        "statement threads",
+        &[
+            "store_query_extra_threads_in_use",
+            "store_query_splits_without_threads_total",
+        ],
+    ),
+    (
         "class: shared cache",
         &[
             "store_memory_class_info{class=\"shared_cache\",kind=\"capacity\"}",
@@ -590,6 +598,9 @@ const WANTED: &[(&str, &[&str])] = &[
 async fn every_signal_wanted_of_the_store_has_a_value_or_is_a_listed_gap() {
     let (_database, service) = service("completeness").await;
     service.sampler().watch_log(DroppedEvents::default());
+    service
+        .adopt_query_threads(Arc::new(QueryThreads::new(4, 3)))
+        .unwrap();
     service.record_recovery(
         Duration::from_millis(3),
         MeasurementAvailability::Available(0),

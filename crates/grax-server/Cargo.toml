@@ -99,6 +99,8 @@ grax-storage = { path = "../grax-storage", default-features = false, features = 
 # Unifies the `occupier-hold` and `host-selectors` features on for this crate's own test and bench targets. It takes no
 # default; a normal build never sees it.
 grax-server = { path = ".", default-features = false, features = ["host-selectors", "occupier-hold"] }
+# Unifies the fault at a chunk of a split statement on for this crate's own test targets.
+grax-query = { path = "../grax-query", default-features = false, features = ["test-hooks"] }
 # Test-only (Slice 13b): `tower::ServiceExt::oneshot` drives the `axum::Router` in-process, with no
 # socket bind. Never a production dependency (Slice 13b builds only the `Router`, not a served
 # binary).

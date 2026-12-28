@@ -44,10 +44,12 @@ pub(super) enum Group {
     Readiness,
     /// What the server's log counts.
     Log,
+    /// The threads that statements are split over.
+    QueryThreads,
 }
 
 impl Group {
-    pub(super) const ALL: [Self; 8] = [
+    pub(super) const ALL: [Self; 9] = [
         Self::Engine,
         Self::Files,
         Self::Index,
@@ -56,6 +58,7 @@ impl Group {
         Self::Health,
         Self::Readiness,
         Self::Log,
+        Self::QueryThreads,
     ];
 
     pub(super) fn label(self) -> &'static str {
@@ -68,6 +71,7 @@ impl Group {
             Self::Health => "health",
             Self::Readiness => "readiness",
             Self::Log => "log",
+            Self::QueryThreads => "query_threads",
         }
     }
 }
@@ -147,6 +151,8 @@ pub(super) enum Signal {
     /// One while this bound of the memory pressure classification is raised.
     PressureRaised(PressureKind),
     DroppedLogRecords,
+    QueryThreadsInUse,
+    QueryThreadsUnserved,
 }
 
 impl Signal {
@@ -1019,5 +1025,24 @@ pub(super) const METRICS: &[Metric] = &[
                installed. Only a server that installed the log reports it.",
         group: Group::Log,
         series: single!(DroppedLogRecords),
+    },
+    Metric {
+        name: "store_query_extra_threads_in_use",
+        unit: Unit::Count,
+        kind: Kind::Gauge,
+        help: "Threads that statements hold now beside their own, of query.extra_threads. Only a \
+               server with query.threads above 1 reports it.",
+        group: Group::QueryThreads,
+        series: single!(QueryThreadsInUse),
+    },
+    Metric {
+        name: "store_query_splits_without_threads_total",
+        unit: Unit::Count,
+        kind: Kind::Counter,
+        help: "Statements since the service started that could have been split and ran on one \
+               thread, too few extra threads being free. A statement not to be split is not counted. Only a server \
+               with query.threads above 1 reports it.",
+        group: Group::QueryThreads,
+        series: single!(QueryThreadsUnserved),
     },
 ];

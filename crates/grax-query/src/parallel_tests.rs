@@ -862,7 +862,9 @@ mod generated {
             graph(db, &values, &picks);
             LEADING.set(Some(8));
             let mut taken = 0;
-            for (pattern, filter, key, exact, float) in statements {
+            // The drawn statements may all match nothing; this one has a row for every edge.
+            let matching = (0, 0, 0, vec!["count(*)"], 0);
+            for (pattern, filter, key, exact, float) in statements.into_iter().chain([matching]) {
                 let pattern = PATTERNS[pattern];
                 let (filter, key) = (FILTERS[filter], KEYS[key]);
                 let exact = format!("MATCH {pattern} {filter} RETURN {key}{}", exact.join(", "));

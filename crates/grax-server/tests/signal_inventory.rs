@@ -44,7 +44,8 @@ const METRICS: &str = "
     store_observed_storage_health store_oldest_read_age_seconds store_oldest_snapshot_age_seconds
     store_oldest_snapshot_timestamp_seconds store_open_reads store_open_reads_max
     store_operator_in_progress store_operator_last_duration_seconds store_physical_bytes
-    store_process_resident_bytes store_process_resident_peak_bytes store_query_reserved_bytes
+    store_process_resident_bytes store_process_resident_peak_bytes store_query_extra_threads_in_use
+    store_query_reserved_bytes
     store_query_reserved_peak_bytes store_readiness store_readiness_generation
     store_readiness_hold_condition_observed store_readiness_hold_remaining_seconds
     store_readiness_reason store_reclaimable_bytes_estimate store_recovery_log_bytes_before_open
@@ -55,6 +56,7 @@ const METRICS: &str = "
     store_sst_count store_stored_bytes store_wal_bytes store_write_delay_rate_bytes_per_second
     store_write_stopped
     counter: store_keyspace_flushes_total store_log_records_dropped_total
+    store_query_splits_without_threads_total
     store_operator_requests_total store_operator_started_total
     store_scheduler_idle_waits_total store_scheduler_segments_started_total
     store_write_stalls_total

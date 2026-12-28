@@ -22,7 +22,8 @@ mod seam_texts;
 /// Text every build of the server holds, so that a file that is not the server does not pass.
 const SERVER: &str = "event=starting";
 
-const SEAM_FEATURES: &str = "host-selectors,occupier-hold,grax-storage/fault-injection";
+const SEAM_FEATURES: &str =
+    "host-selectors,occupier-hold,grax-storage/fault-injection,grax-query/test-hooks";
 
 fn markers() -> impl Iterator<Item = &'static str> {
     let names = seam_texts::NAMES.iter().chain(&seam_texts::SERVING_NAMES);

@@ -13,6 +13,7 @@ use std::sync::{
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use grax::log::DroppedEvents;
+use grax_query::QueryThreads;
 use grax_storage::{
     resident_size, Availability, ConformanceSample, Database, Figure, IndexState, IndexSummary,
     IndexSummaryUnavailable, MeasurementAvailability, MemoryAccounting, StorageError,
@@ -204,6 +205,11 @@ impl Sampler {
         let _ = self.registry.log_dropped.set(dropped);
     }
 
+    /// Has each render read what the service's statements hold of `threads`.
+    pub(crate) fn watch_query_threads(&self, threads: Arc<QueryThreads>) {
+        let _ = self.registry.query_threads.set(threads);
+    }
+
     /// Ask the thread to end, without waiting for it. No read starts after it has seen this.
     pub(crate) fn stop(&self) {
         self.thread.stop(|stop| {
@@ -250,7 +256,7 @@ pub(super) fn sample(registry: &Registry, store: &Database, group: Group, began:
             });
         }
         // Not sampled.
-        Group::Recovery | Group::Health | Group::Readiness | Group::Log => {}
+        Group::Recovery | Group::Health | Group::Readiness | Group::Log | Group::QueryThreads => {}
     }
 }
 
@@ -437,7 +443,9 @@ fn engine_reading(signals: &StoreSignals, signal: Signal) -> Reading {
         | Signal::HoldObserved(..)
         | Signal::HoldRemaining(_)
         | Signal::ResidentOverCeiling
-        | Signal::DroppedLogRecords => Reading::Unavailable(Reason::NotSampled),
+        | Signal::DroppedLogRecords
+        | Signal::QueryThreadsInUse
+        | Signal::QueryThreadsUnserved => Reading::Unavailable(Reason::NotSampled),
         // Read by `memory_reading`.
         Signal::ClassInfo(_)
         | Signal::ClassBound(_)
@@ -520,6 +528,8 @@ fn file_reading(signals: &StoreFileSignals, signal: Signal) -> Reading {
         | Signal::HoldRemaining(_)
         | Signal::ResidentOverCeiling
         | Signal::PressureRaised(_)
-        | Signal::DroppedLogRecords => Reading::Unavailable(Reason::NotSampled),
+        | Signal::DroppedLogRecords
+        | Signal::QueryThreadsInUse
+        | Signal::QueryThreadsUnserved => Reading::Unavailable(Reason::NotSampled),
     }
 }

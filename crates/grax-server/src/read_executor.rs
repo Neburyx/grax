@@ -1710,6 +1710,7 @@ impl ServerReadExecutor {
             parsed: Some(parsed),
             params,
             request_id,
+            query_threads: self.query_threads.get().cloned(),
             registration,
         };
 
@@ -2334,6 +2335,7 @@ struct DispatchReadUnwindOwner {
     parsed: Option<ParsedStatement>,
     params: ChargedParams,
     request_id: Option<Arc<str>>,
+    query_threads: Option<Arc<QueryThreads>>,
 
     /// MUST remain the physically last field: no production field may ever be added after it. Rust's
     /// generated field drop must release every other task-owned resource before this Reader
@@ -2439,18 +2441,26 @@ fn run_dispatch_read(mut owner: DispatchReadUnwindOwner, #[cfg(test)] hook: Test
                         panic!("grax-server test: injected post-prepare dispatch-read panic");
                     }
                     let caps = dispatched.default_caps();
-                    execute_dispatched_statement(
+                    let note = owner
+                        .query_threads
+                        .as_ref()
+                        .and_then(|threads| dispatched.split_note(threads));
+                    let mut result = execute_dispatched_statement(
                         &owner.src,
                         dispatched,
                         &owner.params,
                         db.governor(),
                         caps,
                         QueryLogCtx::with_request_id(owner.request_id.as_deref()),
-                    )
-                    .map_err(ServerReadError::Statement)
-                    .map(|outcome| ResolvedStatementOutcome {
-                        outcome,
-                        names: OwnedEntityNames::empty(db.governor()),
+                    );
+                    if let Some(note) = note {
+                        note.add_to(&mut result);
+                    }
+                    result.map_err(ServerReadError::Statement).map(|outcome| {
+                        ResolvedStatementOutcome {
+                            outcome,
+                            names: OwnedEntityNames::empty(db.governor()),
+                        }
                     })
                 })
         }));

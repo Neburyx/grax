@@ -5398,7 +5398,7 @@ mod phase5_statement {
 
     /// The exact default-success field-key set (`grax_query::querylog::log_query`'s `Ok` arm) -- no more,
     /// no fewer. Includes the Slice 16a `request_id` correlation field (empty when no id was supplied).
-    const SUCCESS_LOG_KEYS: [&str; 9] = [
+    const SUCCESS_LOG_KEYS: [&str; 10] = [
         "duration_us",
         "normalized_statement",
         "param_names",
@@ -5408,11 +5408,12 @@ mod phase5_statement {
         "request_id",
         "row_count",
         "status",
+        "threads",
     ];
 
     /// The exact default-error field-key set (`grax_query::querylog::log_query`'s `Err` arm) -- no more,
     /// no fewer. Includes the Slice 16a `request_id` correlation field (empty when no id was supplied).
-    const ERROR_LOG_KEYS: [&str; 9] = [
+    const ERROR_LOG_KEYS: [&str; 10] = [
         "duration_us",
         "error_kind",
         "normalized_statement",
@@ -5422,6 +5423,7 @@ mod phase5_statement {
         "raw_statement",
         "request_id",
         "status",
+        "threads",
     ];
 
     /// Slice 05f5 review correction, finding 1: run one successful `execute_statement` call under the

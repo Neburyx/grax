@@ -103,7 +103,16 @@ more and the expansions from it. Writes, `EXPLAIN`, `PROFILE` and reads in a wri
 not split. A statement takes what is free and never waits for more: with fewer than 3 free, it runs on
 its own thread. The threads work within the same memory budget, and a statement that is refused memory
 is run again on one thread. A `Float` sum or average of a split statement can differ in its last
-digits from one thread's. Code that starts its own service gives it
+digits from one thread's.
+
+`EXPLAIN` of a read that may be split shows `split: id ranges` on that aggregation; whether it gets
+threads depends on what is free when it runs. `PROFILE` runs on one thread and shows
+`split: not under PROFILE` there, so its `Float` digits can differ from the plain read's. The query
+log's `threads` field gives the threads a statement folded on, 1 when it was not split, and
+`GET /metrics` gives `store_query_extra_threads_in_use` and
+`store_query_splits_without_threads_total`.
+
+Code that starts its own service gives it
 `ExecutionService::adopt_query_threads`.
 
 ```toml
@@ -704,6 +713,7 @@ shutdown has closed admission.
 | `store_recovery_open_seconds`, `store_recovery_log_bytes_before_open` | how long the open took, and the log bytes there before it (not what was replayed) |
 | `store_memory_pressure_raised` | 1 for each bound of memory pressure whose usage is at (governed) or above (the others) the database's configured share of it: governed, write buffers, cache, pinned |
 | `store_log_records_dropped_total` | log records dropped because the log's queue was full or closed |
+| `store_query_extra_threads_in_use`, `store_query_splits_without_threads_total` | the extra threads statements hold now, and the statements since the start that could have been split and found too few free; only with `query.threads` above 1 |
 | `store_health_state`, `store_background_errors` | 1 for the current health state, and the engine's count of background errors since open |
 | `store_readiness`, `store_readiness_reason`, `store_readiness_generation` | the answer `GET /health` gives, its reasons and its generation, taken at the scrape |
 | `store_service_state`, `store_memory_pressure`, `store_observed_storage_health` | the service's state, the memory pressure that can be claimed, and the health the last poll found |

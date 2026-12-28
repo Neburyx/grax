@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 description = "Grax query engine: lexer, parser, AST, planner, executor (P4)."
 
+[features]
+# Test seam, off in every production build: a panic or a hold at one chunk of a split statement.
+test-hooks = []
+
 [dependencies]
 grax-core.workspace = true
 grax-traverse = { path = "../grax-traverse", default-features = false }

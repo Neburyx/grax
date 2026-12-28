@@ -1766,7 +1766,9 @@ impl ExecutionService {
     /// Lets the service's plain reads split their folds over `threads`. Gives them back if it
     /// already has some.
     pub fn adopt_query_threads(&self, threads: Arc<QueryThreads>) -> Result<(), Arc<QueryThreads>> {
-        self.read_executor.query_threads.set(threads)
+        self.read_executor.query_threads.set(threads.clone())?;
+        self.sampler.watch_query_threads(threads);
+        Ok(())
     }
 
     /// The threads given to [`ExecutionService::adopt_query_threads`], if any.

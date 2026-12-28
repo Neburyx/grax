@@ -10,7 +10,7 @@
 //! records, the parts have to have given as many nodes as the label counts; if not, one thread
 //! scans the label again and reports it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::RangeInclusive;
 use std::rc::Rc;
@@ -27,10 +27,12 @@ use grax_topology::{StoreProductTopology, TopologyError};
 use grax_traverse::{Aggregate, Caps, ExecCtx, Folded, NoProfile, Parts, TraverseError};
 
 use crate::eval::{ParameterSets, SharedSets};
-use crate::execute::{compile_part, ExecError, SplitPlan};
+use crate::execute::{compile_part, writes, ExecError, SplitPlan};
 use crate::label_bitmap::{LabelBitmaps, SharedBitmaps};
 use crate::physical::{PhysicalOp, PhysicalPlan};
+use crate::physical::{PhysicalParsedStatement, PhysicalStatement};
 use crate::statement_catalog::StatementCatalog;
+use crate::stored_count::stored_total;
 use crate::Slot;
 
 /// The chunks a label is cut into. It does not depend on the threads, so that the rows are added
@@ -130,8 +132,10 @@ pub(crate) struct Split<'t> {
 #[derive(Debug)]
 pub struct QueryThreads {
     each: usize,
+    extra: usize,
     free: AtomicUsize,
     split: AtomicU64,
+    unserved: AtomicU64,
 }
 
 impl QueryThreads {
@@ -139,14 +143,26 @@ impl QueryThreads {
     pub fn new(each: usize, extra: usize) -> Self {
         Self {
             each,
+            extra,
             free: AtomicUsize::new(extra),
             split: AtomicU64::new(0),
+            unserved: AtomicU64::new(0),
         }
     }
 
     /// The threads beside the statements' own that nothing holds now.
     pub fn free(&self) -> usize {
         self.free.load(Ordering::Relaxed)
+    }
+
+    /// The threads beside the statements' own that statements hold now.
+    pub fn in_use(&self) -> usize {
+        self.extra.saturating_sub(self.free())
+    }
+
+    /// How many folds could have been split and were given no threads.
+    pub fn unserved(&self) -> u64 {
+        self.unserved.load(Ordering::Relaxed)
     }
 
     /// How many folds have been given threads.
@@ -161,12 +177,18 @@ impl QueryThreads {
             let extra = free.min(wanted.saturating_sub(1));
             (extra + 1 >= LEAST_SPLIT_THREADS).then_some(extra)
         };
-        let free = self
+        let taken = self
             .free
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |free| {
                 extra(free).map(|extra| free - extra)
-            })
-            .ok()?;
+            });
+        let Ok(free) = taken else {
+            // A fold of too few pieces is not one that waited on others.
+            if wanted >= LEAST_SPLIT_THREADS {
+                self.unserved.fetch_add(1, Ordering::Relaxed);
+            }
+            return None;
+        };
         self.split.fetch_add(1, Ordering::Relaxed);
         extra(free).map(|extra| Taken { from: self, extra })
     }
@@ -189,22 +211,23 @@ impl Drop for Taken<'_> {
 pub(crate) enum Threads {
     /// This many, whatever else runs.
     Each(usize),
-    /// What is free of a server's, under its least sizes.
-    Shared(Arc<QueryThreads>),
+    /// What is free of a server's, under its least sizes. The cell is told the threads that
+    /// folded, for the statement's log.
+    Shared(Arc<QueryThreads>, Rc<Cell<usize>>),
 }
 
 impl Threads {
     fn each(&self) -> usize {
         match self {
             Self::Each(each) => *each,
-            Self::Shared(shared) => shared.each,
+            Self::Shared(shared, _) => shared.each,
         }
     }
 
     pub(crate) fn may_split(&self) -> bool {
         match self {
             Self::Each(each) => *each > 1,
-            Self::Shared(shared) => shared.each >= LEAST_SPLIT_THREADS,
+            Self::Shared(shared, _) => shared.each >= LEAST_SPLIT_THREADS,
         }
     }
 }
@@ -354,6 +377,8 @@ impl Worker<'_> {
             tests::cancel(self.cancel_at, chunk, &self.cancel);
             #[cfg(test)]
             self.faults.come_to(chunk, halt, self.scanned);
+            #[cfg(feature = "test-hooks")]
+            hooks::come_to(chunk, Some(&halt.tokens[chunk]));
             let part = self.chunk(
                 ids.clone(),
                 None,
@@ -440,6 +465,68 @@ impl Worker<'_> {
     }
 }
 
+/// The chunks of `label`'s ids, ascending and apart; none if its scan is not to be split.
+fn chunk_ranges(
+    read: &SnapshotRead,
+    label: LabelId,
+    threads: &Threads,
+) -> Result<Vec<RangeInclusive<u64>>, TraverseError> {
+    let rows = read.label_cardinality(label)?;
+    let small = matches!(threads, Threads::Shared(..)) && rows < least_nodes();
+    if small || rows <= leading_rows() {
+        return Ok(Vec::new());
+    }
+    let ranges = read.label_ranges(label.get())?;
+    let count = ranges.len().min(CHUNKS);
+    Ok((0..count)
+        .map(|i| {
+            let first = i * ranges.len() / count;
+            let last = (i + 1) * ranges.len() / count - 1;
+            *ranges[first].start()..=*ranges[last].end()
+        })
+        .collect())
+}
+
+/// Where the aggregation that `threads` would be asked for stands in the plan of `physical`, as
+/// the steps to it from the first segment's root. What the statements running then leave free
+/// decides whether it gets any.
+pub(crate) fn split_at(
+    read: &SnapshotRead,
+    physical: &PhysicalParsedStatement,
+    threads: &Arc<QueryThreads>,
+) -> Option<usize> {
+    let threads = Threads::Shared(Arc::clone(threads), Rc::default());
+    if !threads.may_split() || writes(physical) {
+        return None;
+    }
+    let PhysicalStatement::Query(query) = &physical.statement else {
+        return None;
+    };
+    let mut plan = query.segments.first()?;
+    for steps in 0.. {
+        if let PhysicalPlan::Aggregate { input, items, .. } = plan {
+            if let Some(label) = anchor(input) {
+                if stored_total(input, items).is_some() {
+                    return None;
+                }
+                // An error is the execution's to report.
+                let chunks = chunk_ranges(read, label, &threads).ok()?;
+                return (chunks.len() > 1).then_some(steps);
+            }
+        }
+        plan = match plan {
+            PhysicalPlan::Selection { input, .. }
+            | PhysicalPlan::Projection { input, .. }
+            | PhysicalPlan::Aggregate { input, .. }
+            | PhysicalPlan::OrderBy { input, .. }
+            | PhysicalPlan::Skip { input, .. }
+            | PhysicalPlan::Limit { input, .. } => input,
+            _ => return None,
+        };
+    }
+    None
+}
+
 impl Split<'_> {
     fn worker<'a>(&'a self, scanned: &'a Scanned) -> Worker<'a> {
         Worker {
@@ -462,24 +549,6 @@ impl Split<'_> {
             #[cfg(test)]
             faults: tests::FAULTS.get(),
         }
-    }
-
-    /// The chunks of the label's ids, ascending and apart.
-    fn chunks(&self) -> Result<Vec<RangeInclusive<u64>>, TraverseError> {
-        let rows = self.read.label_cardinality(self.label)?;
-        let small = matches!(self.threads, Threads::Shared(_)) && rows < least_nodes();
-        if small || rows <= leading_rows() {
-            return Ok(Vec::new());
-        }
-        let ranges = self.read.label_ranges(self.label.get())?;
-        let count = ranges.len().min(CHUNKS);
-        Ok((0..count)
-            .map(|i| {
-                let first = i * ranges.len() / count;
-                let last = (i + 1) * ranges.len() / count - 1;
-                *ranges[first].start()..=*ranges[last].end()
-            })
-            .collect())
     }
 
     /// The whole input folded, if the scans of its chunks gave what the label counts.
@@ -510,7 +579,7 @@ impl Split<'_> {
         ctx: &ExecCtx<'_, P>,
         scanned: &Scanned,
     ) -> Result<Folded, Failed> {
-        let chunks = self.chunks()?;
+        let chunks = chunk_ranges(self.read, self.label, &self.threads)?;
         if chunks.len() < 2 {
             return Err(Failed::Refused);
         }
@@ -526,7 +595,7 @@ impl Split<'_> {
         let halt = Halt::new(chunks.len(), self.cancel.as_ref());
         let (mut failed, mut panicked) = (None, None);
         let mut taken = None;
-        if let Threads::Shared(threads) = &self.threads {
+        if let Threads::Shared(threads, _) = &self.threads {
             taken = threads.take(wanted);
             if taken.is_none() {
                 // The same pieces, here: the answer is the same whether threads are free or not.
@@ -545,6 +614,9 @@ impl Split<'_> {
             }
         }
         let threads = taken.as_ref().map_or(wanted, |taken| taken.extra + 1);
+        if let Threads::Shared(_, folded_on) = &self.threads {
+            folded_on.set(threads);
+        }
         let (send, receive) = mpsc::channel();
         let (next, halt, chunks, shared) = (&next, &halt, &chunks, &shared);
         std::thread::scope(|scope| {
@@ -642,6 +714,8 @@ impl Split<'_> {
         for ids in chunks {
             #[cfg(test)]
             worker.faults.lead(done);
+            #[cfg(feature = "test-hooks")]
+            hooks::come_to(done, self.cancel.as_ref());
             let into = worker.chunk(
                 ids.clone(),
                 folded,
@@ -723,6 +797,75 @@ fn count_refusal() {
 fn count_part() {
     #[cfg(test)]
     tests::PARTS.with(|parts| parts.set(parts.get() + 1));
+}
+
+/// A fault at one chunk of a split fold, for the tests of a whole server.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod hooks {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::{Duration, Instant};
+
+    use grax_core::CancellationToken;
+
+    /// What happens to the thread that comes to the chunk `at`: it panics, or it is held until
+    /// [`release`](Self::release) or the chunk's cancel. Chunk 0 is the statement's own thread's.
+    #[derive(Debug)]
+    pub struct ChunkFault {
+        at: usize,
+        panics: bool,
+        reached: AtomicBool,
+        released: AtomicBool,
+    }
+
+    impl ChunkFault {
+        pub fn reached(&self) -> bool {
+            self.reached.load(Ordering::SeqCst)
+        }
+
+        pub fn release(&self) {
+            self.released.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// One fault for the whole process.
+    static FAULT: Mutex<Option<Arc<ChunkFault>>> = Mutex::new(None);
+
+    fn fault() -> std::sync::MutexGuard<'static, Option<Arc<ChunkFault>>> {
+        FAULT.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn set(at: usize, panics: bool) -> Arc<ChunkFault> {
+        let set = Arc::new(ChunkFault {
+            at,
+            panics,
+            reached: AtomicBool::new(false),
+            released: AtomicBool::new(false),
+        });
+        *fault() = Some(Arc::clone(&set));
+        set
+    }
+
+    pub fn clear() {
+        *fault() = None;
+    }
+
+    pub(super) fn come_to(chunk: usize, cancel: Option<&CancellationToken>) {
+        let Some(fault) = fault().clone().filter(|fault| fault.at == chunk) else {
+            return;
+        };
+        fault.reached.store(true, Ordering::SeqCst);
+        assert!(!fault.panics, "grax-query test hook: a panic at a chunk");
+        // Bounded, so that a test that fails does not hang.
+        let until = Instant::now() + Duration::from_secs(30);
+        while !fault.released.load(Ordering::SeqCst)
+            && !cancel.is_some_and(CancellationToken::is_cancelled)
+            && Instant::now() < until
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 }
 
 #[cfg(test)]

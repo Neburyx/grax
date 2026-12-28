@@ -77,6 +77,9 @@ pub use execute::{
     execute_write_product, ChunkSink, ExecError, ExecSink, ResultSet, StatementRecords,
 };
 pub use explain::{render_plan, render_plan_logged, PlanArg, PlanDocument, PlanNode};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use parallel::hooks;
 pub use parallel::{QueryThreads, LEAST_SPLIT_THREADS};
 // Re-export the traversal `Caps` construction so a downstream crate that only depends on `grax-query`
 // (e.g. `grax-server`'s writer-lane dispatch job, Phase 5 Slice 14c) can supply the standard

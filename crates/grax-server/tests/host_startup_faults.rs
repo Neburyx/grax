@@ -441,6 +441,44 @@ const PANICS: [Fault; 3] = [Fault::WritePanic, Fault::FlushPanic, Fault::BombPan
 const STARTUP: [usize; 4] = [0, 1, 8, STARTUP_LINES - 1];
 
 #[test]
+fn the_start_says_when_no_statement_will_be_split() {
+    const CASES: [(&str, &str); 3] = [
+        (
+            "threads = 3\nextra_threads = 8",
+            "threads=3 extra=8 split=off reason=\"nothing is split below 4 threads\"",
+        ),
+        (
+            "threads = 4\nextra_threads = 2",
+            "threads=4 extra=2 split=off reason=\"a split needs 3 extra threads or more\"",
+        ),
+        ("threads = 4\nextra_threads = 3", "threads=4 extra=3"),
+    ];
+    in_children(
+        "the_start_says_when_no_statement_will_be_split",
+        CASES.len(),
+        |cases| {
+            for (settings, said) in CASES {
+                if !cases.take() {
+                    continue;
+                }
+                let directory = PathBuf::from(std::env::var_os(DIRECTORY).unwrap());
+                let config = format!("config_version = 1\n[query]\n{settings}\n");
+                std::fs::write(directory.join("threads.toml"), config).unwrap();
+                let outcome = host(&["--config", "threads.toml"], &[], false);
+                assert_eq!(outcome.class, ExitClass::Clean, "{:?}", outcome.lines);
+                let lines: Vec<_> = outcome
+                    .lines
+                    .iter()
+                    .filter_map(|line| line.split_once("event=query_threads "))
+                    .collect();
+                assert_eq!(lines.len(), 1, "{:?}", outcome.lines);
+                assert_eq!(lines[0].1, format!("{said}\n"));
+            }
+        },
+    );
+}
+
+#[test]
 fn a_startup_line_that_returns_an_error_refuses_the_service() {
     in_children(
         "a_startup_line_that_returns_an_error_refuses_the_service",

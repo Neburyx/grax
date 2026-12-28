@@ -39,10 +39,11 @@
 //! caller's good behavior.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use grax_core::{CancellationToken, Deadline, MemoryGovernor, StatementFailure};
-use grax_core::{StatementOutcome, Value};
+use grax_core::{PublicPlanArg, StatementOutcome, Value};
 use grax_storage::{Database, IndexStatement, RefCatalog, SnapshotRead};
 use grax_storage::{StorageError, WriteTxn};
 use grax_topology::TopologyImpl;
@@ -55,6 +56,7 @@ use crate::execute::{
 };
 use crate::explain::render_plan_with_caps;
 use crate::outcome::{result_set_into_rows_outcome, result_set_into_write_outcome};
+use crate::parallel::{self, QueryThreads};
 use crate::parser::{parse_statement, ParseError};
 use crate::physical::PhysicalParsedStatement;
 use crate::prepare::{
@@ -99,6 +101,35 @@ enum DispatchedInner<'db> {
     },
 }
 
+/// The `split` argument of the plan of an `EXPLAIN` or `PROFILE`.
+#[derive(Debug, Clone, Copy)]
+pub struct SplitNote {
+    /// The steps from the first segment's root to the aggregation.
+    steps: usize,
+    value: &'static str,
+}
+
+impl SplitNote {
+    /// Adds the argument to the plan of `result`, a failed `PROFILE`'s partial one included.
+    pub fn add_to(self, result: &mut Result<StatementOutcome, StatementFailure>) {
+        let plan = match result {
+            Ok(StatementOutcome::Plan { plan }) => Some(plan),
+            Ok(_) => None,
+            Err(failure) => failure.partial_plan.as_mut(),
+        };
+        let mut node = plan.and_then(|plan| plan.segments.first_mut());
+        for _ in 0..self.steps {
+            node = node.and_then(|node| node.children.first_mut());
+        }
+        if let Some(node) = node {
+            node.args.push(PublicPlanArg {
+                name: "split".to_owned(),
+                value: self.value.to_owned(),
+            });
+        }
+    }
+}
+
 /// The routed, prepared value dispatch produces. Opaque on purpose (review correction, see this
 /// module's top doc): `db`/`inner` are private, so no caller outside this module can read, replace,
 /// or reconstruct either field — the only public operations are [`DispatchedStatement::lane`] and
@@ -111,6 +142,21 @@ pub struct DispatchedStatement<'db> {
 }
 
 impl<'db> DispatchedStatement<'db> {
+    /// What this statement's plan says of a split on a server with `threads`: only an `EXPLAIN`
+    /// or `PROFILE` of a read that such a server would split says anything. Ask before the
+    /// statement is executed, for it reads the snapshot the statement holds.
+    pub fn split_note(&self, threads: &Arc<QueryThreads>) -> Option<SplitNote> {
+        let DispatchedInner::Read { snapshot, prepared } = &self.inner else {
+            return None;
+        };
+        let value = match prepared.physical.modifier? {
+            StatementModifier::Explain => "id ranges",
+            StatementModifier::Profile => "not under PROFILE",
+        };
+        let steps = parallel::split_at(snapshot, &prepared.physical, threads)?;
+        Some(SplitNote { steps, value })
+    }
+
     /// The [`StatementClass`] lane [`dispatch_parsed_statement`] selected for this statement —
     /// read-only introspection that exposes no transaction, view, prepared statement, or database
     /// handle.

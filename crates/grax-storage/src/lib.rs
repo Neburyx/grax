@@ -725,6 +725,10 @@ pub trait QueryReadProduct:
     fn reads_one_snapshot(&self) -> bool {
         false
     }
+    /// This product as a committed snapshot, which alone can be forked and read by id ranges.
+    fn as_snapshot(&self) -> Option<&SnapshotRead> {
+        None
+    }
     /// Whether a node has `label`: `None` when the node is absent. A snapshot keeps the record
     /// for the property reads that follow.
     fn node_has_label(&self, id: NodeId, label: LabelId) -> Result<Option<bool>, StorageError>;
@@ -1271,6 +1275,10 @@ impl LocalTraversalReadProduct for LocalRead<'_> {
 impl QueryReadProduct for SnapshotRead {
     fn reads_one_snapshot(&self) -> bool {
         true
+    }
+
+    fn as_snapshot(&self) -> Option<&SnapshotRead> {
+        Some(self)
     }
 
     fn node(&self, id: NodeId, db: DatabaseId) -> Result<Option<NodeSnapshot>, StorageError> {

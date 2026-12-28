@@ -6,7 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::mem::size_of;
 use std::rc::Rc;
 
-use grax_core::{DatabaseId, MemoryOwner, Reservation, Value};
+use grax_core::{DatabaseId, Reservation, Value};
 
 use crate::cell::EvalCell;
 use crate::error::TraverseError;
@@ -19,6 +19,8 @@ use crate::profile::ProfileSink;
 
 mod by_node;
 use by_node::{ByKey, Partials, SAMPLE_ROWS};
+mod parts;
+pub use parts::{Folded, Parts};
 
 /// One aggregate function. `count` is two kinds: `count(*)` counts rows, `count(e)` non-null values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,6 +303,7 @@ pub struct Aggregate<'t, P> {
     told_by_key: Option<Rc<Cell<bool>>>,
     pending: VecDeque<Group>,
     reservation: Option<Reservation>,
+    parts: Option<Box<dyn Parts<P> + 't>>,
 }
 
 impl<'t, P> Aggregate<'t, P> {
@@ -322,6 +325,7 @@ impl<'t, P> Aggregate<'t, P> {
             told_by_key: None,
             pending: VecDeque::new(),
             reservation: None,
+            parts: None,
         }
     }
 
@@ -341,21 +345,88 @@ impl<'t, P> Aggregate<'t, P> {
     }
 }
 
+impl<P> Aggregate<'_, P> {
+    /// The index of `keys`' group, opened and charged first if it is new.
+    fn open(
+        &self,
+        keys: Vec<EvalCell>,
+        index: &mut HashMap<GroupKey, usize>,
+        table: &mut Vec<Group>,
+        reservation: &mut Reservation,
+    ) -> Result<usize, TraverseError> {
+        let (key, key_bytes) = GroupKey::of_cells(keys.iter())?;
+        if let Some(&at) = index.get(&key) {
+            return Ok(at);
+        }
+        let mut bytes = key_bytes
+            .saturating_add(self.aggs.len().saturating_mul(size_of::<Accumulator>()))
+            .saturating_add(size_of::<Group>())
+            .saturating_add(size_of::<(GroupKey, usize)>());
+        for cell in &keys {
+            bytes = bytes
+                .saturating_add(size_of::<EvalCell>())
+                .saturating_add(cell_bytes(cell, 0)?);
+        }
+        reservation.try_grow(bytes)?;
+        let accs = self.aggs.iter().map(|a| Accumulator::new(a.kind)).collect();
+        table.push(Group { keys, accs });
+        index.insert(key, table.len() - 1);
+        Ok(table.len() - 1)
+    }
+}
+
 impl<P: ProfileSink> Aggregate<'_, P> {
     fn drain(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<(), TraverseError> {
         let Some(mut input) = self.input.take() else {
             return Ok(());
         };
-        let mut reservation = ctx.governor.try_reserve(MemoryOwner::Query, 0)?;
-        let mut index: HashMap<GroupKey, usize> = HashMap::new();
-        let mut table: Vec<Group> = Vec::new();
-        if self.groups.is_empty() {
-            self.open(Vec::new(), &mut index, &mut table, &mut reservation)?;
-        }
-        let mut partials = match self.by_node {
-            Some(slot) => Some((slot, Partials::new(ctx.governor, self.sample)?)),
+        let in_parts = match self.parts.take() {
+            Some(mut parts) => parts.fold(self, ctx)?,
             None => None,
         };
+        let mut folded = match in_parts {
+            Some(folded) => folded,
+            None => {
+                let folded = self.start_fold(ctx.governor)?;
+                let folded = self.fold(folded, input.as_mut(), frame, ctx)?;
+                folded.expect("only a part gives a fold up")
+            }
+        };
+        if let Some((slot, open)) = folded.partials.take() {
+            self.flush(slot, open, frame, ctx, folded.by_key())?;
+        }
+        // An input that ends without pulling its own input again leaves that row's cells here,
+        // charged by an operator that the input's drop releases. Only the out slots are read above.
+        frame.clear_slots();
+        self.pending = folded.table.into();
+        self.reservation = Some(folded.reservation);
+        Ok(())
+    }
+
+    /// Folds every row of `input` into `into`. `None` only for a part whose partial table was
+    /// refused.
+    ///
+    /// The fold is taken by value so that the row loop has its parts in locals of its own.
+    pub fn fold(
+        &self,
+        into: Folded,
+        input: &mut dyn Operator<P>,
+        frame: &mut Frame,
+        ctx: &ExecCtx<'_, P>,
+    ) -> Result<Option<Folded>, TraverseError> {
+        let Folded {
+            mut partials,
+            mut index,
+            mut table,
+            mut reservation,
+            mut rows,
+            part,
+        } = into;
+        if self.by_node.is_some() && partials.is_none() {
+            if let Some(told) = &self.told_by_key {
+                told.set(true);
+            }
+        }
         // A row's arguments, taken before its partial group takes them in.
         let mut cells = Vec::new();
         loop {
@@ -363,6 +434,7 @@ impl<P: ProfileSink> Aggregate<'_, P> {
             if !input.next(frame, ctx)? {
                 break;
             }
+            rows += 1;
             if let Some((slot, mut open)) = partials.take() {
                 let node = match frame.get(slot) {
                     EvalCell::NodeRef(id) => Some(Some(*id)),
@@ -383,6 +455,9 @@ impl<P: ProfileSink> Aggregate<'_, P> {
                         partials = Some((slot, open));
                         continue;
                     }
+                }
+                if part {
+                    return Ok(None);
                 }
                 // Refused, or not worth it: the rows so far become groups by key, and the rest
                 // are folded as they come. A row the sample ended on has been taken in.
@@ -411,20 +486,14 @@ impl<P: ProfileSink> Aggregate<'_, P> {
             }
             cells.clear();
         }
-        if let Some((slot, open)) = partials {
-            let by_key = ByKey {
-                index: &mut index,
-                table: &mut table,
-                reservation: &mut reservation,
-            };
-            self.flush(slot, open, frame, ctx, by_key)?;
-        }
-        // An input that ends without pulling its own input again leaves that row's cells here,
-        // charged by an operator that the input's drop releases. Only the out slots are read above.
-        frame.clear_slots();
-        self.pending = table.into();
-        self.reservation = Some(reservation);
-        Ok(())
+        Ok(Some(Folded {
+            partials,
+            index,
+            table,
+            reservation,
+            rows,
+            part,
+        }))
     }
 
     /// The frame's key cells, an unbound one as `NULL`.
@@ -436,34 +505,6 @@ impl<P: ProfileSink> Aggregate<'_, P> {
                 cell => Ok(cell),
             })
             .collect()
-    }
-
-    /// The index of `keys`' group, opened and charged first if it is new.
-    fn open(
-        &self,
-        keys: Vec<EvalCell>,
-        index: &mut HashMap<GroupKey, usize>,
-        table: &mut Vec<Group>,
-        reservation: &mut Reservation,
-    ) -> Result<usize, TraverseError> {
-        let (key, key_bytes) = GroupKey::of_cells(keys.iter())?;
-        if let Some(&at) = index.get(&key) {
-            return Ok(at);
-        }
-        let mut bytes = key_bytes
-            .saturating_add(self.aggs.len().saturating_mul(size_of::<Accumulator>()))
-            .saturating_add(size_of::<Group>())
-            .saturating_add(size_of::<(GroupKey, usize)>());
-        for cell in &keys {
-            bytes = bytes
-                .saturating_add(size_of::<EvalCell>())
-                .saturating_add(cell_bytes(cell, 0)?);
-        }
-        reservation.try_grow(bytes)?;
-        let accs = self.aggs.iter().map(|a| Accumulator::new(a.kind)).collect();
-        table.push(Group { keys, accs });
-        index.insert(key, table.len() - 1);
-        Ok(table.len() - 1)
     }
 
     fn advance(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {

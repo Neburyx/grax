@@ -114,6 +114,9 @@ const STORED_COUNT_ITEMS: [&str; 2] = ["StoredCount", "TotalFn"];
 
 const CONTROL_ITEMS: [&str; 1] = ["check_control"];
 
+/// Folding an aggregation in parts.
+const PART_ITEMS: [&str; 3] = ["Folded", "Parts", "LabelRangeScan"];
+
 /// The root's test-only names, each under `CONTROL_GATE`.
 const GATED_ITEMS: [&str; 2] = ["control_test", "cursor_liveness"];
 
@@ -1046,16 +1049,17 @@ fn every_root_export_is_mirrored() {
         .chain(V9_ITEMS.iter())
         .chain(STORED_COUNT_ITEMS.iter())
         .chain(CONTROL_ITEMS.iter())
+        .chain(PART_ITEMS.iter())
         .map(|s| s.to_string())
         .collect();
     assert_eq!(
         exports, expected,
-        "the crate root is exactly the §1a surface plus the V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7, V8, V9, stored-count and control names"
+        "the crate root is exactly the §1a surface plus the V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7, V8, V9, stored-count, control and part names"
     );
     assert_eq!(
         exports.len(),
-        67,
-        "V1, V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7, V8, V9, stored-count and control names do not overlap"
+        70,
+        "V1, V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7, V8, V9, stored-count, control and part names do not overlap"
     );
 }
 

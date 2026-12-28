@@ -1,7 +1,9 @@
 //! Source operators that bind one node per row.
 
+use std::ops::RangeInclusive;
+
 use grax_core::{LabelId, NodeId};
-use grax_storage::{QueryReadProduct, StorageError};
+use grax_storage::{LabelCursor, QueryReadProduct, SnapshotRead, StorageError};
 
 use crate::cell::EvalCell;
 use crate::cursor::{self, Counted};
@@ -57,6 +59,47 @@ impl<C: Iterator<Item = Result<u64, StorageError>>> NodeStream<C> {
                 Ok(false)
             }
         }
+    }
+}
+
+/// Binds the nodes of a label whose ids are in a range into `slot`, in id order.
+pub struct LabelRangeScan<'t> {
+    id: OpId,
+    read: &'t SnapshotRead,
+    label: LabelId,
+    ids: RangeInclusive<u64>,
+    slot: usize,
+    stream: NodeStream<Counted<LabelCursor>>,
+}
+
+impl<'t> LabelRangeScan<'t> {
+    pub fn new(
+        id: OpId,
+        read: &'t SnapshotRead,
+        label: LabelId,
+        ids: RangeInclusive<u64>,
+        slot: usize,
+    ) -> Self {
+        Self {
+            id,
+            read,
+            label,
+            ids,
+            slot,
+            stream: NodeStream::Unopened,
+        }
+    }
+}
+
+impl<P: ProfileSink> Operator<P> for LabelRangeScan<'_> {
+    fn next(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
+        let open = || {
+            let governor = Some(ctx.governor);
+            self.read
+                .label_cursor_between(self.label.get(), self.ids.clone(), governor)
+                .map(Counted::new)
+        };
+        self.stream.pull(open, self.id, self.slot, frame, ctx)
     }
 }
 

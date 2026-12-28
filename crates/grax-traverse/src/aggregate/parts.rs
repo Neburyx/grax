@@ -1,0 +1,141 @@
+//! Folding an aggregation's input in parts: each part is folded by itself, and the parts are
+//! taken into the first in the order of their rows.
+
+use std::collections::HashMap;
+
+use grax_core::{MemoryGovernor, MemoryOwner, Reservation};
+
+use super::{Aggregate, ByKey, Group, Partials};
+use crate::error::TraverseError;
+use crate::exec::{ExecCtx, Operator};
+use crate::groupkey::GroupKey;
+
+/// The groups of a run of rows that have not been emitted yet.
+pub struct Folded {
+    /// The partial groups by node and the slot the node is in, while the rows are folded so.
+    pub(super) partials: Option<(usize, Partials)>,
+    pub(super) index: HashMap<GroupKey, usize>,
+    pub(super) table: Vec<Group>,
+    pub(super) reservation: Reservation,
+    pub(super) rows: u64,
+    /// A part never goes over to folding by key on its way: its table being refused ends it.
+    pub(super) part: bool,
+}
+
+impl Folded {
+    /// Whether the rows are folded by node.
+    pub fn by_node(&self) -> bool {
+        self.partials.is_some()
+    }
+
+    /// The rows folded into this one.
+    pub fn rows(&self) -> u64 {
+        self.rows
+    }
+
+    /// The most the partial table may take.
+    pub fn limit(&self) -> usize {
+        self.partials.as_ref().map_or(0, |(_, p)| p.limit())
+    }
+
+    pub(super) fn by_key(&mut self) -> ByKey<'_> {
+        ByKey {
+            index: &mut self.index,
+            table: &mut self.table,
+            reservation: &mut self.reservation,
+        }
+    }
+}
+
+/// Folds an aggregation's input somewhere else than in its own input operator.
+pub trait Parts<P> {
+    /// The whole input folded, or `None` to have the operator fold its own input as if there
+    /// were no parts. Called once.
+    fn fold(
+        &mut self,
+        aggregate: &Aggregate<'_, P>,
+        ctx: &ExecCtx<'_, P>,
+    ) -> Result<Option<Folded>, TraverseError>;
+}
+
+impl<'t, P> Aggregate<'t, P> {
+    /// Has `parts` fold the input. The input operator stays for when it declines.
+    pub fn folding_in_parts(mut self, parts: Box<dyn Parts<P> + 't>) -> Self {
+        self.parts = Some(parts);
+        self
+    }
+
+    /// The input, for a caller that folds it itself.
+    pub fn take_input(&mut self) -> Option<Box<dyn Operator<P> + 't>> {
+        self.input.take()
+    }
+
+    /// An empty fold, as the operator itself starts one.
+    pub fn start_fold(&self, governor: &MemoryGovernor) -> Result<Folded, TraverseError> {
+        let mut folded = Folded {
+            partials: None,
+            index: HashMap::new(),
+            table: Vec::new(),
+            reservation: governor.try_reserve(MemoryOwner::Query, 0)?,
+            rows: 0,
+            part: false,
+        };
+        if self.groups.is_empty() {
+            self.open(
+                Vec::new(),
+                &mut folded.index,
+                &mut folded.table,
+                &mut folded.reservation,
+            )?;
+        }
+        if let Some(slot) = self.by_node {
+            folded.partials = Some((slot, Partials::new(governor, self.sample)?));
+        }
+        Ok(folded)
+    }
+
+    /// An empty part of a fold that has settled how it folds: by node, with a partial table of
+    /// at most `limit` bytes, or by key.
+    pub fn start_part(
+        &self,
+        governor: &MemoryGovernor,
+        by_node: Option<usize>,
+    ) -> Result<Folded, TraverseError> {
+        let mut folded = Folded {
+            partials: None,
+            index: HashMap::new(),
+            table: Vec::new(),
+            reservation: governor.try_reserve(MemoryOwner::Query, 0)?,
+            rows: 0,
+            part: true,
+        };
+        if let (Some(slot), Some(limit)) = (self.by_node, by_node) {
+            folded.partials = Some((slot, Partials::part(governor, limit)?));
+        }
+        Ok(folded)
+    }
+
+    /// Takes `part`, the fold of the rows that follow those of `into`, into `into`. `false` when
+    /// the memory is refused; `into` is then of no further use.
+    pub fn absorb(&self, into: &mut Folded, part: Folded) -> Result<bool, TraverseError> {
+        into.rows += part.rows;
+        match (&mut into.partials, part.partials) {
+            (Some((_, mine)), Some((_, theirs))) => mine.absorb(theirs, self.db),
+            (None, None) => {
+                for group in part.table {
+                    let at = self.open(
+                        group.keys,
+                        &mut into.index,
+                        &mut into.table,
+                        &mut into.reservation,
+                    )?;
+                    for (mine, theirs) in into.table[at].accs.iter_mut().zip(group.accs) {
+                        mine.merge(theirs, false, self.db, &mut into.reservation)?;
+                    }
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+}

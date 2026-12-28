@@ -59,7 +59,7 @@ mod unwind;
 mod varlen;
 mod writefirst;
 
-pub use aggregate::{aggregate_over, AggColumn, AggKind, Aggregate, GroupColumn};
+pub use aggregate::{aggregate_over, AggColumn, AggKind, Aggregate, Folded, GroupColumn, Parts};
 pub use applyseek::{AppliedSeekFn, ApplySeek};
 pub use builder::{Plan, PlanTopology};
 pub use cell::{EvalCell, ResultRow};
@@ -77,7 +77,9 @@ pub use pipe::{Filter, Limit, Predicate, Project, ProjectFn, ScopeMark, Skip};
 pub use preflight::{hydrate_reserved_rows_product, preflight_rows_extra_bytes_product};
 pub use profile::{CollectProfile, NoProfile, ProfileSink};
 pub use remove::{Remove, RemoveItemSpec};
-pub use scan::{AllNodesScan, IndexSeek, LabelScan, NodesByIds, SeekCandidates, SeekOpenFn};
+pub use scan::{
+    AllNodesScan, IndexSeek, LabelRangeScan, LabelScan, NodesByIds, SeekCandidates, SeekOpenFn,
+};
 pub use setprop::{SetItemSpec, SetProp};
 pub use shortestpath::ShortestPath;
 pub use sort::{Sort, SortColumn};

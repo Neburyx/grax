@@ -40,9 +40,9 @@ use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryD
 use grax_topology::{StoreProductTopology, Topology, TopologyImpl};
 use grax_traverse::{
     aggregate_over, AggColumn, AggKind, Aggregate, AllNodesScan, Caps, CollectProfile, Distinct,
-    EvalCell, ExecCtx, Expand, Frame, GroupColumn, MaterializeResults, NoProfile, OpId, Operator,
-    ProfileSink, Project, ProjectFn, ScopeMark, SingleRow, Sort, SortColumn, StoredCount, Timed,
-    TotalFn, TraverseError,
+    EvalCell, ExecCtx, Expand, Folded, Frame, GroupColumn, LabelRangeScan, MaterializeResults,
+    NoProfile, OpId, Operator, Parts, ProfileSink, Project, ProjectFn, ScopeMark, SingleRow, Sort,
+    SortColumn, StoredCount, Timed, TotalFn, TraverseError,
 };
 
 type BoxedOp<'t, P> = Box<dyn Operator<P> + 't>;
@@ -522,4 +522,70 @@ fn stored_count_flow() {
     let mut frame = Frame::new(1, 0);
     assert!(op.next(&mut frame, &ctx).unwrap());
     assert!(!op.next(&mut frame, &ctx).unwrap());
+}
+
+/// `parallel.rs`'s shape: each chunk's ids through their own scan and aggregation, the later fold
+/// taken into the first, and the whole handed to the statement's aggregation.
+struct Chunks<'t> {
+    read: &'t SnapshotRead,
+    label: grax_core::LabelId,
+    last_of_first: u64,
+}
+
+impl Parts<NoProfile> for Chunks<'_> {
+    fn fold(
+        &mut self,
+        aggregate: &Aggregate<'_, NoProfile>,
+        ctx: &ExecCtx<'_, NoProfile>,
+    ) -> Result<Option<Folded>, TraverseError> {
+        let chunk = |ids, frame: &mut Frame, folded: Folded| {
+            let mut scan = LabelRangeScan::new(OpId(0), self.read, self.label, ids, 0);
+            aggregate
+                .fold(folded, &mut scan, frame, ctx)
+                .map(|folded| folded.expect("a whole fold"))
+        };
+        let mut frame = Frame::new(3, 0);
+        let first = aggregate.start_fold(ctx.governor)?;
+        let mut first = chunk(0..=self.last_of_first, &mut frame, first)?;
+        assert!(!first.by_node() && first.limit() == 0);
+        let second = aggregate.start_part(ctx.governor, None)?;
+        let second = chunk(self.last_of_first + 1..=u64::MAX, &mut frame, second)?;
+        assert_eq!(first.rows() + second.rows(), 3);
+        assert!(aggregate.absorb(&mut first, second)?);
+        Ok(Some(first))
+    }
+}
+
+#[test]
+fn split_fold_flow() {
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("mirror-parts").unwrap());
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+    let db = owned.handle();
+    let write = db.begin_write().unwrap();
+    let label = write.intern_label("A").unwrap();
+    let ids: Vec<NodeId> = (0..3)
+        .map(|_| write.create_node(vec![label], PropMap::new()).unwrap())
+        .collect();
+    write.commit().unwrap();
+    let read = db.snapshot_read().unwrap();
+    let governor = MemoryGovernor::new(1 << 20);
+    let ctx = ExecCtx::new(&NoProfile, &governor, Caps::default());
+
+    let count = AggColumn {
+        kind: AggKind::CountStar,
+        arg: None,
+        out_slot: 1,
+    };
+    let input = Box::new(SingleRow::new(OpId(0)));
+    let mut op = Aggregate::new(OpId(1), input, Vec::new(), vec![count], db.database_id())
+        .folding_in_parts(Box::new(Chunks {
+            read: &read,
+            label,
+            last_of_first: ids[0].0,
+        }));
+    let mut frame = Frame::new(3, 0);
+    assert!(op.next(&mut frame, &ctx).unwrap());
+    assert!(matches!(frame.get(1), EvalCell::Value(Value::Int(3))));
+    assert!(op.take_input().is_none(), "folded, so the input is gone");
 }

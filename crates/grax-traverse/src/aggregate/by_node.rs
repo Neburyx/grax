@@ -79,6 +79,56 @@ impl Partials {
         })
     }
 
+    /// The partial table of one part of the rows, which takes at most `limit` bytes and never
+    /// gives up for grouping nothing.
+    pub(super) fn part(governor: &MemoryGovernor, limit: usize) -> Result<Self, TraverseError> {
+        Ok(Self {
+            limit,
+            ..Self::new(governor, u64::MAX)?
+        })
+    }
+
+    pub(super) fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Takes in `other`, the fold of the rows that follow these: its new nodes go behind these,
+    /// and what it counted as its rows counts on from these. `false` when the memory is refused.
+    pub(super) fn absorb(
+        &mut self,
+        other: Partials,
+        db: DatabaseId,
+    ) -> Result<bool, TraverseError> {
+        for mut partial in other.table {
+            for since in &mut partial.since {
+                *since += self.rows;
+            }
+            let id = partial.node.map_or(u64::MAX, |node| node.0);
+            let Some(&at) = self.index.get(&id) else {
+                let mut bytes = entry_bytes(partial.accs.len());
+                for acc in &partial.accs {
+                    if let State::Extreme(Some(cell)) = &acc.state {
+                        bytes = bytes.saturating_add(cell_bytes(cell, 0)?);
+                    }
+                }
+                if !self.grow(bytes) {
+                    return Ok(false);
+                }
+                self.index.insert(id, self.table.len());
+                self.table.push(partial);
+                continue;
+            };
+            let mine = &mut self.table[at];
+            for (i, (acc, theirs)) in mine.accs.iter_mut().zip(partial.accs).enumerate() {
+                if acc.merge(theirs, false, db, &mut self.charge)? {
+                    mine.since[i] = partial.since[i];
+                }
+            }
+        }
+        self.rows += other.rows;
+        Ok(true)
+    }
+
     /// Folds one row's arguments, emptying `cells`. `false` when the memory is refused: nothing
     /// has then changed and `cells` still holds the row.
     pub(super) fn fold(
@@ -181,7 +231,7 @@ impl Accumulator {
     /// Takes in `other`, a fold of other rows of the same group. `earlier` says that what `other`
     /// holds as its `min`/`max` arrived before what this one holds, which decides a tie as one fold
     /// over all the rows would. Returns whether this one now holds `other`'s.
-    fn merge(
+    pub(super) fn merge(
         &mut self,
         other: Accumulator,
         earlier: bool,
@@ -377,7 +427,7 @@ mod tests {
     use grax_core::{CancellationToken, DatabaseId, MemoryGovernor, NodeId, Value};
 
     use super::{Aggregate, SAMPLE_ROWS};
-    use crate::aggregate::{AggColumn, AggKind, GroupColumn};
+    use crate::aggregate::{AggColumn, AggKind, Folded, GroupColumn, Parts};
     use crate::cell::EvalCell;
     use crate::error::TraverseError;
     use crate::exec::{Caps, ExecCtx, OpId, Operator};
@@ -429,6 +479,45 @@ mod tests {
         told: Rc<Cell<bool>>,
         /// Cancelled by the first key read.
         cancel: Option<CancellationToken>,
+        /// Fold the rows before this one and those from it on apart, then take the one in.
+        split: Option<usize>,
+        /// The second part's table may take this much; the parts give up if that is refused.
+        part_limit: Option<usize>,
+        /// Set when they did.
+        declined: Rc<Cell<bool>>,
+    }
+
+    /// Folds `rows` in two parts, as the threads of a split fold do.
+    struct Halves<'r> {
+        rows: &'r [Row],
+        at: usize,
+        part_limit: Option<usize>,
+        declined: Rc<Cell<bool>>,
+    }
+
+    impl<P: ProfileSink> Parts<P> for Halves<'_> {
+        fn fold(
+            &mut self,
+            aggregate: &Aggregate<'_, P>,
+            ctx: &ExecCtx<'_, P>,
+        ) -> Result<Option<Folded>, TraverseError> {
+            let (before, after) = self.rows.split_at(self.at);
+            let mut frame = Frame::new(16, 0);
+            let first = aggregate.start_fold(ctx.governor)?;
+            let mut first = aggregate
+                .fold(first, &mut Rows(before.iter()), &mut frame, ctx)?
+                .expect("the first fold");
+            let limit = self.part_limit.unwrap_or(first.limit());
+            let by_node = first.by_node().then_some(limit);
+            let second = aggregate.start_part(ctx.governor, by_node)?;
+            let Some(second) = aggregate.fold(second, &mut Rows(after.iter()), &mut frame, ctx)?
+            else {
+                self.declined.set(true);
+                return Ok(None);
+            };
+            assert!(aggregate.absorb(&mut first, second)?);
+            Ok(Some(first))
+        }
     }
 
     fn run(
@@ -469,6 +558,14 @@ mod tests {
         if let Some(sample) = by_node {
             op = op.grouping_by_node(0).telling_when_by_key(watch.told);
             op.sample = sample;
+        }
+        if let Some(at) = watch.split {
+            op = op.folding_in_parts(Box::new(Halves {
+                rows,
+                at,
+                part_limit: watch.part_limit,
+                declined: watch.declined,
+            }));
         }
         let governor = MemoryGovernor::new(cap);
         let profile = NoProfile;
@@ -549,6 +646,22 @@ mod tests {
     }
 
     #[test]
+    fn a_part_refused_its_table_leaves_the_fold_to_the_operator() {
+        let rows = rows();
+        let kinds = ordered(&EVERY);
+        let whole = groups(&rows, &kinds, Some(SAMPLE_ROWS), 1 << 24).unwrap();
+        let watch = Watch {
+            split: Some(300),
+            part_limit: Some(0),
+            ..Watch::default()
+        };
+        let declined = watch.declined.clone();
+        let found = run(&rows, &kinds, Some(SAMPLE_ROWS), 1 << 24, watch).unwrap();
+        assert!(declined.get());
+        assert_eq!(found, whole);
+    }
+
+    #[test]
     fn collect_merges_to_the_same_items_node_by_node() {
         let rows: Vec<Row> = (0..30)
             .map(|i| (Some(i / 3), EvalCell::Value(Value::Int(i as i64))))
@@ -607,6 +720,33 @@ mod tests {
             watch,
         );
         assert!(matches!(result, Err(TraverseError::Cancelled)));
+    }
+
+    /// The groups of `rows` folded in two parts, split before row `at`.
+    fn split(rows: &[Row], kinds: &[AggKind], by_node: Option<u64>, at: usize) -> Vec<String> {
+        let watch = Watch {
+            split: Some(at),
+            ..Watch::default()
+        };
+        run(rows, kinds, by_node, 1 << 24, watch).unwrap()
+    }
+
+    #[test]
+    fn two_parts_taken_together_give_the_groups_of_one_fold() {
+        let rows = rows();
+        let rows = &rows[..90];
+        // `collect` lists its items in row order, which only a fold by key keeps.
+        let by_key = groups(rows, &EVERY, None, 1 << 24).unwrap();
+        let by_node = ordered(&EVERY);
+        let without_collect = groups(rows, &by_node, None, 1 << 24).unwrap();
+        for at in 0..=rows.len() {
+            assert_eq!(split(rows, &EVERY, None, at), by_key, "by key at {at}");
+            let parts = split(rows, &by_node, Some(SAMPLE_ROWS), at);
+            assert_eq!(parts, without_collect, "by node at {at}");
+            // The first part gives grouping by node up, so the second folds by key.
+            let parts = split(rows, &by_node, Some(1), at);
+            assert_eq!(parts, without_collect, "given up at {at}");
+        }
     }
 
     #[test]

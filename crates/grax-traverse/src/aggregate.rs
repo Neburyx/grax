@@ -1,8 +1,10 @@
 //! The aggregate functions of `spec/aggregate-semantics.md`, their fold and the `Aggregate`
 //! operator that groups rows and folds each group.
 
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::mem::size_of;
+use std::rc::Rc;
 
 use grax_core::{DatabaseId, MemoryOwner, Reservation, Value};
 
@@ -295,6 +297,8 @@ pub struct Aggregate<'t, P> {
     db: DatabaseId,
     by_node: Option<usize>,
     sample: u64,
+    /// Set when the rows go over from folding by node to folding by key.
+    told_by_key: Option<Rc<Cell<bool>>>,
     pending: VecDeque<Group>,
     reservation: Option<Reservation>,
 }
@@ -315,6 +319,7 @@ impl<'t, P> Aggregate<'t, P> {
             db,
             by_node: None,
             sample: SAMPLE_ROWS,
+            told_by_key: None,
             pending: VecDeque::new(),
             reservation: None,
         }
@@ -326,6 +331,12 @@ impl<'t, P> Aggregate<'t, P> {
     /// `avg` over several nodes of one key adds node by node and can differ in the last digits.
     pub fn grouping_by_node(mut self, slot: usize) -> Self {
         self.by_node = Some(slot);
+        self
+    }
+
+    /// `told` is set when the rows go over to folding by key, and so to reading the keys of each.
+    pub fn telling_when_by_key(mut self, told: Rc<Cell<bool>>) -> Self {
+        self.told_by_key = Some(told);
         self
     }
 }
@@ -381,6 +392,9 @@ impl<P: ProfileSink> Aggregate<'_, P> {
                     reservation: &mut reservation,
                 };
                 self.flush(slot, open, frame, ctx, by_key)?;
+                if let Some(told) = &self.told_by_key {
+                    told.set(true);
+                }
                 if taken {
                     continue;
                 }

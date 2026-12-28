@@ -84,6 +84,11 @@ fn a_label_tested_often_is_answered_without_the_records() {
         // The first tests, and the 50 nodes the index does not list.
         assert!(reads <= 130, "{src}: {reads} node records read");
     }
+    // A property read of the tested node: fewer tests than the label's count build nothing.
+    let read = db.snapshot_read().unwrap();
+    let src = "MATCH (x:A)-[:R]->(y:B) WHERE y.u >= 0 RETURN count(*)";
+    let (rows, reads) = run(db, read, |r| r.node_reads_for_test(), src);
+    assert_eq!((rows, reads), (vec!["Int(450)".to_owned()], 500));
     // A property read after a hit reads the record.
     let read = db.snapshot_read().unwrap();
     let src = "MATCH (x:A)-[:R]->(y:B) RETURN y.u";

@@ -17,7 +17,7 @@
 //! support the P2 `VarLengthExpand` does not expose). `PROFILE`'s execute-and-annotate path (slice
 //! 17) is [`crate::execute_profile`], below.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::ops::Bound;
@@ -2149,11 +2149,17 @@ where
     };
 
     // Every `$name` the statement uses must be bound now (the binder deferred this to execution).
-    let mut used_params = HashSet::new();
-    for seg in &query.segments {
-        collect_params_plan(seg, &mut used_params);
+    let mut uses = Uses::default();
+    let mut read_slots = HashSet::new();
+    for (seg, scope) in query.segments.iter().zip(scopes) {
+        collect_params_plan(seg, &mut uses);
+        read_slots.extend(
+            uses.read
+                .drain()
+                .filter_map(|name| Some(scope.get(&name)?.0)),
+        );
     }
-    for name in &used_params {
+    for name in &uses.params {
         if !params.contains_key(name) {
             return Err(ExecError::UnknownParameter(name.clone()));
         }
@@ -2181,6 +2187,8 @@ where
             deadline,
             !writes(physical) && read.reads_one_snapshot(),
         ))),
+        read_slots,
+        keys_each_row: None,
         next_id: 0,
         next_slot: base_slots,
         rel_count: 0,
@@ -2202,6 +2210,7 @@ where
     let mut prev: Option<BoxedOp<'t, P>> = None;
     for (i, seg) in query.segments.iter().enumerate() {
         cx.incoming = prev.take();
+        cx.keys_each_row = grouped_by_node(seg).map(|slot| (slot.0, Rc::default()));
         cx.cur_scope = &scopes[i];
         cx.next_scope = scopes.get(i + 1);
         cx.terminal = i + 1 == n;
@@ -2855,6 +2864,11 @@ where
     deadline: Option<Deadline>,
     /// Shared by every label check of the statement.
     label_bitmaps: Rc<RefCell<LabelBitmaps<'t, R>>>,
+    /// The slots of the nodes whose properties the statement reads row by row.
+    read_slots: HashSet<usize>,
+    /// The node the segment's aggregation groups by, and whether it has gone over to reading the
+    /// keys of every row.
+    keys_each_row: Option<(usize, Rc<Cell<bool>>)>,
     next_id: u16,
     next_slot: usize,
     rel_count: usize,
@@ -4047,6 +4061,24 @@ where
         let db = self.db;
         let strict_properties = self.writing;
         let bitmaps = Rc::clone(&self.label_bitmaps);
+        // For each check: whether it tests the label of a node whose properties are read anyway,
+        // as far as the plan says, and the flag that can say so while the rows are folded.
+        let read_anyway: Vec<(bool, Option<Rc<Cell<bool>>>)> = checks
+            .iter()
+            .map(|check| {
+                let (Check::Label { slot, .. } | Check::WhereLabel { slot, .. }) = check else {
+                    return (false, None);
+                };
+                let filtered = checks
+                    .iter()
+                    .any(|other| matches!(other, Check::NodeProp { slot: at, .. } if at == slot));
+                let grouped = self.keys_each_row.as_ref();
+                (
+                    filtered || self.read_slots.contains(slot),
+                    grouped.and_then(|(at, told)| (at == slot).then(|| Rc::clone(told))),
+                )
+            })
+            .collect();
         Box::new(move |frame: &Frame| -> Result<bool, TraverseError> {
             let ectx = EvalCtx {
                 view,
@@ -4057,19 +4089,20 @@ where
                 strict: false,
                 strict_properties,
             };
-            for c in &checks {
+            for (c, (reads, told)) in checks.iter().zip(&read_anyway) {
+                let reads = *reads || told.as_ref().is_some_and(|told| told.get());
                 let ok = match c {
                     Check::Never => false,
                     Check::Label { slot, label } => {
                         let id = frame.node_at(*slot)?;
-                        bitmaps.borrow_mut().lists(*label, id)?
+                        bitmaps.borrow_mut().lists(*label, id, reads)?
                             || view
                                 .node_has_label(id, *label)?
                                 .ok_or(TraverseError::DanglingNode(id))?
                     }
                     Check::WhereLabel { slot, label, expr } => match frame.get(*slot) {
                         grax_traverse::EvalCell::NodeRef(id) => {
-                            bitmaps.borrow_mut().lists(*label, *id)?
+                            bitmaps.borrow_mut().lists(*label, *id, reads)?
                                 || view
                                     .node_has_label(*id, *label)?
                                     .ok_or(TraverseError::DanglingNode(*id))?
@@ -4312,6 +4345,9 @@ where
         let mut aggregate = Aggregate::new(id, child, groups, aggs, self.db);
         if let Some(slot) = by_node {
             aggregate = aggregate.grouping_by_node(slot.0);
+            if let Some((_, told)) = &self.keys_each_row {
+                aggregate = aggregate.telling_when_by_key(Rc::clone(told));
+            }
         }
         let op: BoxedOp<'t, P> = self.maybe_timed(id, Box::new(aggregate));
         Ok((op, out_slots))
@@ -5033,6 +5069,19 @@ impl<R: QueryReadProduct> Drop for StatementRecords<'_, R> {
 }
 
 /// Whether the statement has a write clause.
+/// The node the aggregation of `plan` groups by first, where one does.
+fn grouped_by_node(plan: &PhysicalPlan) -> Option<Slot> {
+    match plan {
+        PhysicalPlan::Aggregate { by_node, .. } => *by_node,
+        PhysicalPlan::Selection { input, .. }
+        | PhysicalPlan::Projection { input, .. }
+        | PhysicalPlan::OrderBy { input, .. }
+        | PhysicalPlan::Skip { input, .. }
+        | PhysicalPlan::Limit { input, .. } => grouped_by_node(input),
+        _ => None,
+    }
+}
+
 pub(crate) fn writes(physical: &PhysicalParsedStatement) -> bool {
     match &physical.statement {
         PhysicalStatement::Query(query) => query.segments.iter().any(plan_writes),
@@ -5433,7 +5482,16 @@ fn max_slot_op(op: &PhysicalOp, m: &mut usize) {
     }
 }
 
-fn collect_params_plan(plan: &PhysicalPlan, out: &mut HashSet<String>) {
+/// What the walk of a segment's expressions finds.
+#[derive(Default)]
+struct Uses {
+    /// The `$name`s used.
+    params: HashSet<String>,
+    /// The variables whose properties are read row by row.
+    read: HashSet<String>,
+}
+
+fn collect_params_plan(plan: &PhysicalPlan, out: &mut Uses) {
     match plan {
         PhysicalPlan::Scan(op) => collect_params_op(op, out),
         PhysicalPlan::Selection {
@@ -5448,8 +5506,17 @@ fn collect_params_plan(plan: &PhysicalPlan, out: &mut HashSet<String>) {
             }
             collect_params_plan(input, out);
         }
-        PhysicalPlan::Aggregate { input, items, .. } => {
+        PhysicalPlan::Aggregate {
+            input,
+            items,
+            by_node,
+            ..
+        } => {
             for it in items {
+                // A key of a grouping by node is read once a node, not for each row.
+                if by_node.is_some() && !it.is_aggregate {
+                    continue;
+                }
                 collect_params_expr(&it.expr, out);
             }
             collect_params_plan(input, out);
@@ -5493,8 +5560,8 @@ fn collect_params_plan(plan: &PhysicalPlan, out: &mut HashSet<String>) {
 /// parameter to `NULL` rather than erroring (the total-evaluator design), so an uncaught-here
 /// parameter doesn't crash, it silently writes a wrong value. This walk is what makes the pre-check
 /// exhaustive over write clauses too.
-fn collect_params_create_clause(clause: &BoundCreateClause, out: &mut HashSet<String>) {
-    let props = |ps: &[(BoundPropKey, Expr)], out: &mut HashSet<String>| {
+fn collect_params_create_clause(clause: &BoundCreateClause, out: &mut Uses) {
+    let props = |ps: &[(BoundPropKey, Expr)], out: &mut Uses| {
         for (_, e) in ps {
             collect_params_expr(e, out);
         }
@@ -5510,7 +5577,7 @@ fn collect_params_create_clause(clause: &BoundCreateClause, out: &mut HashSet<St
 
 /// [`collect_params_create_clause`]'s counterpart for `SET` (`Property`/`ReplaceProperties`/
 /// `MergeProperties` all carry value expressions; `Label` does not).
-fn collect_params_set_clause(clause: &BoundSetClause, out: &mut HashSet<String>) {
+fn collect_params_set_clause(clause: &BoundSetClause, out: &mut Uses) {
     for item in &clause.items {
         match item {
             BoundSetItem::Property { value, .. } => collect_params_expr(value, out),
@@ -5525,13 +5592,13 @@ fn collect_params_set_clause(clause: &BoundSetClause, out: &mut HashSet<String>)
     }
 }
 
-fn collect_params_op(op: &PhysicalOp, out: &mut HashSet<String>) {
-    let props = |ps: &[(BoundPropKey, Expr)], out: &mut HashSet<String>| {
+fn collect_params_op(op: &PhysicalOp, out: &mut Uses) {
+    let props = |ps: &[(BoundPropKey, Expr)], out: &mut Uses| {
         for (_, e) in ps {
             collect_params_expr(e, out);
         }
     };
-    let wheres = |ws: &[Expr], out: &mut HashSet<String>| {
+    let wheres = |ws: &[Expr], out: &mut Uses| {
         for w in ws {
             collect_params_expr(w, out);
         }
@@ -5626,13 +5693,19 @@ fn collect_params_op(op: &PhysicalOp, out: &mut HashSet<String>) {
     }
 }
 
-fn collect_params_expr(expr: &Expr, out: &mut HashSet<String>) {
+fn collect_params_expr(expr: &Expr, out: &mut Uses) {
     match &expr.kind {
         ExprKind::Parameter(name) => {
-            out.insert(name.clone());
+            out.params.insert(name.clone());
         }
         ExprKind::Literal(_) | ExprKind::Variable(_) | ExprKind::Wildcard => {}
-        ExprKind::PropertyAccess(b, _) | ExprKind::LabelTest(b, _) => collect_params_expr(b, out),
+        ExprKind::PropertyAccess(b, _) => {
+            if let ExprKind::Variable(name) = &b.kind {
+                out.read.insert(name.clone());
+            }
+            collect_params_expr(b, out);
+        }
+        ExprKind::LabelTest(b, _) => collect_params_expr(b, out),
         ExprKind::ListLiteral(items) => {
             for e in items {
                 collect_params_expr(e, out);

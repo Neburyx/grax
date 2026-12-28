@@ -1,7 +1,8 @@
 //! Label tests answered from the label's index, once a statement has made many of them.
 //!
-//! A test reads the node's record. After as many tests as a tenth of the label's stored count, the
-//! label's index is read once into one bit per node id, and a node whose bit is set passes without
+//! A test reads the node's record. After as many tests as a tenth of the label's stored count (the
+//! whole count, where the node's properties are read row by row anyway), the label's index is read
+//! once into one bit per node id, and a node whose bit is set passes without
 //! its record. A clear bit says nothing: the record is read as before, so an absent node or a
 //! damaged record is met the same way. A node the index lists is believed, as a label scan
 //! believes it.
@@ -85,9 +86,8 @@ impl LabelBits {
 enum State {
     Counting {
         tests: u64,
-        build_after: u64,
         /// The label's stored count, once asked for.
-        count: u64,
+        count: Option<u64>,
     },
     Built(LabelBits),
     Off,
@@ -123,7 +123,15 @@ impl<'t, R: QueryReadProduct> LabelBitmaps<'t, R> {
     }
 
     /// Counts one test of `label`, and says whether `id` is known to have it without its record.
-    pub(crate) fn lists(&mut self, label: LabelId, id: NodeId) -> Result<bool, TraverseError> {
+    ///
+    /// `read_anyway` says that the node's properties are read row by row too. A hit then saves
+    /// little, so the bitmap waits for as many tests as the label's whole count.
+    pub(crate) fn lists(
+        &mut self,
+        label: LabelId,
+        id: NodeId,
+        read_anyway: bool,
+    ) -> Result<bool, TraverseError> {
         if !self.enabled {
             return Ok(false);
         }
@@ -132,31 +140,25 @@ impl<'t, R: QueryReadProduct> LabelBitmaps<'t, R> {
             None => {
                 let counting = State::Counting {
                     tests: 0,
-                    build_after: LEAST_TESTS,
-                    count: 0,
+                    count: None,
                 };
                 self.labels.push((label, counting));
                 self.labels.len() - 1
             }
         };
-        if let State::Counting {
-            tests,
-            build_after,
-            count,
-        } = &mut self.labels[at].1
-        {
+        if let State::Counting { tests, count } = &mut self.labels[at].1 {
             *tests += 1;
-            if *tests <= *build_after {
+            if *tests <= LEAST_TESTS {
                 return Ok(false);
             }
-            if *build_after == LEAST_TESTS {
-                *count = self.view.label_cardinality(label)?;
-                if *count > 0 && *tests <= *count / SHARE {
-                    *build_after = *count / SHARE;
-                    return Ok(false);
-                }
+            let count = match *count {
+                Some(count) => count,
+                None => *count.insert(self.view.label_cardinality(label)?),
+            };
+            let wait = if read_anyway { count } else { count / SHARE };
+            if count > 0 && *tests <= wait {
+                return Ok(false);
             }
-            let count = *count;
             self.labels[at].1 = self.build(label, count)?;
         }
         Ok(match &self.labels[at].1 {
@@ -229,10 +231,10 @@ mod tests {
             let governor = MemoryGovernor::new(1 << 20);
             let mut bitmaps = LabelBitmaps::new(read, &governor, None, None, true);
             for _ in 0..3000 / SHARE {
-                assert!(!bitmaps.lists(label, ids[0]).unwrap());
+                assert!(!bitmaps.lists(label, ids[0], false).unwrap());
             }
             assert_eq!(governor.in_use(), 0);
-            assert!(bitmaps.lists(label, ids[2999]).unwrap());
+            assert!(bitmaps.lists(label, ids[2999], false).unwrap());
             let Some((_, State::Built(bits))) = bitmaps.labels.first() else {
                 panic!("built");
             };
@@ -240,6 +242,19 @@ mod tests {
             assert_eq!(bits._charge.bytes(), bits.words.capacity() * 8);
             drop(bitmaps);
             assert_eq!(governor.in_use(), 0);
+        });
+    }
+
+    #[test]
+    fn a_node_read_anyway_waits_for_the_whole_count() {
+        over_label(3000, |read, label, ids| {
+            let governor = MemoryGovernor::new(1 << 20);
+            let mut bitmaps = LabelBitmaps::new(read, &governor, None, None, true);
+            for _ in 0..3000 {
+                assert!(!bitmaps.lists(label, ids[0], true).unwrap());
+            }
+            assert_eq!(governor.in_use(), 0);
+            assert!(bitmaps.lists(label, ids[0], true).unwrap());
         });
     }
 
@@ -254,7 +269,7 @@ mod tests {
             let governor = MemoryGovernor::new(4);
             let mut bitmaps = LabelBitmaps::new(read, &governor, None, None, true);
             for _ in 0..=LEAST_TESTS {
-                assert!(!bitmaps.lists(label, ids[0]).unwrap());
+                assert!(!bitmaps.lists(label, ids[0], false).unwrap());
             }
             assert!(matches!(bitmaps.labels.first(), Some((_, State::Off))));
         });
@@ -289,7 +304,7 @@ mod tests {
         over_label(100, |read, label, ids| {
             let mut bitmaps = LabelBitmaps::new(read, &governor, Some(cancel.clone()), None, true);
             let last = (0..=LEAST_TESTS)
-                .map(|_| bitmaps.lists(label, ids[0]))
+                .map(|_| bitmaps.lists(label, ids[0], false))
                 .last();
             assert!(matches!(last, Some(Err(TraverseError::Cancelled))));
         });
@@ -301,7 +316,7 @@ mod tests {
             let governor = MemoryGovernor::new(1 << 20);
             let mut bitmaps = LabelBitmaps::new(read, &governor, None, None, false);
             for _ in 0..=LEAST_TESTS {
-                assert!(!bitmaps.lists(label, ids[0]).unwrap());
+                assert!(!bitmaps.lists(label, ids[0], false).unwrap());
             }
         });
     }

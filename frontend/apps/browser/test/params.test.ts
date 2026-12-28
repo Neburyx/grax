@@ -386,7 +386,9 @@ describe('the field of a value', () => {
     'is of lines for a %s, and says of a CR',
     (type) => {
       const drawn = field(type, 'x');
-      expect(lines(drawn)).toBe('2');
+      // One line until the value has a second.
+      expect(lines(drawn)).toBe('1');
+      expect(lines(field(type, 'x\ny'))).toBe('2');
       expect(drawn).toContain('aria-describedby="params-said-1"');
       expect(drawn).toContain('CR');
     },

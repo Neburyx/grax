@@ -1,12 +1,17 @@
 /* The rules of the Schema drawer. */
-.schema p {
-  margin: 8px 0;
+.schema-state p,
+.schema .schema-none {
+  margin: 0;
+  padding: 0 14px 8px;
   color: var(--text-2);
 }
 
 .schema h3 {
-  margin: 14px 0 6px;
-  font-size: 13px;
+  margin: 0;
+  padding: 12px 14px 8px;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
 }
 
 .schema ul {
@@ -14,45 +19,46 @@
   flex-wrap: wrap;
   gap: 6px;
   margin: 0;
-  padding: 0;
+  padding: 0 14px 14px;
   list-style: none;
-}
-
-.schema-pages {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  margin-bottom: 6px;
-  color: var(--text-2);
-}
-
-.schema-pages button {
-  padding: 0 8px;
 }
 
 .schema li {
   max-width: 100%;
 }
 
+.schema li .chip {
+  padding-inline: 9px;
+}
+
+/* The pages of a long list: small words, no boxes. */
+.schema-pages {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 0 8px 8px;
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.schema-pages button {
+  height: 24px;
+  padding: 0 6px;
+  color: var(--accent-text);
+}
+
+.schema-pages button[aria-disabled="true"] {
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-2);
+  opacity: 0.7;
+}
+
 .schema-unwritten {
   display: block;
   font: 12px / 1.45 var(--mono);
   white-space: pre-wrap;
-}
-
-.schema li button {
-  max-width: 100%;
-  height: auto;
-  min-height: 30px;
-  padding: 5px 8px;
-  font: 12px / 1.45 var(--mono);
-  text-align: left;
-  white-space: pre-wrap;
-}
-
-.schema li button:hover {
-  background: var(--hover);
 }
 
 /* A name of many lines takes no more than a few. */
@@ -65,4 +71,11 @@
 
 .schema li .more {
   display: block;
+}
+
+@media (pointer: coarse) {
+  .schema li .chip,
+  .schema-pages button {
+    min-height: 40px;
+  }
 }

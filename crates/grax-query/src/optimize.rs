@@ -41,7 +41,9 @@ use crate::logical::{
     LogicalParsedStatement, LogicalPlan, LogicalQuery, LogicalStatement, PatternGraphPlan,
     PlanStep, SeedKind, SelectionState, Winner,
 };
+use crate::node_grouping::key_variable;
 use crate::pattern::Direction;
+use crate::slot_use::{slot_uses, SlotUse};
 #[cfg(test)]
 use crate::span::Span;
 
@@ -275,9 +277,22 @@ pub fn select_seed_and_order(
     catalog: &impl Catalog,
     index: &impl Index,
 ) -> Result<LogicalParsedStatement, StorageError> {
+    select_seed_and_order_grouping(stmt, carried, &[], stats, catalog, index)
+}
+
+/// [`select_seed_and_order`] with each segment's names, which tell it where an aggregation groups
+/// by node. Without them no start is chosen for the sake of a grouping.
+pub(crate) fn select_seed_and_order_grouping(
+    stmt: LogicalParsedStatement,
+    carried: &[BTreeSet<Slot>],
+    scopes: &[BTreeMap<String, Slot>],
+    stats: &impl GraphStats,
+    catalog: &impl Catalog,
+    index: &impl Index,
+) -> Result<LogicalParsedStatement, StorageError> {
     let statement = match stmt.statement {
         LogicalStatement::Query(q) => LogicalStatement::Query(Box::new(
-            select_seed_and_order_query(*q, carried, stats, catalog, index)?,
+            select_seed_and_order_query(*q, carried, scopes, stats, catalog, index)?,
         )),
         other => other,
     };
@@ -291,6 +306,7 @@ pub fn select_seed_and_order(
 fn select_seed_and_order_query(
     query: LogicalQuery,
     carried: &[BTreeSet<Slot>],
+    scopes: &[BTreeMap<String, Slot>],
     stats: &impl GraphStats,
     catalog: &impl Catalog,
     index: &impl Index,
@@ -307,19 +323,31 @@ fn select_seed_and_order_query(
         from_above = stops_early(plan, from_above);
         *stop = from_above;
     }
+    // A statement that writes is not grouped by node.
+    let writes = query.segments.iter().any(LogicalPlan::writes);
     let segments = query
         .segments
         .into_iter()
         .zip(carried)
         .zip(stops)
-        .scan(false, |after_write, ((plan, c), stops_early)| {
+        .enumerate()
+        .scan(false, |after_write, (i, ((plan, c), stops_early))| {
             let after = *after_write;
             *after_write |= plan.writes();
+            let grouping = scopes
+                .get(i)
+                .filter(|_| !writes)
+                .and_then(|scope| grouping(&plan, scope));
+            let part = Part {
+                after_write: after,
+                stops_early,
+                grouping: grouping.as_ref(),
+            };
             Some(if stops_early {
                 let index = NoCounting(index);
-                select_seed_and_order_plan(plan, c, after, true, stats, catalog, &index)
+                select_seed_and_order_plan(plan, c, part, stats, catalog, &index)
             } else {
-                select_seed_and_order_plan(plan, c, after, false, stats, catalog, index)
+                select_seed_and_order_plan(plan, c, part, stats, catalog, index)
             })
         })
         .collect::<Result<_, _>>()?;
@@ -329,26 +357,25 @@ fn select_seed_and_order_query(
     })
 }
 
+/// What the choice of order takes from the rest of the statement about one of its parts.
+#[derive(Clone, Copy)]
+struct Part<'a> {
+    after_write: bool,
+    stops_early: bool,
+    grouping: Option<&'a Grouping>,
+}
+
 fn select_seed_and_order_plan(
     plan: LogicalPlan,
     carried: &BTreeSet<Slot>,
-    after_write: bool,
-    stops_early: bool,
+    part: Part,
     stats: &impl GraphStats,
     catalog: &impl Catalog,
     index: &impl Index,
 ) -> Result<LogicalPlan, StorageError> {
     Ok(match plan {
         LogicalPlan::PatternScan(mut graph) => {
-            compute_order(
-                &mut graph,
-                carried,
-                after_write,
-                stops_early,
-                stats,
-                catalog,
-                index,
-            )?;
+            compute_order(&mut graph, carried, part, stats, catalog, index)?;
             LogicalPlan::PatternScan(graph)
         }
         // Bind time already decided this part needs no seed/order computation at all — running
@@ -380,7 +407,7 @@ fn select_seed_and_order_plan(
                     &mut graph,
                     &value_anchors,
                     carried,
-                    after_write,
+                    part.after_write,
                     stats,
                     catalog,
                     index,
@@ -407,13 +434,7 @@ fn select_seed_and_order_plan(
             span,
         } => LogicalPlan::Selection {
             input: Box::new(select_seed_and_order_plan(
-                *input,
-                carried,
-                after_write,
-                stops_early,
-                stats,
-                catalog,
-                index,
+                *input, carried, part, stats, catalog, index,
             )?),
             predicate,
             span,
@@ -425,13 +446,7 @@ fn select_seed_and_order_plan(
             span,
         } => LogicalPlan::Projection {
             input: Box::new(select_seed_and_order_plan(
-                *input,
-                carried,
-                after_write,
-                stops_early,
-                stats,
-                catalog,
-                index,
+                *input, carried, part, stats, catalog, index,
             )?),
             items,
             distinct,
@@ -444,13 +459,7 @@ fn select_seed_and_order_plan(
             span,
         } => LogicalPlan::Aggregate {
             input: Box::new(select_seed_and_order_plan(
-                *input,
-                carried,
-                after_write,
-                stops_early,
-                stats,
-                catalog,
-                index,
+                *input, carried, part, stats, catalog, index,
             )?),
             items,
             distinct,
@@ -458,88 +467,46 @@ fn select_seed_and_order_plan(
         },
         LogicalPlan::OrderBy { input, items, span } => LogicalPlan::OrderBy {
             input: Box::new(select_seed_and_order_plan(
-                *input,
-                carried,
-                after_write,
-                stops_early,
-                stats,
-                catalog,
-                index,
+                *input, carried, part, stats, catalog, index,
             )?),
             items,
             span,
         },
         LogicalPlan::Skip { input, expr, span } => LogicalPlan::Skip {
             input: Box::new(select_seed_and_order_plan(
-                *input,
-                carried,
-                after_write,
-                stops_early,
-                stats,
-                catalog,
-                index,
+                *input, carried, part, stats, catalog, index,
             )?),
             expr,
             span,
         },
         LogicalPlan::Limit { input, expr, span } => LogicalPlan::Limit {
             input: Box::new(select_seed_and_order_plan(
-                *input,
-                carried,
-                after_write,
-                stops_early,
-                stats,
-                catalog,
-                index,
+                *input, carried, part, stats, catalog, index,
             )?),
             expr,
             span,
         },
         LogicalPlan::Create { input, clause } => LogicalPlan::Create {
             input: Box::new(select_seed_and_order_plan(
-                *input,
-                carried,
-                after_write,
-                stops_early,
-                stats,
-                catalog,
-                index,
+                *input, carried, part, stats, catalog, index,
             )?),
             clause,
         },
         LogicalPlan::SetProp { input, clause } => LogicalPlan::SetProp {
             input: Box::new(select_seed_and_order_plan(
-                *input,
-                carried,
-                after_write,
-                stops_early,
-                stats,
-                catalog,
-                index,
+                *input, carried, part, stats, catalog, index,
             )?),
             clause,
         },
         LogicalPlan::Remove { input, clause } => LogicalPlan::Remove {
             input: Box::new(select_seed_and_order_plan(
-                *input,
-                carried,
-                after_write,
-                stops_early,
-                stats,
-                catalog,
-                index,
+                *input, carried, part, stats, catalog, index,
             )?),
             clause,
         },
         LogicalPlan::Delete { input, clause } => LogicalPlan::Delete {
             input: Box::new(select_seed_and_order_plan(
-                *input,
-                carried,
-                after_write,
-                stops_early,
-                stats,
-                catalog,
-                index,
+                *input, carried, part, stats, catalog, index,
             )?),
             clause,
         },
@@ -588,12 +555,16 @@ fn stops_early(plan: &LogicalPlan, from_above: bool) -> bool {
 fn compute_order(
     graph: &mut PatternGraphPlan,
     carried: &BTreeSet<Slot>,
-    after_write: bool,
-    stops_early: bool,
+    part: Part,
     stats: &impl GraphStats,
     catalog: &impl Catalog,
     index: &impl Index,
 ) -> Result<(), StorageError> {
+    let Part {
+        after_write,
+        stops_early,
+        grouping,
+    } = part;
     if graph.scans.is_empty() {
         graph.order = Vec::new();
         graph.selection = SelectionState::Ran(BTreeMap::new());
@@ -702,7 +673,9 @@ fn compute_order(
                     // Only one relationship between two nodes, both found by scanning.
                     if let (2, [rel_index]) = (component.len(), single.as_slice()) {
                         if rank.0 > 0 && !after_write && !stops_early {
-                            seed = other_start(graph, seed, *rel_index, stats)?.unwrap_or(seed);
+                            let grouping = grouping.filter(|g| g.key == seed);
+                            seed = other_start(graph, seed, *rel_index, grouping, stats)?
+                                .unwrap_or(seed);
                         }
                     }
                     steps.push(PlanStep::Seed {
@@ -743,11 +716,55 @@ fn compute_order(
     Ok(())
 }
 
+/// An aggregation that can group by the node `key`, and how much it reads of each node.
+struct Grouping {
+    key: Slot,
+    uses: BTreeMap<Slot, SlotUse>,
+}
+
+/// The grouping by node of a segment's aggregation over its pattern, if it has one.
+fn grouping(plan: &LogicalPlan, scope: &BTreeMap<String, Slot>) -> Option<Grouping> {
+    match plan {
+        LogicalPlan::Aggregate { input, items, .. } => {
+            let (input, residual) = match input.as_ref() {
+                LogicalPlan::Selection {
+                    input, predicate, ..
+                } => (input.as_ref(), Some(predicate)),
+                other => (other, None),
+            };
+            let LogicalPlan::PatternScan(graph) = input else {
+                return None;
+            };
+            let name = key_variable(items)?;
+            let key = *scope.get(name)?;
+            let uses = slot_uses(graph, residual, items, scope, Some(name));
+            (uses.get(&key) == Some(&SlotUse::KeyOnly)).then_some(Grouping { key, uses })
+        }
+        LogicalPlan::Selection { input, .. }
+        | LogicalPlan::Projection { input, .. }
+        | LogicalPlan::OrderBy { input, .. }
+        | LogicalPlan::Skip { input, .. }
+        | LogicalPlan::Limit { input, .. } => grouping(input, scope),
+        _ => None,
+    }
+}
+
 /// The cost of one row, in units of about 0.1 µs: a node scanned, a node scanned and its record
 /// read, and a relationship followed with the node at its far end read by key.
 const SCAN_COST: f64 = 3.0;
 const FILTERED_SCAN_COST: f64 = 12.0;
 const FOLLOW_COST: f64 = 18.0;
+
+/// The prices under a grouping by node, in the same units, measured on 650,000 titles: a node
+/// scanned in one pass over the records, a relationship followed with the far node's label tested
+/// in the bitmap, and a record read by key where a row needs one of the far node.
+/// The bitmap is taken to be there; where its memory is refused, each test reads the record.
+const GROUPED_SCAN_COST: f64 = 2.0;
+const FOLLOW_ID_COST: f64 = 1.5;
+const FAR_READ_COST: f64 = 5.5;
+
+/// A label's bitmap is built once this share of the label's count has been looked up.
+const BITMAP_AFTER: f64 = 0.1;
 
 /// How many nodes of a label have their degrees read to count its relationships.
 const DEGREE_SAMPLE: usize = 1000;
@@ -796,12 +813,14 @@ fn node_share(graph: &PatternGraphPlan, slot: Slot) -> Option<(f64, bool)> {
     Some((share, filtered))
 }
 
-/// The other end of the pattern's one relationship, when its filter makes starting there cost less
-/// than half of starting at `seed`, the end with fewer nodes.
+/// The other end of the pattern's one relationship, when starting there costs less than half of
+/// starting at `seed`, the end with fewer nodes. That takes a filter on the other end, or a
+/// `grouping` by the `seed` node, whose record is then read once a group.
 fn other_start(
     graph: &PatternGraphPlan,
     seed: Slot,
     rel_index: usize,
+    grouping: Option<&Grouping>,
     stats: &impl GraphStats,
 ) -> Result<Option<Slot>, StorageError> {
     let rel = &graph.relationships[rel_index];
@@ -820,7 +839,8 @@ fn other_start(
     else {
         return Ok(None);
     };
-    if other_share >= 1.0 {
+    // Without a filter at the other end or a grouping there is nothing to weigh.
+    if other_share >= 1.0 && grouping.is_none() {
         return Ok(None);
     }
 
@@ -850,19 +870,65 @@ fn other_start(
         )
     };
     let (seed_label, seed_nodes) = scanned(seed)?;
-    let (_, other_nodes) = scanned(other)?;
-    let cost = |nodes: u64, share: f64, filtered: bool, relationships: f64| {
-        let scan = if filtered {
-            FILTERED_SCAN_COST
-        } else {
-            SCAN_COST
+    let (other_label, other_nodes) = scanned(other)?;
+    // A grouping moves the start only from a label small enough to have its relationships counted
+    // whole: a sample can miss by any amount how few of the type are its own. Nor over an
+    // undirected relationship, where one inside the label is counted twice and hides two others.
+    let grouping = grouping.filter(|_| {
+        seed_label.is_some()
+            && seed_nodes <= DEGREE_SAMPLE as u64
+            && rel.direction != Direction::Either
+    });
+    if other_share >= 1.0 && grouping.is_none() {
+        return Ok(None);
+    }
+    // What one relationship costs from each end.
+    let (seed_follow, other_follow) = match grouping {
+        None => (FOLLOW_COST, FOLLOW_COST),
+        Some(grouping) => {
+            // Under its threshold the bitmap is not there, and the label test reads the record.
+            let id = |label: Option<LabelId>, nodes: u64, rows: f64| {
+                if label.is_some() && rows < BITMAP_AFTER * nodes as f64 {
+                    FOLLOW_ID_COST + FAR_READ_COST
+                } else {
+                    FOLLOW_ID_COST
+                }
+            };
+            let seed_follow = if grouping.uses.get(&other) == Some(&SlotUse::ReadPerRow) {
+                FOLLOW_ID_COST + FAR_READ_COST
+            } else {
+                id(other_label, other_nodes, all)
+            };
+            (seed_follow, id(seed_label, seed_nodes, all * other_share))
+        }
+    };
+    let cost = |nodes: u64, share: f64, filtered: bool, relationships: f64, follow: f64| {
+        let scan = match grouping {
+            Some(_) => GROUPED_SCAN_COST,
+            None if filtered => FILTERED_SCAN_COST,
+            None => SCAN_COST,
         };
-        nodes as f64 * scan + relationships * share * FOLLOW_COST
+        nodes as f64 * scan + relationships * share * follow
     };
-    let other_cost = cost(other_nodes, other_share, true, all);
-    let moves = |relationships| {
-        2.0 * other_cost < cost(seed_nodes, seed_share, seed_filtered, relationships)
+    // The relationships that do not reach the seed's label are not in its bitmap, so their far
+    // node is read. `held` is the label's own.
+    let misses = |held: f64| match grouping {
+        Some(_) if other_follow < FAR_READ_COST => (all - held).max(0.0) * other_share,
+        _ => 0.0,
     };
+    let other_cost = |held| {
+        cost(other_nodes, other_share, true, all, other_follow) + misses(held) * FAR_READ_COST
+    };
+    let seed_cost = |relationships| {
+        cost(
+            seed_nodes,
+            seed_share,
+            seed_filtered,
+            relationships,
+            seed_follow,
+        )
+    };
+    let moves = |relationships| 2.0 * other_cost(relationships) < seed_cost(relationships);
     let most = all * both;
     if !moves(most) {
         return Ok(None);
@@ -871,7 +937,7 @@ fn other_start(
     let held = match seed_label {
         Some(label) => {
             let reads = seed_nodes.min(DEGREE_SAMPLE as u64) as f64;
-            if cost(seed_nodes, seed_share, seed_filtered, most) < SAMPLE_WORTH * reads {
+            if seed_cost(most) < SAMPLE_WORTH * reads {
                 return Ok(None);
             }
             let (found, looked) = stats.label_degrees(label, ty, dirs, DEGREE_SAMPLE)?;
@@ -2492,28 +2558,44 @@ fn combine_conjuncts(conjuncts: Vec<Expr>) -> Option<Expr> {
 }
 
 pub(crate) fn collect_variable_names(expr: &Expr, out: &mut HashSet<String>) {
+    collect_names(expr, true, out)
+}
+
+fn collect_names(expr: &Expr, ids_too: bool, out: &mut HashSet<String>) {
     match &expr.kind {
         ExprKind::Literal(_) | ExprKind::Parameter(_) | ExprKind::Wildcard => {}
         ExprKind::Variable(name) => {
             out.insert(name.clone());
         }
-        ExprKind::PropertyAccess(base, _) => collect_variable_names(base, out),
-        ExprKind::LabelTest(base, _) => collect_variable_names(base, out),
-        ExprKind::ListLiteral(items) => items.iter().for_each(|i| collect_variable_names(i, out)),
-        ExprKind::FunctionCall { args, .. } => {
-            args.iter().for_each(|a| collect_variable_names(a, out))
+        ExprKind::PropertyAccess(base, _) => collect_names(base, ids_too, out),
+        ExprKind::LabelTest(base, _) => collect_names(base, ids_too, out),
+        ExprKind::ListLiteral(items) => items.iter().for_each(|i| collect_names(i, ids_too, out)),
+        ExprKind::FunctionCall { name, args } => {
+            let id_of_a_variable = name == "id"
+                && matches!(args.as_slice(), [a] if matches!(a.kind, ExprKind::Variable(_)));
+            if ids_too || !id_of_a_variable {
+                args.iter().for_each(|a| collect_names(a, ids_too, out))
+            }
         }
-        ExprKind::Unary { expr, .. } => collect_variable_names(expr, out),
+        ExprKind::Unary { expr, .. } => collect_names(expr, ids_too, out),
         ExprKind::Binary { lhs, rhs, .. } => {
-            collect_variable_names(lhs, out);
-            collect_variable_names(rhs, out);
+            collect_names(lhs, ids_too, out);
+            collect_names(rhs, ids_too, out);
         }
-        ExprKind::IsNull { expr, .. } => collect_variable_names(expr, out),
+        ExprKind::IsNull { expr, .. } => collect_names(expr, ids_too, out),
         ExprKind::InList { expr, list } => {
-            collect_variable_names(expr, out);
-            collect_variable_names(list, out);
+            collect_names(expr, ids_too, out);
+            collect_names(list, ids_too, out);
         }
     }
+}
+
+/// The slots whose node or relationship `expr` needs more of than its id: every one it names, but
+/// for a variable only asked for its `id`.
+pub(crate) fn slots_read(expr: &Expr, scope: &BTreeMap<String, Slot>) -> HashSet<Slot> {
+    let mut names = HashSet::new();
+    collect_names(expr, false, &mut names);
+    names.iter().filter_map(|n| scope.get(n)).copied().collect()
 }
 
 /// Names not found in `scope` are silently dropped rather than treated as an error — every name in
@@ -2651,8 +2733,11 @@ mod index_seek_candidate_tests {
         compute_order(
             graph,
             &BTreeSet::new(),
-            false,
-            false,
+            Part {
+                after_write: false,
+                stops_early: false,
+                grouping: None,
+            },
             stats,
             &FakeCatalog::new(),
             index,
@@ -2803,8 +2888,11 @@ mod index_seek_candidate_tests {
             compute_order(
                 &mut acted,
                 &BTreeSet::new(),
-                false,
-                false,
+                Part {
+                    after_write: false,
+                    stops_early: false,
+                    grouping: None,
+                },
                 &FilmStats {
                     persons,
                     titles,

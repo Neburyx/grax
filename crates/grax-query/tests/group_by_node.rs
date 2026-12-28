@@ -6,9 +6,9 @@ use std::collections::HashMap;
 use grax_core::{MemoryGovernor, PropMap, Value};
 use grax_query::{
     execute, parse_statement, prepare_statement, render_plan, Caps, ExecError, PhysicalPlan,
-    PhysicalStatement, PreparedStatement,
+    PhysicalStatement, PlanNode, PreparedStatement,
 };
-use grax_storage::{Database, RefCatalog};
+use grax_storage::{Catalog, Database, RefCatalog};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_topology::StoreProductTopology;
 
@@ -238,4 +238,143 @@ fn an_int_sum_overflows_by_node_exactly_when_it_does_by_key() {
         .unwrap_err();
         assert!(format!("{error:?}").contains("sum"), "{error:?}");
     }
+}
+
+/// Where the few `:G` only group the rows and each `:T` is read, a statement starts at the many `:T`
+/// and groups by node, with the rows it had from `:G`.
+#[test]
+fn a_statement_starts_at_the_many_end_where_the_few_end_is_only_a_group_key() {
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("by-node-start").unwrap());
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+    let write = owned.handle().begin_write().unwrap();
+    let t = write.intern_label("T").unwrap();
+    let g = write.intern_label("G").unwrap();
+    let r = write.intern_reltype("R").unwrap();
+    let name = write.intern_propkey("name").unwrap();
+    let v = write.intern_propkey("v").unwrap();
+    let genres: Vec<_> = (0..40)
+        .map(|i| {
+            let props = PropMap::from([(name, Value::Int(i % 30))]);
+            write.create_node(vec![g], props).unwrap()
+        })
+        .collect();
+    for i in 0..400usize {
+        let props = PropMap::from([(v, Value::Int(i as i64 % 11))]);
+        let from = write.create_node(vec![t], props).unwrap();
+        for k in 0..3 {
+            let to = genres[(i * 13 + k * 7) % genres.len()];
+            write.create_edge(from, to, r, PropMap::new()).unwrap();
+        }
+    }
+    write.commit().unwrap();
+    let db = owned.handle();
+
+    let pattern = "MATCH (t:T)-[:R]->(g:G)";
+    let sorted = |src: &str| {
+        let (mut rows, _) = run(db, src, false);
+        rows.sort();
+        rows
+    };
+    let grouped = format!("{pattern} RETURN g.name, avg(t.v)");
+    assert_eq!(start(db, &grouped), format!("{t:?}"));
+    let rows = sorted(&grouped);
+    assert_eq!(rows.len(), 30);
+    // Behind a `WITH` nothing is grouped by node, and the statement starts at `:G`.
+    let carried = format!("{pattern} WITH g, t RETURN g.name, avg(t.v)");
+    assert_eq!(start(db, &carried), format!("{g:?}"));
+    assert_eq!(rows, sorted(&carried));
+    // Nothing of `:T` is read, or `:G` is read for every row: the start stays.
+    for items in [
+        "g.name, count(t)",
+        "g.name, max(id(t))",
+        "g.name, collect(t.v)",
+    ] {
+        let src = format!("{pattern} RETURN {items}");
+        assert_eq!(start(db, &src), format!("{g:?}"), "{items}");
+    }
+}
+
+/// The label whose scan `src`'s pattern starts with, as the plan shows it.
+fn start(db: &Database, src: &str) -> String {
+    fn scanned(node: &PlanNode) -> Option<&str> {
+        match node.children.as_slice() {
+            [] => node
+                .args
+                .iter()
+                .find_map(|(key, value)| (key == "label").then_some(value.as_str())),
+            children => children.iter().find_map(scanned),
+        }
+    }
+    let parsed = parse_statement(src).unwrap();
+    let read = db.snapshot_read().unwrap();
+    let prepared = prepare_statement(&parsed, &read).unwrap();
+    let plan = render_plan(&prepared.physical);
+    let label = plan.segments.iter().find_map(scanned);
+    label.expect("a label scan").to_owned()
+}
+
+/// `few` `:G` nodes and `many` `:T` nodes with three `:R` to them and `elsewhere` more to nodes of
+/// neither label.
+fn few_and_many(
+    few: usize,
+    many: usize,
+    elsewhere: usize,
+) -> (OwnedTemporaryDatabase<Database>, TemporaryCleanupAuthority) {
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("few-many").unwrap());
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+    let write = owned.handle().begin_write().unwrap();
+    let t = write.intern_label("T").unwrap();
+    let g = write.intern_label("G").unwrap();
+    let r = write.intern_reltype("R").unwrap();
+    write.intern_propkey("name").unwrap();
+    write.intern_propkey("v").unwrap();
+    let ends: Vec<_> = (0..few)
+        .map(|_| write.create_node(vec![g], PropMap::new()).unwrap())
+        .collect();
+    let other = write.create_node(Vec::new(), PropMap::new()).unwrap();
+    for i in 0..many {
+        let from = write.create_node(vec![t], PropMap::new()).unwrap();
+        for k in 0..3 {
+            let to = ends[(i * 13 + k * 7) % ends.len()];
+            write.create_edge(from, to, r, PropMap::new()).unwrap();
+        }
+        for _ in 0..elsewhere {
+            write.create_edge(from, other, r, PropMap::new()).unwrap();
+        }
+    }
+    write.commit().unwrap();
+    (owned, authority)
+}
+
+/// A grouping moves the start only from a label counted whole, and the relationships that miss its
+/// bitmap count against the move.
+#[test]
+fn a_grouping_leaves_the_start_of_a_large_label_and_of_one_holding_little_of_the_type() {
+    let src = "MATCH (t:T)-[:R]->(g:G) RETURN g.name, avg(t.v)";
+    for (few, many, elsewhere, moves) in [
+        (40, 400, 0, true),
+        (40, 400, 2, false),
+        (1100, 1200, 0, false),
+    ] {
+        let (owned, _authority) = few_and_many(few, many, elsewhere);
+        let db = owned.handle();
+        let catalog = db.catalog().unwrap();
+        let name = if moves { "T" } else { "G" };
+        let label = format!("{:?}", catalog.label_id(name).unwrap().unwrap());
+        assert_eq!(start(db, src), label, "{few} {many} {elsewhere}");
+    }
+}
+
+/// Counted from both ends, the label's own relationships can come to more than the type holds, so
+/// an undirected one stays where it started.
+#[test]
+fn a_grouping_does_not_move_the_start_over_an_undirected_relationship() {
+    let (owned, _authority) = few_and_many(40, 400, 0);
+    let db = owned.handle();
+    let catalog = db.catalog().unwrap();
+    let g = format!("{:?}", catalog.label_id("G").unwrap().unwrap());
+    let src = "MATCH (t:T)-[:R]-(g:G) RETURN g.name, avg(t.v)";
+    assert_eq!(start(db, src), g);
 }

@@ -31,6 +31,7 @@ mod prepare;
 mod profile;
 mod querylog;
 mod redact;
+mod slot_use;
 mod span;
 mod statement;
 mod statement_catalog;

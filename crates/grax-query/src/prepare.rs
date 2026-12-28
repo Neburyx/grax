@@ -29,7 +29,7 @@ use crate::bind::{
 };
 use crate::lexer::{lex, TokenKind};
 use crate::logical::lower_statement;
-use crate::optimize::{push_down_filters, select_seed_and_order};
+use crate::optimize::{push_down_filters, select_seed_and_order_grouping};
 use crate::physical::{lower_physical, PhysicalParsedStatement, PhysicalStatement};
 use crate::statement::ParsedStatement;
 
@@ -148,8 +148,9 @@ fn prepare<R: QueryReadProduct>(
         .unzip();
 
     let pushed = push_down_filters(logical, &scopes);
-    let seeded = select_seed_and_order(pushed, &carried, &stats, &catalog, &index)
-        .map_err(PrepareError::Storage)?;
+    let seeded =
+        select_seed_and_order_grouping(pushed, &carried, &scopes, &stats, &catalog, &index)
+            .map_err(PrepareError::Storage)?;
     let mut physical = lower_physical(seeded, &index);
     if !crate::execute::writes(&physical) {
         if let PhysicalStatement::Query(query) = &mut physical.statement {

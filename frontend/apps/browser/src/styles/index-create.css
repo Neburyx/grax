@@ -1,0 +1,164 @@
+/* Of creating an index and following jobs only: what all admin pages share is in admin.css. */
+
+.admin .index-create .ix,
+.admin .index-jobs .ix {
+  font: 600 12px var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.admin .index-create form.inline button {
+  padding: 0 11px;
+}
+
+/* Off stays off under the pointer: the shared hover of a `run` button is stronger than its off. */
+.admin .index-create button.run[aria-disabled="true"] {
+  border-color: var(--control);
+  background: var(--muted);
+}
+
+.admin .index-create input[aria-invalid="true"] {
+  border-color: var(--fail-line);
+}
+
+.admin .index-create .wrong {
+  color: var(--fail);
+  font-size: 12px;
+}
+
+.admin .index-create .read-only {
+  color: var(--warn);
+  font-size: 12px;
+}
+
+.index-jobs-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.admin .index-jobs-head h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.admin .index-jobs ul {
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--line);
+  list-style: none;
+}
+
+.admin .index-jobs li {
+  display: grid;
+  grid-template-columns: 148px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.admin .index-jobs li p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.admin .index-jobs .end {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+@media (max-width: 480px) {
+  .admin .index-create .admin-field {
+    flex-basis: 100%;
+  }
+
+  .admin .index-jobs li {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+}
+
+/* A name with the list of the schema's names: typed freely or chosen. */
+.combo {
+  position: relative;
+}
+
+.admin .combo input {
+  padding-right: 32px;
+}
+
+.admin .combo button.combo-arrow {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 0 5px 5px 0;
+  background: none;
+  color: var(--text-2);
+}
+
+.admin .combo button.combo-arrow:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+/* Placed by script, so that no box of the page cuts it. */
+.combo-pop {
+  position: fixed;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--control);
+  border-radius: 6px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+
+.combo-options {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.combo-options:not(:empty) {
+  padding: 4px 0;
+}
+
+.combo-options [role="option"] {
+  overflow: hidden;
+  padding: 5px 10px;
+  font: 12px / 18px var(--mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.combo-options [role="option"]:hover {
+  background: var(--hover);
+}
+
+.combo-options [role="option"][aria-selected="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.admin .combo-pop [role="status"] {
+  margin: 0;
+  padding: 7px 10px;
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.admin .combo-options:not(:empty) + [role="status"] {
+  border-top: 1px solid var(--line);
+}

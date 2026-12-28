@@ -2,8 +2,8 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { decodeHealth, encodeQueryHandle, encodeRequest } from '@grax/wire';
 import { expect, type Request } from '@playwright/test';
-import { altering, type Change } from './altering.ts';
 import { HARNESS } from '../scripts/outputs.ts';
+import { altering, type Change } from './altering.ts';
 import { closing } from './closing.ts';
 import { holding } from './holding.ts';
 import { ended, rows, submit } from './page.ts';

@@ -1,5 +1,6 @@
 /** One read of the schema, made on the page: bounded in bytes, in names and in time. */
 import { decodeErrorResponse, decodeSchema, type Schema, WireError } from '@grax/wire';
+import { request } from './request.ts';
 
 /** The most bytes read of an answer, whatever its status. */
 export const MAX_SCHEMA_ANSWER = 1 << 22;
@@ -77,9 +78,7 @@ export async function readSchema(signal?: AbortSignal): Promise<SchemaRead> {
   const timer = setTimeout(() => deadline.abort(), SCHEMA_DEADLINE_MS);
   let result: SchemaRead;
   try {
-    const response = await fetch('/schema', {
-      cache: 'no-store',
-      redirect: 'error',
+    const response = await request('/schema', {
       signal: signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal,
     });
     const bytes = response.body ? await bytesWithin(response.body) : new Uint8Array();

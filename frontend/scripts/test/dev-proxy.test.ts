@@ -117,6 +117,31 @@ describe('development server', { timeout: 60_000 }, () => {
     ]);
   });
 
+  it('forwards the admin routes, and nothing of them that was refused', async () => {
+    const before = seen.length;
+    const own = { Origin: `http://127.0.0.1:${port}`, 'Sec-Fetch-Site': 'same-origin' };
+    const json = { ...own, 'Content-Type': 'application/json' };
+    for (const path of ['/indexes', '/index-jobs/12', '/metrics']) {
+      expect((await ask('GET', path, own)).body).toBe('upstream');
+    }
+    expect((await ask('POST', '/indexes', json)).body).toBe('upstream');
+    expect((await ask('DELETE', '/indexes', { ...json, 'Content-Length': '0' })).body).toBe(
+      'upstream',
+    );
+    expect((await ask('DELETE', '/indexes', json)).status).toBe(411);
+    const foreign = { ...json, Origin: 'http://evil.example', 'Content-Length': '0' };
+    expect((await ask('DELETE', '/indexes', foreign)).status).toBe(403);
+    // Not a target of the database server: whatever serves it here, nothing is passed on.
+    await ask('GET', '/index-jobs/1/../../metrics?x', own);
+    expect(seen.slice(before).map(([method, path]) => `${method} ${path}`)).toEqual([
+      'GET /indexes',
+      'GET /index-jobs/12',
+      'GET /metrics',
+      'POST /indexes',
+      'DELETE /indexes',
+    ]);
+  });
+
   // Without a `file`, the route answers 500 and opens nothing.
   it('keeps another site from the editor route', async () => {
     const editor = '/__open-in-editor';

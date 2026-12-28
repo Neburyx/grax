@@ -2,7 +2,7 @@ import { history, undo } from '@codemirror/commands';
 import { EditorSelection, EditorState } from '@codemirror/state';
 import { type createClient, RunRefused, type RunResult } from '@grax/client';
 import { type Cell, WireError } from '@grax/wire';
-import { createElement } from 'react';
+import { createElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { App, bring, newestOf } from '../src/app.tsx';
@@ -22,7 +22,9 @@ vi.mock('../src/state/schema.ts', async (original) => ({
 vi.mock('../src/views/theme-button.tsx', () => ({ ThemeButton: () => null }));
 
 // Each stands for itself where its place is, and says what it was given.
-vi.mock('../src/views/params.tsx', () => ({ Params: () => '[params]' }));
+vi.mock('../src/views/params.tsx', () => ({
+  Params: ({ children }: { children?: ReactNode }) => ['[params]', children],
+}));
 vi.mock('../src/views/save.tsx', () => ({
   Save: ({ text }: { text: () => string }) => `[save ${JSON.stringify(text())}]`,
 }));
@@ -268,6 +270,22 @@ describe('the controller', () => {
     const none = { table: undefined, plan: undefined };
     expect(await of({ kind: 'ddl', jobId: 1, state: 'building' })).toEqual(none);
     expect(await of({ kind: 'committed' })).toEqual(none);
+  });
+
+  it('keeps what a run that failed had of its plan, and no plan where it had none', async () => {
+    const { controller, give, release } = fake();
+    const of = async (partialPlan: object | null) => {
+      controller.run('PROFILE a');
+      const error = { code: 'INTERNAL', message: 'x', partialPlan };
+      await give({ kind: 'refused', error, state: 'failed' } as unknown as RunResult);
+      await release();
+      return controller.get().entries[0];
+    };
+    const plan = { segments: [] };
+    const kept = await of(plan);
+    expect(kept?.plan).toBe(plan);
+    expect([kept?.end?.mark, kept?.table]).toEqual(['Failed', undefined]);
+    expect(await of(null)).not.toHaveProperty('plan');
   });
 
   it('passes on what it does not know', () => {
@@ -702,6 +720,22 @@ describe('a raised time limit', () => {
   });
 });
 
+describe('a raised time limit and Explain', () => {
+  it.each(['EXPLAIN RETURN 1', ' explain RETURN 1'])(
+    'is not used up by %j, and holds for the run after it',
+    (explained) => {
+      const { controller, sent } = fake();
+      controller.setLimit(120_000);
+      controller.run(explained);
+      expect(sent[0]).not.toHaveProperty('deadlineMs');
+      expect(controller.get().limitMs).toBe(120_000);
+      controller.run('PROFILE RETURN 1');
+      expect(sent[1]).toMatchObject({ deadlineMs: 120_000 });
+      expect(controller.get().limitMs).toBe(20_000);
+    },
+  );
+});
+
 describe('the parameters of a press', () => {
   const int = (value: number): Cell => ({ type: 'int', value });
   const given = () => new Map([['a', int(1)]]);
@@ -749,6 +783,48 @@ describe('the parameters of a press', () => {
   });
 });
 
+describe('a press of Explain or Profile', () => {
+  const params = () => new Map<string, Cell>([['a', { type: 'int', value: 1 }]]);
+  const read = () => ({ params: params() });
+  const statement = 'CREATE (:A {a: $a})';
+
+  it('sends an explained write at once, with its parameters', () => {
+    const { controller, sent } = fake();
+    expect(press(controller, statement, read, 'EXPLAIN')).toEqual({});
+    expect(sent).toEqual([{ statement: `EXPLAIN ${statement}`, mode: 'auto', params: params() }]);
+    expect(controller.get().entries[0]?.statement).toBe(`EXPLAIN ${statement}`);
+  });
+
+  it('asks before a profile as before one that was typed, and then sends the same', () => {
+    const { controller, sent } = fake();
+    const { asked } = press(controller, statement, read, 'PROFILE');
+    expect([asked?.statement, sent]).toEqual([`PROFILE ${statement}`, []]);
+    asked?.run();
+    expect(sent).toEqual([{ statement: `PROFILE ${statement}`, mode: 'auto', params: params() }]);
+  });
+
+  it.each(['EXPLAIN', 'PROFILE'] as const)('sends %s at once in read mode, as a read', (prefix) => {
+    const { controller, sent } = fake();
+    controller.setReadOnly(true);
+    expect(press(controller, statement, read, prefix)).toEqual({});
+    expect(sent).toEqual([{ statement: `${prefix} ${statement}`, mode: 'read', params: params() }]);
+  });
+
+  it('puts no word before one that is there', () => {
+    const { controller, sent } = fake();
+    press(controller, ' explain RETURN 1', read, 'EXPLAIN');
+    const { asked } = press(controller, 'profile RETURN 1', read, 'PROFILE');
+    asked?.run();
+    expect(sent.map((each) => each.statement)).toEqual([' explain RETURN 1', 'profile RETURN 1']);
+  });
+
+  it('asks nothing where a profile is explained, which the server refuses', () => {
+    const { controller, sent } = fake();
+    expect(press(controller, 'PROFILE CREATE ()', read, 'EXPLAIN')).toEqual({});
+    expect(sent.map((each) => each.statement)).toEqual(['EXPLAIN PROFILE CREATE ()']);
+  });
+});
+
 describe('a press that is taken', () => {
   it.each([
     ['that asks first', 'PROFILE a', () => ({})],
@@ -781,13 +857,13 @@ describe('a server found to speak another version', () => {
 describe('the places left for later controls', () => {
   const nothing = () => {};
 
-  it('are in the actions of the editor, for the parameters and for saving', () => {
-    const drawn = renderToStaticMarkup(
+  const actions = (busy: boolean) =>
+    renderToStaticMarkup(
       createElement(Editor, {
         onReady: nothing,
         onLong: nothing,
         onRun: nothing,
-        busy: false,
+        busy,
         stale: false,
         readOnly: false,
         onReadOnly: nothing,
@@ -796,7 +872,27 @@ describe('the places left for later controls', () => {
         handle: { current: null },
       }),
     );
-    expect(drawn).toContain('[save &quot;&quot;][params]<p id="busy"');
+
+  it('are after Run, Explain and Profile, which take no press when Run takes none', () => {
+    for (const busy of [false, true]) {
+      const all = [...actions(busy).matchAll(/<button[^>]*>.*?<\/button>/g)].map(([tag]) => tag);
+      const buttons = all.filter((button) => !button.includes('role="switch"'));
+      // Without the picture and the hint of the shortcut, which are no part of the name.
+      const name = (button: string) =>
+        button.replace(/<(svg|span)\b.*?<\/\1>/g, '').replace(/<[^>]*>/g, '');
+      expect(buttons.map(name)).toEqual(['Run', 'Explain', 'Profile']);
+      for (const button of buttons) {
+        expect(button).toContain(`aria-disabled="${busy}"`);
+        expect(button.includes('aria-describedby="busy"')).toBe(busy);
+        // One main action.
+        expect(button.includes('class="btn run"')).toBe(name(button) === 'Run');
+      }
+    }
+  });
+
+  it('are in the actions of the editor, for the parameters and for saving', () => {
+    const drawn = actions(false);
+    expect(drawn).toContain('[params][save &quot;&quot;]<p id="busy"');
   });
 
   it('are on an ended card, before the offer of Read-only, and not on a running one', () => {
@@ -816,7 +912,7 @@ describe('the places left for later controls', () => {
     const running = { id: 7, statement: 'a' };
     const end = { mark: 'Saved' as const, said: [], suggest: true as const };
     expect(card({ ...running, end })).toMatch(
-      /\[download 7\]\[pin 7 object\]<button[^>]*>Turn on Read-only</,
+      /\[download 7\].*\[pin 7 object\].*>Turn on Read-only</,
     );
     expect(card(running)).not.toMatch(/download|pin 7/);
   });

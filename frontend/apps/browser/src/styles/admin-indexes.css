@@ -1,0 +1,92 @@
+/* Of the list of indexes only: what all admin pages share is in admin.css. */
+
+.indexes dialog {
+  overflow-wrap: anywhere;
+}
+
+/* The whole of names too long for the question: its own scroll, so that the buttons stay in sight. */
+.indexes .drop-names {
+  max-height: min(30vh, 200px);
+  overflow: auto;
+  margin: 10px 0;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  white-space: pre-wrap;
+}
+
+.indexes .drop-names:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.indexes .schema-pages {
+  justify-content: flex-start;
+  padding: 0 0 8px;
+}
+
+.indexes h2:focus-visible {
+  width: fit-content;
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+code.ix {
+  font: 600 12px var(--mono);
+  overflow-wrap: anywhere;
+}
+
+/* Inside a notice the name is part of its sentence. */
+.admin .note code.ix {
+  color: inherit;
+}
+
+.admin .indexes .list td {
+  overflow-wrap: anywhere;
+}
+
+/* Its words stay whole beside a long name, which alone may be broken anywhere. */
+.admin .indexes .list .end {
+  overflow-wrap: normal;
+  font-weight: 600;
+}
+
+/* At 400 % and on a narrow window: the name on a line of its own, its state and button under it. */
+@media (max-width: 480px) {
+  .admin .indexes .list,
+  .admin .indexes .list tbody {
+    display: block;
+  }
+
+  .admin .indexes .list thead {
+    display: none;
+  }
+
+  .admin .indexes .list tr {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 6px 12px;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .admin .indexes .list td {
+    min-width: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .admin .indexes .list td:first-child {
+    flex-basis: 100%;
+  }
+
+  .admin .indexes .list td:nth-child(2) {
+    flex: 1 1 8em;
+  }
+
+  .admin .indexes .list td.r {
+    margin-left: auto;
+  }
+}

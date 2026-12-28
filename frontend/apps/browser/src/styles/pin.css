@@ -3,16 +3,23 @@
   border-color: var(--accent);
 }
 
+.card .head button.unpin {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
 /* On a line of its own, after the buttons, so that none of them moves. */
 .pin-refused {
   order: 1;
   flex-basis: 100%;
+  padding: 2px 6px 4px 0;
   color: var(--text-2);
 }
 
 /* Takes no place, and no gap, while it says nothing. */
 .pin-refused:empty {
   position: absolute;
+  padding: 0;
 }
 
 /*

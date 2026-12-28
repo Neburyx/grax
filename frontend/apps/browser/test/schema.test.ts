@@ -54,10 +54,11 @@ async function store() {
     outdate,
   };
   /** Publishes results with these numbers and marks; no mark is a running one. */
-  const runs = (...results: [number, Exclude<Mark, 'Running'>?][]) => {
-    entries = results.map(([id, mark]) => ({
+  const runs = (...results: [number, Exclude<Mark, 'Running'>?, Partial<Entry>?][]) => {
+    entries = results.map(([id, mark, more]) => ({
       id,
       statement: '',
+      ...more,
       ...(mark && { end: { mark, said: [] } }),
     }));
     publish();
@@ -210,6 +211,36 @@ describe('schema', () => {
     const { schema, controller, runs } = await store();
     schema.watch(controller);
     runs([1, mark]);
+    expect(reads).toHaveLength(1);
+  });
+
+  it.each([
+    'Complete',
+    'Cut',
+    'Stopped',
+    'Time limit reached',
+    'Failed',
+    'Ended early',
+    'Outcome unknown',
+  ] as const)('reads again once after a PROFILE that may write and ends %s', async (mark) => {
+    const { schema, controller, runs } = await store();
+    schema.watch(controller);
+    const profile = { statement: ' profile CREATE (:A)' };
+    runs([1, undefined, profile]);
+    expect(reads).toHaveLength(1);
+    runs([1, mark, profile]);
+    runs([1, mark, profile]);
+    expect(reads).toHaveLength(2);
+  });
+
+  it.each<[string, Partial<Entry>]>([
+    ['a read-only PROFILE', { statement: 'PROFILE CREATE (:A)', readOnly: true }],
+    ['an EXPLAIN', { statement: 'EXPLAIN CREATE (:A)' }],
+  ])('does not read again after %s', async (_, more) => {
+    const { schema, controller, runs } = await store();
+    schema.watch(controller);
+    runs([1, 'Complete', more]);
+    runs([2, 'Outcome unknown', more]);
     expect(reads).toHaveLength(1);
   });
 

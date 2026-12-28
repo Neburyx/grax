@@ -189,13 +189,14 @@ test('labels, types, keys and column names that the server is made to send are t
     'CREATE (a:Lmark {Kmark: 1})-[r:Tmark]->(b:Lmark) RETURN a, r, 1 AS Cmark',
     'Saved',
   );
+  await tab(page, 'Table');
   await expect(heads(page)).toHaveText(['Row', 'a', 'r', shown(`Cmark ${ALL}`)]);
   await expect(cells(page).nth(0)).toContainText(`:${name('Lmark')} {${name('Kmark')}: 1}`);
   await expect(cells(page).nth(1)).toContainText(`:${name('Tmark')} `);
   await inert();
   // The column's name heads the details.
   await cells(page).nth(2).click();
-  await expect(details(page).getByRole('heading')).toHaveText(`Row 1, ${shown(`Cmark ${ALL}`)}`);
+  await expect(details(page).getByRole('heading')).toHaveText(shown(`Cmark ${ALL}`));
   await cells(page).nth(0).click();
   await expect(details(page).locator('pre')).toContainText(name('Kmark'));
   await inert();
@@ -215,6 +216,7 @@ test('the names and arguments of a plan are text, however the server sends them'
   between.change('"name":"EmptyScan"', `"name":"${inside(ALL)}"`);
   between.change('"name":"Projection"', `"name":"${inside(ALL)}"`);
   await run(page, 'EXPLAIN MATCH (n:A) RETURN n', 'Complete');
+  await tab(page, 'JSON');
   const plan = json(page);
   await expect(plan).toContainText(`"name":${spelled(ALL)}`);
   await expect(plan).toContainText(`"value":${spelled(ALL)}`);
@@ -269,7 +271,8 @@ test('a long right-to-left column name shows its beginning in its own column', a
       width: box.width,
     };
   });
-  expect(fit).toEqual({ inside: true, height: 30, width: 200 });
+  // As wide as a column grows.
+  expect(fit).toEqual({ inside: true, height: 30, width: 340 });
   await expect(heads(page).nth(2)).toHaveText('next');
   await inert();
 });

@@ -65,6 +65,7 @@ use crate::eval::{
 use crate::explain::render_plan_with_caps;
 use crate::label_bitmap::LabelBitmaps;
 use crate::logical::AggregateItem;
+use crate::node_grouping::checked_labels;
 use crate::optimize::{
     can_equal, list_source, match_pushed_in, Items, ListSource, SeekAtom, SeekSource, ValueSource,
 };
@@ -2404,10 +2405,16 @@ where
 pub(crate) struct SplitPlan {
     pub(crate) input: PhysicalPlan,
     items: Vec<AggregateItem>,
-    by_node: Option<Slot>,
+    /// The node grouped by, and the key that is unique to each, as the statement's own thread
+    /// found it.
+    by_node: Option<(Slot, Option<usize>)>,
     sorted: Vec<Expr>,
     base_slots: usize,
     read_slots: HashSet<usize>,
+    /// The node whose keys the checks take to be read for every row once told so.
+    keys_each_row: Option<usize>,
+    /// Whether the input's last step closes the segment's pattern.
+    closes: bool,
     terminal: bool,
 }
 
@@ -2459,7 +2466,11 @@ pub(crate) fn compile_part<'t>(
     cx.deadline = deadline;
     cx.parameter_sets = parameter_sets;
     cx.scan_between = Some((ids, tally));
-    cx.keys_each_row = plan.by_node.map(|slot| (slot.0, Rc::default()));
+    cx.keys_each_row = plan.keys_each_row.map(|slot| (slot, Rc::default()));
+    // Compared by address, so taken in the copy of the plan that is compiled here.
+    if plan.closes {
+        cx.last_step = last_step(&plan.input).map_or(std::ptr::null(), std::ptr::from_ref);
+    }
     cx.cur_scope = scope;
     cx.next_scope = next_scope;
     cx.terminal = plan.terminal;
@@ -2520,13 +2531,14 @@ where
 
     // Every `$name` the statement uses must be bound now (the binder deferred this to execution).
     let mut uses = Uses::default();
-    let mut read_slots = HashSet::new();
+    let mut read_slots = Vec::new();
     for (seg, scope) in query.segments.iter().zip(scopes) {
         collect_params_plan(seg, &mut uses);
-        read_slots.extend(
+        read_slots.push(
             uses.read
                 .drain()
-                .filter_map(|name| Some(scope.get(&name)?.0)),
+                .filter_map(|name| Some(scope.get(&name)?.0))
+                .collect::<HashSet<_>>(),
         );
     }
     for name in &uses.params {
@@ -2563,7 +2575,7 @@ where
         caps,
         profile,
         label_bitmaps,
-        read_slots,
+        HashSet::new(),
         base_slots,
     );
     cx.split = split;
@@ -2578,6 +2590,8 @@ where
     let mut prev: Option<BoxedOp<'t, P>> = None;
     for (i, seg) in query.segments.iter().enumerate() {
         cx.incoming = prev.take();
+        cx.read_slots = std::mem::take(&mut read_slots[i]);
+        cx.last_step = last_step(seg).map_or(std::ptr::null(), std::ptr::from_ref);
         cx.keys_each_row = grouped_by_node(seg).map(|slot| (slot.0, Rc::default()));
         cx.cur_scope = &scopes[i];
         cx.next_scope = scopes.get(i + 1);
@@ -3242,6 +3256,10 @@ where
     label_bitmaps: Rc<RefCell<LabelBitmaps<'t, R>>>,
     /// The slots of the nodes whose properties the statement reads row by row.
     read_slots: HashSet<usize>,
+    /// The segment's pattern step after which nothing drops a row, or null.
+    last_step: *const PhysicalOp,
+    /// Whether the checks being wrapped are that step's.
+    closing_pattern: bool,
     /// The node the segment's aggregation groups by, and whether it has gone over to reading the
     /// keys of every row.
     keys_each_row: Option<(usize, Rc<Cell<bool>>)>,
@@ -3369,6 +3387,8 @@ where
             deadline: None,
             label_bitmaps,
             read_slots,
+            last_step: std::ptr::null(),
+            closing_pattern: false,
             keys_each_row: None,
             next_id: 0,
             next_slot: base_slots,
@@ -3442,9 +3462,15 @@ where
                             None => Vec::new(),
                         };
                         let child = self.compile_plan(input)?;
-                        let parts = self.parts_of(input, items, *by_node, sorted);
+                        let labels = by_node.map(|slot| checked_labels(input, slot));
+                        let unique = match &labels {
+                            Some(labels) => self.unique_key(labels, items)?,
+                            None => None,
+                        };
+                        let by_node = by_node.map(|slot| (slot, unique));
+                        let parts = self.parts_of(input, items, by_node, sorted);
                         let (mut aggregate, id, slots) =
-                            self.build_aggregate(group, child, items, *by_node)?;
+                            self.build_aggregate(group, child, items, by_node)?;
                         if let Some(parts) = parts {
                             aggregate = aggregate.folding_in_parts(parts);
                         }
@@ -3557,6 +3583,8 @@ where
     }
 
     fn compile_op(&mut self, op: &PhysicalOp) -> Result<BoxedOp<'t, P>, ExecError> {
+        // The arms use `op` for the operator they build.
+        let here = op;
         match op {
             // A carried/write-only base: consume the previous segment's stream if chaining, else a
             // single empty row (`RETURN 1`, or the anchor of a leading match-free segment). When
@@ -3769,7 +3797,10 @@ where
                 let mut checks =
                     self.node_checks(to.0, to_labels, to_prop_filters, to_pushed_where);
                 checks.extend(self.edge_checks(edge_slot, edge_prop_filters, edge_pushed_where));
-                Ok(self.wrap_checks(group, op, checks))
+                self.closing_pattern = std::ptr::eq(here, self.last_step);
+                let op = self.wrap_checks(group, op, checks);
+                self.closing_pattern = false;
+                Ok(op)
             }
             PhysicalOp::ExpandInto {
                 child,
@@ -4583,20 +4614,32 @@ where
         let db = self.db;
         let strict_properties = self.writing;
         let bitmaps = Rc::clone(&self.label_bitmaps);
-        // For each check: whether it tests the label of a node whose properties are read anyway,
-        // as far as the plan says, and the flag that can say so while the rows are folded.
+        // For each check: whether it tests the label of a node whose record is read for every row
+        // that passes, as far as the plan says, and the flag that can say so while the rows are
+        // folded. Another test that can drop the row before the read makes a bitmap worth it.
         let read_anyway: Vec<(bool, Option<Rc<Cell<bool>>>)> = checks
             .iter()
             .map(|check| {
                 let (Check::Label { slot, .. } | Check::WhereLabel { slot, .. }) = check else {
                     return (false, None);
                 };
+                // A property filter reads the node right after its one label test.
                 let filtered = checks
                     .iter()
-                    .any(|other| matches!(other, Check::NodeProp { slot: at, .. } if at == slot));
-                let grouped = self.keys_each_row.as_ref();
+                    .any(|other| matches!(other, Check::NodeProp { slot: at, .. } if at == slot))
+                    && checks
+                        .iter()
+                        .filter(|other| {
+                            matches!(other, Check::Label { slot: at, .. }
+                                | Check::WhereLabel { slot: at, .. } if at == slot)
+                        })
+                        .count()
+                        == 1;
+                // A later read is reached by every row only if this is the last test of all.
+                let last = self.closing_pattern && checks.len() == 1;
+                let grouped = self.keys_each_row.as_ref().filter(|_| last);
                 (
-                    filtered || self.read_slots.contains(slot),
+                    filtered || (last && self.read_slots.contains(slot)),
                     grouped.and_then(|(at, told)| (at == slot).then(|| Rc::clone(told))),
                 )
             })
@@ -4841,7 +4884,7 @@ where
         group: usize,
         child: BoxedOp<'t, P>,
         items: &[AggregateItem],
-        by_node: Option<Slot>,
+        by_node: Option<(Slot, Option<usize>)>,
     ) -> Result<(Aggregate<'t, P>, OpId, Vec<usize>), ExecError> {
         let mut groups: Vec<GroupColumn<'t>> = Vec::new();
         let mut aggs: Vec<AggColumn<'t>> = Vec::new();
@@ -4873,8 +4916,11 @@ where
         }
         let id = self.fresh_id_for(group);
         let mut aggregate = Aggregate::new(id, child, groups, aggs, self.db);
-        if let Some(slot) = by_node {
+        if let Some((slot, unique)) = by_node {
             aggregate = aggregate.grouping_by_node(slot.0);
+            if let Some(key) = unique {
+                aggregate = aggregate.with_unique_key(key);
+            }
             if let Some((_, told)) = &self.keys_each_row {
                 aggregate = aggregate.telling_when_by_key(Rc::clone(told));
             }
@@ -4888,7 +4934,7 @@ where
         &self,
         input: &PhysicalPlan,
         items: &[AggregateItem],
-        by_node: Option<Slot>,
+        by_node: Option<(Slot, Option<usize>)>,
         sorted: Vec<Expr>,
     ) -> Option<Box<dyn Parts<P> + 't>> {
         let split = self.split.as_ref()?;
@@ -4900,6 +4946,8 @@ where
             sorted,
             base_slots: self.base_slots,
             read_slots: self.read_slots.clone(),
+            keys_each_row: self.keys_each_row.as_ref().map(|(at, _)| *at),
+            closes: !self.last_step.is_null(),
             terminal: self.terminal,
         };
         Some(Box::new(parallel::Split {
@@ -4918,6 +4966,45 @@ where
         }))
     }
 
+    /// The grouping key, counted among `items`' keys, that no two nodes with one of `labels`
+    /// share a value of: a property with an `Online` index on such a label that holds as many
+    /// entries as different values. Equal values have one index key, so no value is then held
+    /// twice. The counts are read from the snapshot that gives the rows and the keys, and are
+    /// trusted as a seek trusts the index's entries.
+    fn unique_key(
+        &self,
+        labels: &[LabelId],
+        items: &[AggregateItem],
+    ) -> Result<Option<usize>, ExecError> {
+        if !self.view.reads_one_snapshot() {
+            return Ok(None);
+        }
+        let indexes = grax_index::PropIndex::new(self.view);
+        for (at, item) in items.iter().filter(|item| !item.is_aggregate).enumerate() {
+            let ExprKind::PropertyAccess(_, name) = &item.expr.kind else {
+                continue;
+            };
+            let Some(prop) = self.catalog.propkey_id(name)? else {
+                continue;
+            };
+            for &label in labels {
+                let key = IndexKey { label, prop };
+                let Some(index) = grax_index::Index::selected_index(&indexes, key) else {
+                    continue;
+                };
+                let (id, generation) = (index.index_id.get(), index.generation.get());
+                if self.view.index_entry_count(id, generation)?
+                    == self.view.index_distinct_count(id, generation)?
+                {
+                    #[cfg(test)]
+                    crate::node_grouping::tests::PROVEN.set(Some(at));
+                    return Ok(Some(at));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Where an aggregation writes `item`: a fresh slot, or the next segment's for a `WITH`.
     fn aggregate_slot(&mut self, item: &AggregateItem) -> Result<usize, ExecError> {
         if self.terminal {
@@ -4931,7 +5018,7 @@ where
         ))
     }
 
-    /// [`Compiler::compile_aggregate`] for counts that one stored total answers.
+    /// [`Compiler::build_aggregate`] for counts that one stored total answers.
     fn compile_stored_count(
         &mut self,
         group: usize,
@@ -5665,6 +5752,19 @@ fn grouped_by_node(plan: &PhysicalPlan) -> Option<Slot> {
     }
 }
 
+/// The last step of a segment's pattern, where no predicate over the matched rows follows it.
+fn last_step(plan: &PhysicalPlan) -> Option<&PhysicalOp> {
+    match plan {
+        PhysicalPlan::Scan(op) => Some(op),
+        PhysicalPlan::Projection { input, .. }
+        | PhysicalPlan::Aggregate { input, .. }
+        | PhysicalPlan::OrderBy { input, .. }
+        | PhysicalPlan::Skip { input, .. }
+        | PhysicalPlan::Limit { input, .. } => last_step(input),
+        _ => None,
+    }
+}
+
 /// Whether the statement has a write clause.
 pub(crate) fn writes(physical: &PhysicalParsedStatement) -> bool {
     match &physical.statement {
@@ -6108,8 +6208,14 @@ fn collect_params_plan(plan: &PhysicalPlan, out: &mut Uses) {
             collect_params_plan(input, out);
         }
         PhysicalPlan::OrderBy { input, items, .. } => {
+            let mut sort = Uses::default();
             for it in items {
-                collect_params_expr(&it.expr, out);
+                collect_params_expr(&it.expr, &mut sort);
+            }
+            out.params.extend(sort.params);
+            // Over an aggregation the sort reads its output, a row a group, not the matched rows.
+            if !matches!(**input, PhysicalPlan::Aggregate { .. }) {
+                out.read.extend(sort.read);
             }
             collect_params_plan(input, out);
         }

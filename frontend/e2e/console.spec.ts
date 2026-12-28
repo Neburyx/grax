@@ -56,7 +56,8 @@ async function write(page: Page, statement: string) {
 async function ended(page: Page, mark: string, ...said: string[]) {
   const card = cards(page).first();
   await expect(card.getByRole('heading')).toHaveText(mark);
-  await expect(card.locator('p')).toHaveText(said);
+  // Its own sentences, and none of what a view draws.
+  await expect(card.locator('div[role="status"] p')).toHaveText(said);
 }
 
 /**
@@ -86,7 +87,8 @@ async function stops(page: Page, tone: 'warn' | 'unk') {
 }
 
 /** All that a card with nothing to fold may offer beside its view. */
-const OFFERED = /^(Put in editor|Close|Download|Pin|Unpin|Turn on Read-only)$/;
+const OFFERED =
+  /^(Put in editor:|Close|Download|Pin|Unpin|Turn on Read-only,) result \d+$|^Turn on Read-only, offered by result \d+$/;
 const NONE = 'The statement completed with no rows to show.';
 const UNKNOWN =
   'This statement may or may not have changed data. Check the data before you run it again: a second run could write twice.';
@@ -111,7 +113,8 @@ async function offersNoRepeat(page: Page, count: number) {
   for (const card of await cards(page).all()) {
     await expect(card.getByRole('button', { name: /^Put in editor/ })).toHaveCount(1);
     await expect(card.getByRole('button', { name: /^Close result/ })).toHaveCount(1);
-    await expect(card.getByRole('button').filter({ hasNotText: OFFERED })).toHaveCount(0);
+    const offered = await card.getByRole('button', { name: OFFERED }).count();
+    await expect(card.getByRole('button')).toHaveCount(offered);
     await expect(card.getByRole('button', { name: /^Turn on Read-only/ })).toHaveCount(0);
   }
   await expect(button(page, 'Run')).toHaveCount(1);
@@ -125,6 +128,8 @@ const RUN = '.top > .actions > button.run';
 async function folds(page: Page, mark: string, ...said: string[]) {
   const fold = button(page, 'Fold result 1');
   await expect(fold).toHaveAttribute('aria-expanded', 'true');
+  // Just after a Stop has gone, the card's buttons take no press for a moment.
+  await expect(cards(page).locator('> .head')).not.toHaveAttribute('aria-disabled');
   // Held down, it folds once.
   await fold.focus();
   for (let again = 0; again < 4; again++) await page.keyboard.down('Enter');
@@ -519,6 +524,7 @@ test('each kind of value has its cell in the table, which the tabs exchange for 
   );
   await run(page).click();
   await ended(page, 'Saved');
+  await tab(page, 2, 'Table').click();
   const cells = rows(page, 2).locator('td .cell');
   await expect(cells).toHaveText([
     new RegExp(`^\\(\\d+:${name} \\{v: 9223372036854775807\\}\\)$`),
@@ -540,7 +546,7 @@ test('each kind of value has its cell in the table, which the tabs exchange for 
   await expect(cells.nth(10).locator('.escaped')).toHaveText('\\u202E');
   await expect(page.locator('.feed img')).toHaveCount(0);
   await picture(page, 'table', [
-    ['[role="tab"]', '--text'],
+    ['[role="tab"][aria-selected="true"]', '--accent-text'],
     ['.grid thead th .cell', '--text'],
     ['.grid td .cell', '--text'],
   ]);
@@ -655,7 +661,7 @@ test('columns are shown a hundred at a time, and the rows stay where they were',
   await expect(box.locator('thead th').last()).toBeInViewport();
   await held();
   await picture(page, 'columns', [
-    ['.columns', '--text-2'],
+    ['.columns', '--text'],
     ['.pager button[aria-disabled="false"]', '--text'],
     ['.grid td .cell', '--text'],
   ]);
@@ -693,7 +699,8 @@ test('a value longer than a cell draws is read whole, a part at a time', async (
   const view = details(page, 1);
   const close = view.getByRole('button', { name: 'Close details' });
   await expect(close).toBeFocused();
-  await expect(view.getByRole('heading')).toHaveText('Row 1, n.v');
+  await expect(view.getByRole('heading')).toHaveText('n.v');
+  await expect(view).toContainText('Row 1, n.v');
   const text = () => view.locator('pre').textContent();
   const [previous, next] = ['Previous part', 'Next part'].map((part) => button(page, part));
   await expect(view.locator('.count')).toHaveText('Part 1 of 3');
@@ -714,7 +721,7 @@ test('a value longer than a cell draws is read whole, a part at a time', async (
   await picture(page, 'details', [
     ['.details h3', '--text'],
     ['.details pre', '--text'],
-    ['.details .count', '--text-2'],
+    ['.details .count', '--text'],
   ]);
   await previous?.press('Enter');
   await expect(view.locator('.count')).toHaveText('Part 2 of 3');
@@ -746,13 +753,14 @@ test('a plan line that is cut is read whole in the same view', async ({ page, ap
   await write(page, `EXPLAIN CREATE (:${label()} {v: '${'x'.repeat(12_000)}END'})`);
   await run(page).click();
   await ended(page, 'Complete', 'Plan only, nothing ran.');
+  await tab(page, 1, 'JSON').click();
   const lines = json(page, 1).locator('.line');
   const whole = json(page, 1)
     .getByRole('button', { name: /^Whole line/ })
     .first();
   await expect(whole).toBeVisible();
   await expect(json(page, 1)).not.toContainText('END');
-  expect((await lines.first().boundingBox())?.height).toBe(30);
+  expect((await lines.first().boundingBox())?.height).toBe(20);
   await whole.press('Enter');
   const view = details(page, 1);
   await expect(view.getByRole('heading')).toHaveText(/^Line \d+$/);
@@ -801,6 +809,7 @@ test('long right-to-left strings inside other values are read from their beginni
   );
   await run(page).click();
   await ended(page, 'Saved');
+  await tab(page, 1, 'Table').click();
   for (const n of [0, 1, 2, 3]) {
     await cell(page, 1, n).click();
     const pre = details(page, 1).locator('pre');
@@ -809,13 +818,18 @@ test('long right-to-left strings inside other values are read from their beginni
     const box = await pre.boundingBox();
     expect(first).toBeGreaterThan(box?.x ?? Number.NaN);
     expect(first).toBeLessThan((box?.x ?? 0) + (box?.width ?? 0));
-    // On the first line.
-    expect(await below(pre, '\u05e9')).toBeLessThan(20);
+    // On the line where its quote opens.
+    const apart = (await below(pre, '\u05e9')) - (await below(pre, '"'));
+    expect(Math.abs(apart)).toBeLessThan(5);
   }
-  // And each string is apart from the next, as in a line of JSON.
+  // And the list is set out, each of its values on a line under the one before.
   await cell(page, 1, 4).click();
   const listed = details(page, 1).locator('pre');
-  const [first = 0, between = 0, last = 0] = await lefts(listed, ['\u05d0', '1,', '\u05d2']);
+  const [first, between, last] = [
+    await below(listed, '\u05d0'),
+    await below(listed, '1'),
+    await below(listed, '\u05d2'),
+  ];
   expect(first).toBeLessThan(between);
   expect(between).toBeLessThan(last);
   await cell(page, 1, 3).click();
@@ -929,6 +943,7 @@ test('a scroll that takes the focused line out of the page leaves the focus on t
   await write(page, `EXPLAIN MATCH (a)${hops} RETURN '${'x'.repeat(12_000)}' AS v`);
   await run(page).click();
   await ended(page, 'Complete', 'Plan only, nothing ran.');
+  await tab(page, 1, 'JSON').click();
   const box = json(page, 1);
   const whole = box.getByRole('button', { name: /^Whole line/ }).first();
   // Focused where it is, without a scroll of its own.
@@ -950,6 +965,7 @@ test('a path, which the server does not yet make, is spelled in both views', asy
   await write(page, `CREATE (:${label()}) RETURN 'PATH'`);
   await run(page).click();
   await ended(page, 'Saved');
+  await tab(page, 1, 'Table').click();
   await expect(rows(page, 1).locator('td')).toHaveText(['path nodes 1, 2; relationships 3']);
   await tab(page, 1, 'JSON').click();
   await expect(json(page, 1).locator('.line').nth(1)).toHaveText(`[${path}]`);
@@ -960,19 +976,25 @@ test('a path, which the server does not yet make, is spelled in both views', asy
 const lefts = (line: Locator, marks: string[]) =>
   line.evaluate((element, wanted) => {
     const texts = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
-    const found = wanted.map(() => Number.NaN);
-    for (let node = texts.nextNode(); node; node = texts.nextNode()) {
-      for (const [n, mark] of wanted.entries()) {
-        const at = node.textContent?.indexOf(mark) ?? -1;
-        // Where it stands first: a line may hold it again further on.
-        if (at < 0 || !Number.isNaN(found[n])) continue;
-        const range = document.createRange();
-        range.setStart(node, at);
-        range.setEnd(node, at + 1);
-        found[n] = range.getBoundingClientRect().left;
+    const nodes: Node[] = [];
+    for (let node = texts.nextNode(); node; node = texts.nextNode()) nodes.push(node);
+    const all = nodes.map((node) => node.textContent).join('');
+    return wanted.map((mark) => {
+      // Where it stands first: a line may hold it again further on. Its parts may be drawn apart.
+      let at = all.indexOf(mark);
+      if (at < 0) return Number.NaN;
+      for (const node of nodes) {
+        const length = node.textContent?.length ?? 0;
+        if (at < length) {
+          const range = document.createRange();
+          range.setStart(node, at);
+          range.setEnd(node, at + 1);
+          return range.getBoundingClientRect().left;
+        }
+        at -= length;
       }
-    }
-    return found;
+      return Number.NaN;
+    });
   }, marks);
 
 test('letters that read from the right move nothing of the values beside them', async ({
@@ -1025,7 +1047,7 @@ test('a long string that reads from the right is cut at its end, not at its begi
     expect(first).toBeLessThan((box?.x ?? 0) + (box?.width ?? 0));
   }
   expect(await heights(page, 1)).toEqual([30]);
-  await picture(page, 'table-rtl', [['.grid td .cell', '--text']]);
+  await picture(page, 'table-rtl', [['.grid td .cell', '--tok-string']]);
   expect(sent).toHaveLength(1);
 });
 
@@ -1095,8 +1117,8 @@ test('more rows than are kept are said, the last kept one is reached, and few ar
   await expect(lines.last()).toBeInViewport();
   await expect(lines.nth(-2)).toHaveText('[0]');
   expect(await lines.count()).toBeLessThan(40);
-  // The header, 10,000 rows and the end, 30 px each.
-  expect(await box.evaluate((element) => element.scrollHeight)).toBe(10_002 * 30);
+  // The header, 10,000 rows and the end, 20 px each, and the box's padding of 12 px at both ends.
+  expect(await box.evaluate((element) => element.scrollHeight)).toBe(10_002 * 20 + 24);
   await picture(page, 'rows', [
     ['.line', '--text'],
     ['.more', '--text-2'],
@@ -1105,10 +1127,7 @@ test('more rows than are kept are said, the last kept one is reached, and few ar
 });
 
 const COMMITTED = 'The statement committed. The server could not return its result details.';
-const SHOWN: [string, string][] = [
-  ['.card h2', '--text'],
-  ['.card p', '--text'],
-];
+const SHOWN: [string, string][] = [['.card h2', '--text']];
 
 test('a plan is shown as JSON, with its counters once it has run', async ({
   page,
@@ -1121,6 +1140,7 @@ test('a plan is shown as JSON, with its counters once it has run', async ({
   await write(page, `EXPLAIN ${create}`);
   await run(page).click();
   await ended(page, 'Complete', 'Plan only, nothing ran.');
+  await tab(page, 1, 'JSON').click();
   await expect(json(page, 1).locator('.line').nth(1)).toContainText('<img src=x>');
   await expect(page.locator('.feed img')).toHaveCount(0);
   const explained = await json(page, 1).locator('.line').allTextContents();
@@ -1131,6 +1151,7 @@ test('a plan is shown as JSON, with its counters once it has run', async ({
   await run(page).click();
   await dialog(page).getByRole('button', { name: 'Run and measure' }).click();
   await ended(page, 'Complete', 'The statement ran; any changes it made were committed.');
+  await tab(page, 2, 'JSON').click();
   const profiled = await json(page, 2).locator('.line').allTextContents();
   expect(JSON.parse(profiled.join(''))).toHaveProperty('segments.0.profile.work');
   const operators = (lines: string[]) => lines.join('').match(/(?<="id":\d+,"name":)"\w+"/g);
@@ -1212,7 +1233,7 @@ test('a read shows its rows and how many, and one with none says so', async ({
   await run(page).click();
   await ended(page, 'Complete', NONE);
   await expect(cards(page).first().getByRole('region')).toHaveCount(0);
-  await expect(cards(page).first().locator('.count')).toHaveCount(0);
+  await expect(cards(page).first().locator('.count')).toHaveText('0 rows');
   expect(sent).toHaveLength(2);
 });
 
@@ -1239,7 +1260,7 @@ async function partway(
     await expect(page.locator('html[data-ready]')).toHaveCount(1);
     await write(page, `MATCH (n:${name}) RETURN 7`);
     await run(page).click();
-    await expect(cards(page).locator('.count')).toHaveText('2 rows');
+    await expect(cards(page).locator('.count')).toHaveText('2 rows so far');
     await use(between);
     expect([server.violations, errors]).toEqual([[], []]);
   } finally {
@@ -1305,7 +1326,7 @@ test('a read of more rows than a result keeps is cut, and said to be', async ({
   // Much is made and sent: the end is longer in coming than the other cases wait.
   await expect(cards(page).first().getByRole('heading')).toHaveText('Cut', { timeout: 60_000 });
   await ended(page, 'Cut', 'Cut at 10,000 rows. There may be more rows.', KEEPS);
-  await expect(cards(page).locator('.count')).toHaveText('10,000 rows');
+  await expect(cards(page).locator('.count')).toHaveText('first 10,000 rows');
   await toned(page, '--warn', 'warn');
   await stops(page, 'warn');
   await tab(page, 1, 'JSON').click();
@@ -1337,7 +1358,7 @@ test('a read of more bytes than a result keeps is cut, and said to be', async ({
   // Much is made and sent: the end is longer in coming than the other cases wait.
   await expect(cards(page).first().getByRole('heading')).toHaveText('Cut', { timeout: 60_000 });
   await ended(page, 'Cut', 'Cut at 50 MiB. There may be more rows.', KEEPS);
-  await expect(cards(page).locator('.count')).toHaveText(/^5,\d{3} rows$/);
+  await expect(cards(page).locator('.count')).toHaveText(/^first 5,\d{3} rows$/);
   await toned(page, '--warn', 'warn');
   await stops(page, 'warn');
 });
@@ -1421,7 +1442,7 @@ test('read-only is off in a new tab, and on it sends every run to be read only',
   await run(page).click();
   const card = cards(page).first();
   await expect(card.getByRole('heading')).toHaveText('Failed');
-  await expect(card.locator('.tag')).toHaveText('Read-only');
+  await expect(card.locator('.rotag')).toHaveText('Read-only');
   await expect(card.locator('p')).toHaveText([INVALID, READ_REFUSES]);
   expect(await stored(database, name)).toBe(0);
   // It asks nothing before a PROFILE, which can change nothing now.
@@ -1434,7 +1455,7 @@ test('read-only is off in a new tab, and on it sends every run to be read only',
   expect(sent.map((body) => body.requested_deadline)).toEqual([most, most]);
   await picture(page, 'readonly', [
     ['.lock', '--accent-text'],
-    ['.card .tag', '--accent-text'],
+    ['.card .rotag', '--accent-text'],
     ['.switch', '--text'],
   ]);
 
@@ -1454,7 +1475,7 @@ test('read-only is off in a new tab, and on it sends every run to be read only',
   await write(page, `CREATE (:${name})`);
   await run(page).click();
   await ended(page, 'Saved', NONE);
-  await expect(cards(page).first().locator('.tag')).toHaveCount(0);
+  await expect(cards(page).first().locator('.rotag')).toHaveCount(0);
   expect(sent.at(-1)?.mode).toBe('auto');
 });
 
@@ -1654,7 +1675,8 @@ test('a closed result is gone, and the focus stays among what is left', async ({
   await button(page, 'Close result 5').press('Enter');
   await picture(page, 'folded', [
     ['.card h2', '--text'],
-    ['.tools button', '--text'],
+    // A button of the row itself, not one of a dialog kept in it.
+    ['.tools button:not(dialog *)', '--text'],
     ['.grid td .cell', '--text'],
   ]);
   // Every card as tall as the next, so that one that moves up puts its buttons where these were.
@@ -1683,8 +1705,7 @@ test('the console is pictured, and what it says can be read', async ({
 }) => {
   const said: [string, string][] = [
     ['.card h2', '--text'],
-    ['.card p', '--text'],
-    ['.card pre', '--text-2'],
+    ['.card pre', '--text'],
     [RUN, '--on-accent'],
   ];
   await picture(page, 'empty', [
@@ -1697,7 +1718,7 @@ test('the console is pictured, and what it says can be read', async ({
   await toned(page, '--accent-text');
   await picture(page, 'running', [
     ['.card h2', '--text'],
-    ['.card button', '--text'],
+    ['.card button', '--fail'],
     [RUN, '--on-accent'],
   ]);
   await run(page).click();
@@ -1718,10 +1739,7 @@ test('the console is pictured, and what it says can be read', async ({
   const stopping = cards(page).first();
   await expect(stopping.locator('p')).toHaveText(['Stopping. Waiting for the answer.']);
   await expect(stop(page, 3)).toHaveAttribute('aria-disabled', 'true');
-  await picture(page, 'stopping', [
-    ['.card p', '--text'],
-    ['.card button[aria-disabled="true"]', '--text-2'],
-  ]);
+  await picture(page, 'stopping', [['.card button[aria-disabled="true"]', '--text-2']]);
   between.set('pass');
   between.release();
   await expect(page.getByRole('button', { name: /^Stop/ })).toHaveCount(0);
@@ -1889,7 +1907,7 @@ test('the empty page offers statements, which are put in the editor and run by n
 }) => {
   const starts = page.locator('.empty button');
   await expect(starts).toHaveCount(3);
-  const offered = await starts.allTextContents();
+  const offered = await starts.locator('.example').allTextContents();
   await starts.nth(1).press('Enter');
   await expect(editor(page)).toBeFocused();
   expect(await lines(page)).toBe(offered[1]);

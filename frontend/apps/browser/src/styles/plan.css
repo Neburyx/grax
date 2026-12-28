@@ -1,0 +1,145 @@
+/* A plan's steps, each set in under the one it feeds, with its figures in columns at the right. */
+.plan {
+  /* The hidden names are placed within it, and scroll with it. */
+  position: relative;
+  max-height: 640px;
+  overflow: auto;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.plan:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+/* As wide as the step that needs the most, so that every column ends in one place. */
+.plan .rows {
+  min-width: min-content;
+}
+
+.plan-steps {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.plan .step {
+  display: flex;
+  gap: 24px;
+  align-items: flex-start;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.plan .heads {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  align-items: center;
+  height: 30px;
+  padding-top: 0;
+  padding-bottom: 0;
+  background: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.plan .what {
+  display: flex;
+  flex: 1;
+  gap: 8px;
+  min-width: 16ch;
+  overflow-wrap: anywhere;
+}
+
+.plan .said {
+  flex: 1;
+  min-width: 0;
+}
+
+.plan .tree {
+  flex: none;
+  fill: none;
+  stroke: var(--control);
+  stroke-width: 1.5;
+}
+
+.plan .args {
+  color: var(--text-2);
+  font: 12px / 1.5 var(--mono);
+}
+
+.plan .args.clamped {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+.plan .arg {
+  margin-right: 1ch;
+}
+
+.card .plan button.all {
+  height: auto;
+  min-height: 24px;
+  margin: 2px 0 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent-text);
+  font-size: 12px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.plan .figures {
+  display: flex;
+  gap: 24px;
+  font: 12px / 1.6 var(--mono);
+  white-space: nowrap;
+}
+
+.plan .heads .figures {
+  font-weight: 600;
+}
+
+.plan .figure {
+  text-align: right;
+}
+
+.plan .figure:nth-child(1) {
+  width: var(--rows);
+}
+
+.plan .figure:nth-child(2) {
+  width: var(--work);
+}
+
+.plan .figure:nth-child(3) {
+  width: var(--time);
+}
+
+.plan .level {
+  margin-right: 8px;
+  color: var(--text-2);
+}
+
+.plan .named {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.card .plan p {
+  margin: 0;
+  padding: 10px 14px;
+  color: var(--text-2);
+  font-size: 12px;
+}

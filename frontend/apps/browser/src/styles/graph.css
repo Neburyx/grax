@@ -1,0 +1,758 @@
+/* The drawing of a result. The sheet draws what is behind the canvas. */
+.graph {
+  container-type: inline-size;
+  position: relative;
+  margin-top: 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--graph-canvas);
+}
+
+.graph-frame {
+  position: relative;
+}
+
+.graph-stage {
+  /* A drag of a node selects no text of the page. */
+  user-select: none;
+  /* What is written over the drawing covers this box alone. */
+  position: relative;
+  /* Never all of the window, so that the page can be scrolled past it, also when zoomed far in. */
+  height: clamp(220px, 75vh, 430px);
+  overflow: hidden;
+  /* A finger moves the drawing; two scroll the page, by `draw.ts`. */
+  touch-action: none;
+}
+
+.graph-stage:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+/* Read out, not shown: what a button beside it shows already. */
+.graph-unseen {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+/* Over the drawing, so that nothing moves when it goes. */
+.graph-says {
+  z-index: 1;
+  position: absolute;
+  top: 46px;
+  right: 10px;
+  margin: 0;
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+/* In place of a drawing that is not there, at the top of the room kept for it. */
+.graph-rest {
+  position: absolute;
+  top: 45%;
+  left: 10px;
+  right: 10px;
+  text-align: center;
+  color: var(--text-2);
+}
+
+.graph-rest p {
+  margin: 0 0 6px;
+}
+
+.graph-broken {
+  margin: 0;
+  padding: 8px 10px;
+  color: var(--text-2);
+}
+
+.graph-marks {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.graph-hint {
+  margin: 0;
+  padding: 6px 10px;
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.graph-legend {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: calc(100% - 20px);
+  /* Many long labels scroll in their place rather than cover the drawing. */
+  max-height: 112px;
+  overflow: hidden auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  pointer-events: none;
+}
+
+.graph-legend li {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px 2px 4px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  font-size: 12px;
+}
+
+button.graph-chip {
+  height: auto;
+  min-height: 30px;
+  max-width: 100%;
+  white-space: normal;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+button.graph-solid {
+  border: 0;
+}
+
+button.graph-neutral {
+  color: inherit;
+}
+
+button.graph-chip:hover {
+  box-shadow: 0 0 0 2px var(--control);
+}
+
+button.graph-chip .escaped,
+button.graph-chip .more {
+  color: inherit;
+}
+
+.graph-mark {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  fill: none;
+  stroke: currentcolor;
+  stroke-dasharray: 3 2;
+}
+
+.graph-foot {
+  position: absolute;
+  bottom: 10px;
+  left: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 6px;
+  max-width: calc(100% - 64px);
+}
+
+.graph-note,
+.graph-hidden {
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  font-size: 12px;
+}
+
+.graph-note {
+  max-width: 460px;
+}
+
+.graph-hidden {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.graph-note p {
+  margin: 0;
+}
+
+.graph-zoom {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+}
+
+.graph-zoom button {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+}
+
+.graph-zoom button:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.graph-zoom button[aria-disabled="true"] {
+  background: transparent;
+  color: var(--text-2);
+  opacity: 0.4;
+  cursor: default;
+}
+
+.graph-zoom svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentcolor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.graph-body {
+  display: flex;
+}
+
+.graph-frame {
+  flex: 1;
+  min-width: 0;
+}
+
+.graph-over {
+  cursor: grab;
+}
+
+.graph-dragging {
+  cursor: grabbing;
+}
+
+.graph-open {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+}
+
+.graph-panel {
+  flex: none;
+  width: 244px;
+  height: clamp(220px, 75vh, 430px);
+  box-sizing: border-box;
+  overflow: auto;
+  padding: 12px 14px;
+  border-left: 1px solid var(--line);
+  background: var(--surface);
+  font-size: 13px;
+}
+
+@media (min-width: 1101px) {
+  .graph-panel {
+    width: 292px;
+  }
+}
+
+@media (max-width: 640px) {
+  .graph-body {
+    flex-direction: column;
+  }
+
+  .graph-panel {
+    width: auto;
+    height: auto;
+    max-height: 210px;
+    border-top: 1px solid var(--line);
+    border-left: 0;
+  }
+}
+
+.graph-panel header {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.graph-panel h3 {
+  flex: 1;
+  margin: 0;
+  font-size: 15px;
+  overflow-wrap: anywhere;
+}
+
+.graph-close {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 18px;
+}
+
+.graph-panel h4 {
+  margin: 14px 0 4px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.graph-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.graph-chip {
+  padding: 2px 9px;
+  border-radius: 12px;
+  font-size: 12px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.graph-neutral {
+  border: 1px solid var(--line);
+  background: var(--hover);
+}
+
+.graph-by-id {
+  border: 1px dashed var(--control);
+  color: var(--text-2);
+}
+
+.graph-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 8px 0 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.graph-dot {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+}
+
+.graph-panel dl {
+  margin: 10px 0;
+}
+
+.graph-panel dl div {
+  display: grid;
+  grid-template-columns: 76px 1fr;
+  gap: 8px;
+  padding: 5px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.graph-panel dt {
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.graph-panel dd {
+  margin: 0;
+  font: 12px / 1.6 var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.graph-whole {
+  display: block;
+}
+
+.graph-string {
+  color: var(--tok-string);
+}
+
+.graph-number {
+  color: var(--tok-number);
+}
+
+.graph-quiet {
+  margin: 8px 0 0;
+  color: var(--text-2);
+}
+
+/* A narrow card is taller, so that a drawing beside its panel has room. */
+@container (max-width: 879px) {
+  .graph-stage,
+  .graph-panel {
+    height: clamp(220px, 75vh, 520px);
+  }
+}
+
+/* Too narrow to lie over the drawing: the chips and the note stand under it. */
+@container (max-width: 420px) {
+  .graph-legend,
+  .graph-foot {
+    position: static;
+    max-width: none;
+    /* Clear of the box of buttons, which stands at the lower right. */
+    margin: 8px 48px 8px 8px;
+  }
+}
+
+/* Placed by script, over everything. */
+.graph-menu {
+  position: fixed;
+  z-index: 100;
+  top: 0;
+  left: 0;
+  box-sizing: border-box;
+  width: max-content;
+  max-width: min(290px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  font: 13px / 1.45 var(--font);
+}
+
+.graph-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: auto;
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+}
+
+.graph-item:hover,
+.graph-item:focus-visible {
+  background: var(--hover);
+}
+
+.graph-item:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.graph-item[aria-disabled="true"] {
+  color: var(--text-2);
+  cursor: default;
+}
+
+.graph-item small {
+  display: block;
+  font-size: 11px;
+}
+
+.graph-more {
+  margin-top: 6px;
+}
+
+.graph-copy {
+  margin: 0;
+  padding: 6px 10px;
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.graph-show {
+  height: auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent-text);
+  font: inherit;
+  font-weight: 600;
+}
+
+/* Over all of the page but the menu, with its room in the feed kept by script. */
+.graph-full {
+  position: fixed;
+  z-index: 50;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.graph-top {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  font-size: 12px;
+}
+
+.card .graph-top pre {
+  margin: 0;
+}
+
+.graph-top .graph-hidden {
+  padding: 2px 9px;
+}
+
+.graph-full .graph-body {
+  flex: 1 0 200px;
+  min-height: 0;
+}
+
+.graph-full .graph-frame {
+  display: flex;
+  flex-direction: column;
+}
+
+.graph-full .graph-stage {
+  flex: 1 1 0;
+  height: auto;
+  min-height: 220px;
+}
+
+.graph-full .graph-panel {
+  height: auto;
+  min-height: 0;
+}
+
+@media (max-width: 640px) {
+  .graph-full .graph-panel {
+    max-height: 35vh;
+  }
+}
+
+/* The chips and the note stand under the drawing: the zoom box stays on it, clear of them. */
+@container (max-width: 420px) {
+  .graph-full .graph-body {
+    flex-basis: auto;
+  }
+
+  .graph-full .graph-zoom {
+    position: absolute;
+    top: 44px;
+    bottom: auto;
+  }
+}
+
+/* Placed by script, over everything. */
+.style-panel {
+  position: fixed;
+  z-index: 100;
+  top: 0;
+  left: 0;
+  box-sizing: border-box;
+  width: min(264px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  overflow: auto;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  font-size: 12px;
+}
+
+.style-panel h3 {
+  margin: 0 0 6px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.style-panel fieldset {
+  min-width: 0;
+  margin: 0 0 8px;
+  padding: 0;
+  border: 0;
+}
+
+.style-panel legend {
+  margin-bottom: 4px;
+  padding: 0;
+  color: var(--text-2);
+}
+
+.style-text {
+  max-height: 132px;
+  overflow: auto;
+}
+
+.style-text label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px;
+  border-radius: 4px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.style-text label:hover {
+  background: var(--hover);
+}
+
+.style-text input {
+  flex: none;
+  margin: 0;
+}
+
+.style-colour,
+.style-step {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px;
+}
+
+/* The radio button is there for the keyboard and for who does not see; its mark is what is seen. */
+.style-panel .style-colour label,
+.style-panel .style-step label {
+  position: relative;
+  display: flex;
+  border-radius: 50%;
+  cursor: pointer;
+}
+
+.style-panel .style-colour input,
+.style-panel .style-step input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.style-swatch {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+}
+
+.style-step svg {
+  width: 32px;
+  height: 32px;
+  fill: var(--text-2);
+}
+
+.style-colour input:checked + span,
+.style-colour input:checked + label {
+  box-shadow:
+    0 0 0 2px var(--surface),
+    0 0 0 4px var(--text);
+}
+
+.style-step input:checked + svg {
+  background: var(--hover);
+  box-shadow: inset 0 0 0 2px var(--text);
+  border-radius: 6px;
+}
+
+.style-colour input:focus-visible + span,
+.style-colour input:focus-visible + label,
+.style-step input:focus-visible + svg {
+  outline: 2px solid var(--focus);
+  outline-offset: 4px;
+}
+
+/* The reader's own colour: a radio button for the keyboard, over it the label that opens the
+   picker, and the picker itself, which is not seen. */
+.style-mine {
+  --rainbow: conic-gradient(#e03131, #f59f00, #37b24d, #1098ad, #4c6ef5, #ae3ec9, #e03131);
+
+  position: relative;
+  display: flex;
+}
+
+.style-rainbow {
+  background: var(--rainbow);
+  cursor: pointer;
+}
+
+.style-panel .style-mine input {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.style-panel .style-mine input.style-picker {
+  inset: auto;
+  bottom: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+}
+
+/* A label's chip is a button, which asks how the label is to look; it looks as the chip does. */
+.graph-legend li:has(> button) {
+  padding: 0;
+  border: 0;
+}
+
+.graph-key {
+  height: auto;
+  min-height: 30px;
+  max-width: 100%;
+  white-space: normal;
+  text-align: left;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px 2px 4px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.graph-key:hover {
+  border-color: var(--control);
+}
+
+.style-unkept {
+  margin: 6px 0 0;
+  color: var(--fail);
+}
+
+.style-unkept:empty {
+  display: none;
+}

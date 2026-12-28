@@ -38,11 +38,13 @@ impl Folded {
         self.partials.as_ref().map_or(0, |(_, p)| p.limit())
     }
 
-    pub(super) fn by_key(&mut self) -> ByKey<'_> {
+    /// For the flush after the last row, which alone may open groups by `unique_key` unlooked for.
+    pub(super) fn by_key(&mut self, unique_key: Option<usize>) -> ByKey<'_> {
         ByKey {
             index: &mut self.index,
             table: &mut self.table,
             reservation: &mut self.reservation,
+            unique_key,
         }
     }
 }

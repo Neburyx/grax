@@ -65,6 +65,9 @@ pub(crate) fn anchor(input: &PhysicalPlan) -> Option<LabelId> {
 struct Scanned {
     yielded: AtomicU64,
     passed: AtomicBool,
+    /// The node records the threads asked the engine for.
+    #[cfg(test)]
+    record_reads: AtomicU64,
 }
 
 impl Scanned {
@@ -243,9 +246,16 @@ impl Worker<'_> {
         if let Some(deadline) = self.deadline {
             ctx = ctx.with_deadline(deadline);
         }
+        #[cfg(test)]
+        let before = self.topology.read().node_reads_for_test();
         let whole = part
             .aggregate
             .fold(folded, part.input.as_mut(), &mut part.frame, &ctx)?;
+        #[cfg(test)]
+        self.scanned.record_reads.fetch_add(
+            self.topology.read().node_reads_for_test() - before,
+            Ordering::Relaxed,
+        );
         self.scanned.add(tally.take());
         whole.ok_or(Failed::Refused)
     }
@@ -293,6 +303,8 @@ impl Split<'_> {
     fn folded<P>(&self, aggregate: &Aggregate<'_, P>) -> Result<Folded, Failed> {
         let scanned = Scanned::default();
         let folded = self.folded_in_chunks(aggregate, &scanned)?;
+        #[cfg(test)]
+        tests::RECORD_READS.set(scanned.record_reads.load(Ordering::Relaxed));
         let counted = self
             .read
             .label_cardinality(self.label)

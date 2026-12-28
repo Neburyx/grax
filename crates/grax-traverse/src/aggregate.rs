@@ -299,6 +299,8 @@ pub struct Aggregate<'t, P> {
     db: DatabaseId,
     by_node: Option<usize>,
     sample: u64,
+    /// The key that no two nodes share a value of, where one is known.
+    unique_key: Option<usize>,
     /// Set when the rows go over from folding by node to folding by key.
     told_by_key: Option<Rc<Cell<bool>>>,
     pending: VecDeque<Group>,
@@ -322,6 +324,7 @@ impl<'t, P> Aggregate<'t, P> {
             db,
             by_node: None,
             sample: SAMPLE_ROWS,
+            unique_key: None,
             told_by_key: None,
             pending: VecDeque::new(),
             reservation: None,
@@ -335,6 +338,14 @@ impl<'t, P> Aggregate<'t, P> {
     /// `avg` over several nodes of one key adds node by node and can differ in the last digits.
     pub fn grouping_by_node(mut self, slot: usize) -> Self {
         self.by_node = Some(slot);
+        self
+    }
+
+    /// Says that no two nodes being grouped by have the same value, `null` apart, of the key at
+    /// `key` among the grouping keys. Grouping by node then opens the group of such a value without
+    /// looking for one that has it.
+    pub fn with_unique_key(mut self, key: usize) -> Self {
+        self.unique_key = Some(key);
         self
     }
 
@@ -358,10 +369,23 @@ impl<P> Aggregate<'_, P> {
         if let Some(&at) = index.get(&key) {
             return Ok(at);
         }
-        let mut bytes = key_bytes
+        let indexed = key_bytes.saturating_add(size_of::<(GroupKey, usize)>());
+        let at = self.push(keys, indexed, table, reservation)?;
+        index.insert(key, at);
+        Ok(at)
+    }
+
+    /// Opens and charges a group of `keys`, `indexed` being what finding it by them takes.
+    fn push(
+        &self,
+        keys: Vec<EvalCell>,
+        indexed: usize,
+        table: &mut Vec<Group>,
+        reservation: &mut Reservation,
+    ) -> Result<usize, TraverseError> {
+        let mut bytes = indexed
             .saturating_add(self.aggs.len().saturating_mul(size_of::<Accumulator>()))
-            .saturating_add(size_of::<Group>())
-            .saturating_add(size_of::<(GroupKey, usize)>());
+            .saturating_add(size_of::<Group>());
         for cell in &keys {
             bytes = bytes
                 .saturating_add(size_of::<EvalCell>())
@@ -370,7 +394,6 @@ impl<P> Aggregate<'_, P> {
         reservation.try_grow(bytes)?;
         let accs = self.aggs.iter().map(|a| Accumulator::new(a.kind)).collect();
         table.push(Group { keys, accs });
-        index.insert(key, table.len() - 1);
         Ok(table.len() - 1)
     }
 }
@@ -393,7 +416,7 @@ impl<P: ProfileSink> Aggregate<'_, P> {
             }
         };
         if let Some((slot, open)) = folded.partials.take() {
-            self.flush(slot, open, frame, ctx, folded.by_key())?;
+            self.flush(slot, open, frame, ctx, folded.by_key(self.unique_key))?;
         }
         // An input that ends without pulling its own input again leaves that row's cells here,
         // charged by an operator that the input's drop releases. Only the out slots are read above.
@@ -461,10 +484,12 @@ impl<P: ProfileSink> Aggregate<'_, P> {
                 }
                 // Refused, or not worth it: the rows so far become groups by key, and the rest
                 // are folded as they come. A row the sample ended on has been taken in.
+                // The rows still to come must find these groups by their keys.
                 let by_key = ByKey {
                     index: &mut index,
                     table: &mut table,
                     reservation: &mut reservation,
+                    unique_key: None,
                 };
                 self.flush(slot, open, frame, ctx, by_key)?;
                 if let Some(told) = &self.told_by_key {

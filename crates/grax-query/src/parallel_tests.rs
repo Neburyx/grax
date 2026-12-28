@@ -5,9 +5,11 @@ use grax_core::{CancellationToken, MemoryGovernor, PropMap, Value};
 use grax_storage::{Database, RefCatalog};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_topology::StoreProductTopology;
+use grax_traverse::control_test::take_group_openings;
 use grax_traverse::{Caps, Folded, TraverseError};
 
 use super::Failed;
+use crate::node_grouping::tests::PROVEN;
 use crate::{execute_on_threads, parse_statement, prepare_statement, ExecError};
 
 thread_local! {
@@ -19,6 +21,8 @@ thread_local! {
     pub(super) static PARTS: Cell<u64> = const { Cell::new(0) };
     /// The split folds this thread has gone back to folding itself.
     pub(super) static REFUSALS: Cell<u64> = const { Cell::new(0) };
+    /// The node records the threads of this thread's last split fold asked for.
+    pub(super) static RECORD_READS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// The part's fold, or for a chunk that is to fail an error that says which it is.
@@ -55,6 +59,7 @@ fn films(body: impl FnOnce(&Database)) {
     let made = write.intern_reltype("MADE").unwrap();
     let name = write.intern_propkey("name").unwrap();
     let year = write.intern_propkey("year").unwrap();
+    let code = write.intern_propkey("code").unwrap();
     let films: Vec<_> = (0..97i64)
         .map(|i| {
             let props = PropMap::from([(year, Value::Int(1900 + i % 13))]);
@@ -62,7 +67,7 @@ fn films(body: impl FnOnce(&Database)) {
         })
         .collect();
     for i in 0..PEOPLE {
-        let props = PropMap::from([(name, Value::Int(i % 29))]);
+        let props = PropMap::from([(name, Value::Int(i % 29)), (code, Value::Int(i))]);
         let from = write.create_node(vec![person], props).unwrap();
         for k in 0..2 + i % 3 {
             let to = films[usize::try_from((i * 7 + k * 31) % 97).unwrap()];
@@ -201,6 +206,58 @@ fn the_error_of_the_lowest_chunk_and_a_cancel_end_a_split_fold() {
             result,
             Err(ExecError::Traverse(TraverseError::Cancelled))
         ));
+    });
+}
+
+#[test]
+fn the_parts_answer_a_label_test_from_the_shared_set() {
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("parallel").unwrap());
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+    let db = owned.handle();
+    let write = db.begin_write().unwrap();
+    let a = write.intern_label("A").unwrap();
+    let b = write.intern_label("B").unwrap();
+    let r = write.intern_reltype("R").unwrap();
+    // More `:B` than `:A`, so that the statement starts at `:A` and tests `:B` at the far end.
+    for _ in 0..500 {
+        write.create_node(vec![b], PropMap::new()).unwrap();
+    }
+    for _ in 0..3000 {
+        let to = write.create_node(vec![b], PropMap::new()).unwrap();
+        let from = write.create_node(vec![a], PropMap::new()).unwrap();
+        write.create_edge(from, to, r, PropMap::new()).unwrap();
+    }
+    write.commit().unwrap();
+    LEADING.set(Some(16));
+    let src = "MATCH (x:A)-[:R]->(y:B) RETURN count(*)";
+    let (one, _) = run(db, src, 1, 1 << 26, None);
+    let (many, parts) = run(db, src, 4, 1 << 26, None);
+    LEADING.set(None);
+    assert_eq!(many.unwrap(), one.unwrap());
+    assert!(parts > 1, "{parts} parts");
+    // Those of the leading chunk, which has fewer tests than build a set.
+    let reads = RECORD_READS.get();
+    assert!(reads <= 64, "{reads} node records read");
+}
+
+#[test]
+fn the_groups_of_a_unique_key_are_opened_directly_after_the_parts() {
+    films(|db| {
+        let job = db.create_index_named("Person", "code").unwrap().job_id;
+        db.run_index_job_segment(job, u64::MAX).unwrap();
+
+        LEADING.set(Some(16));
+        let src = "MATCH (p:Person)-[:MADE]->(f:Film) RETURN p.code, count(*)";
+        let (one, _) = run(db, src, 1, 1 << 26, None);
+        PROVEN.set(None);
+        take_group_openings();
+        let (many, parts) = run(db, src, 4, 1 << 26, None);
+        LEADING.set(None);
+        assert_eq!(many.unwrap(), one.unwrap());
+        assert!(parts > 1, "{parts} parts");
+        assert_eq!(PROVEN.get(), Some(0));
+        assert_eq!(take_group_openings(), (600, 0));
     });
 }
 

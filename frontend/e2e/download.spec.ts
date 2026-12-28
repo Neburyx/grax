@@ -393,7 +393,7 @@ test('the dialog can be read in both themes', async ({ page, database, app: _ })
     await page.emulateMedia({ colorScheme });
     await readable(page, [
       ['dialog[open] h2', '--text'],
-      ['dialog[open] .box', '--text'],
+      ['dialog[open] .partial', '--text'],
       ['dialog[open] .choice b', '--text'],
       // The chosen one stands on its own ground.
       ['dialog[open] .choice:first-of-type .about', '--text-2'],

@@ -3,6 +3,7 @@ import {
   autocompletion,
   type CompletionContext,
   closeCompletion,
+  completionStatus,
   selectedCompletion,
 } from '@codemirror/autocomplete';
 import { type EditorState, type Extension, Prec } from '@codemirror/state';
@@ -39,6 +40,9 @@ export function written(state: EditorState, name: string): boolean {
   const after = /^\w*/.exec(state.sliceDoc(head, head + reach))?.[0] ?? '';
   return before + after === name;
 }
+
+/** Whether the list is open, and the arrows are therefore its own. */
+export const offering = (state: EditorState): boolean => completionStatus(state) === 'active';
 
 /** Closes the list, and leaves the key to what it does without one. */
 function leave(view: EditorView): boolean {

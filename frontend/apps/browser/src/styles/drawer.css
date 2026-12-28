@@ -1,0 +1,83 @@
+/* The drawer beside the rail: its head, and the grey texts under or instead of a list. */
+@media (min-width: 1001px) {
+  .shell:has(> aside.drawer) {
+    grid-template-columns: 68px 268px minmax(0, 1fr);
+  }
+}
+
+.drawer {
+  min-height: 0;
+  overflow: auto;
+  /* Clear of the head, which stays at the top. */
+  scroll-padding-top: 52px;
+  border-right: 1px solid var(--line);
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+
+/* Drawn inwards: outside, it would be cut at the window's edge. */
+.drawer:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.drawer header {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  padding: 10px 8px 6px 14px;
+  background: var(--surface);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.drawer-actions {
+  display: flex;
+  flex: none;
+  gap: 2px;
+}
+
+.drawer-actions button[aria-disabled="true"] {
+  border: 1px dashed var(--control);
+  background: var(--muted);
+}
+
+/* The panel's own buttons, before Close; none takes no place. */
+.drawer-actions > span {
+  display: contents;
+}
+
+.drawer .drawer-foot {
+  margin: 0;
+  padding: 8px 14px 4px;
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.drawer .drawer-none {
+  margin: 0;
+  padding: 14px;
+  color: var(--text-2);
+}
+
+@media (max-width: 1000px) {
+  .drawer {
+    position: absolute;
+    /* Over the names and numbers of a table, which stay above its cells. */
+    z-index: 15;
+    top: 0;
+    bottom: 0;
+    left: 60px;
+    width: 290px;
+    max-width: calc(100% - 60px);
+    box-shadow: var(--shadow);
+  }
+}
+
+/* Not that of a dialog opened from the drawer. */
+.drawer h2:not(:where(dialog *)) {
+  margin: 0;
+  font-size: 15px;
+}

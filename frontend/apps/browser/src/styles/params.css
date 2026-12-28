@@ -1,12 +1,13 @@
-/* The rules of the parameter controls. */
+/* The rules of the parameter controls: a plain table under the buttons. */
 
-/* A line of their own, under the buttons; many rows scroll. */
+/* A line of their own; many rows scroll. */
 .params {
   order: 1;
-  flex-basis: 100%;
+  flex-basis: calc(100% + 24px);
   max-height: 240px;
-  /* Room for the focus ring, which would be cut at the edge of what scrolls. */
-  padding: 4px;
+  margin: 2px -12px -8px;
+  padding: 4px 14px 8px;
+  border-top: 1px solid var(--line);
   overflow: auto;
 }
 
@@ -16,8 +17,9 @@
 }
 
 .params thead th {
-  padding: 0 6px 4px 0;
+  padding: 2px 6px 4px 0;
   color: var(--text-2);
+  font-size: 12px;
   font-weight: 500;
   text-align: left;
 }
@@ -25,22 +27,23 @@
 .params td {
   padding: 0 6px 6px 0;
   white-space: nowrap;
-  /* A field of lines is taller than the others of its row, which stay with its first line. */
+  /* A field of lines may be taller than the others of its row, which stay with its first line. */
   vertical-align: top;
 }
 
-.params tbody th {
-  padding: 0 8px 6px 0;
-  color: var(--text-2);
-  font-weight: 500;
-  line-height: 30px;
-  text-align: right;
-  vertical-align: top;
+/* The row's number is in each field's name, and is not drawn. */
+.params tr > :first-child {
+  width: 0;
+  padding: 0;
 }
 
 /* The value takes what the others leave. */
 .params td:nth-child(4) {
   width: 100%;
+}
+
+.params td:last-child {
+  padding-right: 0;
 }
 
 .params input,
@@ -58,8 +61,23 @@
 }
 
 .params textarea {
+  padding: 0 8px;
+  border: 1px solid var(--control);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: 12px var(--mono);
+}
+
+.params input {
+  height: 30px;
+}
+
+.params textarea {
   display: block;
+  min-height: 30px;
   padding-block: 6px;
+  line-height: 16px;
   white-space: pre-wrap;
   resize: vertical;
 }
@@ -92,15 +110,28 @@
   outline-offset: 2px;
 }
 
-.params span {
-  padding-right: 4px;
-  color: var(--text-2);
-  font-family: var(--mono);
+.params .dollar {
+  display: inline-block;
+  width: 12px;
+  color: var(--tok-parameter);
+  font: 600 12px var(--mono);
 }
 
-.params div {
+.params td .icon-button {
+  margin-top: 1px;
+}
+
+.params td:nth-child(2) input {
+  width: 158px;
+}
+
+.params td:nth-child(3) select {
+  width: 112px;
+}
+
+.params-more {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 6px;
 }

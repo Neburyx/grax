@@ -81,6 +81,18 @@ const PAIRS: [on: string, behind: string, needs: number][] = [
     '--surface',
     3,
   ]),
+  // The marks of a drawing on its canvas, and the words beside them.
+  ...['--graph-edge', ...[0, 1, 2, 3, 4, 5, 6].map((at) => `--graph-n${at}`)].map(
+    (mark): [string, string, number] => [mark, '--graph-canvas', 3],
+  ),
+  // The letters inside a node, on its fill.
+  ...[0, 1, 2, 3, 4, 5, 6].map((at): [string, string, number] => [
+    `--graph-i${at}`,
+    `--graph-n${at}`,
+    4.5,
+  ]),
+  ['--text', '--graph-canvas', 4.5],
+  ['--text-2', '--graph-canvas', 4.5],
 ];
 
 it.each([

@@ -51,6 +51,13 @@ const KINDS = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerD
 export const EDGES: Record<string, string[]> = {
   'packages/wire/package.json': [],
   'packages/client/package.json': ['@grax/wire'],
+  'packages/graph-view/package.json': [
+    '@grax/wire',
+    'sigma',
+    'graphology',
+    'graphology-types',
+    'graphology-layout-forceatlas2',
+  ],
   'packages/language/package.json': [
     '@codemirror/autocomplete',
     '@codemirror/state',
@@ -58,6 +65,7 @@ export const EDGES: Record<string, string[]> = {
   ],
   'apps/browser/package.json': [
     '@grax/client',
+    '@grax/graph-view',
     '@grax/language',
     '@grax/wire',
     'react',

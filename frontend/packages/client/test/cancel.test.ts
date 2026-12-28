@@ -67,6 +67,7 @@ describe('the cancel request', () => {
         body: '{"format_version":3,"handle":"ABEiM0RVZneImaq7zN3u_w","control":{"reserved":{}}}',
         cache: 'no-store',
         redirect: 'error',
+        credentials: 'omit',
         signal: expect.any(AbortSignal),
       },
     ]);

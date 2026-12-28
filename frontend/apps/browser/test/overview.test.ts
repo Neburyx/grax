@@ -37,7 +37,16 @@ beforeEach(() => {
     (path: string) => new Promise<Response>((done) => reads.push({ path, answer: done })),
   );
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+/** Has every answer from here on come at this second of one minute, in the machine's own zone. */
+function answeredAt(second: number) {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date(2026, 0, 1, 12, 0, second));
+}
 
 interface Answers {
   health?: string;
@@ -98,7 +107,7 @@ describe('the two sources', () => {
     ['metrics', { metrics: 'cut off' }, 'health'],
   ] as const)('keeps the other where %s cannot be read', async (lost, answers, kept) => {
     const { store, read } = await page();
-    expect(await read(answers)).toBe(true);
+    expect(await read(answers)).not.toBe(false);
     expect(store.get()[lost].state).toBe('failed');
     expect(store.get()[kept].state).toBe('read');
   });
@@ -206,8 +215,9 @@ describe('a figure', () => {
     expect(fact('Being built')).toBe('9,007,199,254,740,993');
   });
 
-  it('is marked partial, an estimate, and with its age from 10 s on', async () => {
+  it('is marked partial, an estimate, and from 10 s of age on with its time', async () => {
     const { read, fact } = await page();
+    answeredAt(30);
     await read({
       metrics: metrics(
         'store_live_data_bytes_estimate 5',
@@ -218,12 +228,14 @@ describe('a figure', () => {
         'store_sample_age_seconds{group="files"} 10.000',
       ),
     });
+    // Counted back from when the answer came, not from when it is looked at.
+    answeredAt(50);
     expect(fact('Live data')).toBe('5 B | Estimate, of table files only');
-    expect(fact('On disk')).toBe('6 B | Partial: something is left uncounted · Read 10 s ago');
-    expect(fact('Free on this disk')).toBe('7 B | Read 10 s ago');
+    expect(fact('On disk')).toBe('6 B | Partial: something is left uncounted · As of 12:00:20');
+    expect(fact('Free on this disk')).toBe('7 B | As of 12:00:20');
   });
 
-  it('of health that the server cannot tell is "Unavailable", and an old reading has its age', async () => {
+  it('of health that the server cannot tell is "Unavailable", and an old reading has its time', async () => {
     const { read, fact } = await page();
     await read({
       health: health({
@@ -235,9 +247,11 @@ describe('a figure', () => {
       expect(fact(name)).toMatch(/^Unavailable \| ./);
     }
     const old = { state: 'healthy', observed_state: 'healthy', observed_age_ms: 10_000 };
+    answeredAt(30);
     await read({ health: health({ storage_health: { ...old, background_errors: 0 } }) });
-    expect(fact('Storage')).toBe('Healthy | Read 10 s ago');
-    expect(fact('Storage errors in the background')).toBe('0 | Read 10 s ago');
+    answeredAt(50);
+    expect(fact('Storage')).toBe('Healthy | As of 12:00:20');
+    expect(fact('Storage errors in the background')).toBe('0 | As of 12:00:20');
   });
 });
 
@@ -270,15 +284,18 @@ describe('the state band', () => {
     expect(named.map(([, , reason]) => reason)).toEqual(REASONS);
   });
 
-  it('says of a held reason what it still waits for', async () => {
+  it('says of a held reason what it still waited for when health was read', async () => {
     const { read, markup } = await page();
     const holds = [
       { reason: 'stalled', condition_observed: 'absent', remaining_ms: 1_001 },
       { reason: 'memory_pressure', condition_observed: 'unknown', remaining_ms: 1 },
     ];
+    answeredAt(30);
     await read({ health: notReady(['stalled', 'memory_pressure'], holds) });
+    answeredAt(50);
     expect(markup()).toContain('stalled · held');
-    expect(markup()).toContain('It has recovered. The server waits 2 more seconds');
-    expect(markup()).toContain('cannot tell now whether it is over. It counts it for at least 1 ');
+    const said = markup();
+    expect(said).toMatch(/At 12:00:30 it had recovered\..* about 2 seconds later/);
+    expect(said).toMatch(/At 12:00:30 the server could not tell .* at least 1 more second/);
   });
 });

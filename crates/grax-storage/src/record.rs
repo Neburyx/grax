@@ -266,9 +266,20 @@ fn walk_edge<'de, D: Deserializer<'de>, P: DeserializeSeed<'de>>(
     d.deserialize_struct("EdgeRecord", &["src", "dst", "ty", "props"], V(props))
 }
 
-/// Hands on the properties the first function names and skips every other value without
-/// allocating. The whole map is read, so a damaged record fails as a full decode does, and a
-/// repeated key is handed on each time.
+// What a damaged record still reports on the reads that build little or nothing:
+//
+// - A full decode, the size probe and the bulk load's check report every fault, as before.
+// - A read of one property walks the whole map. It reports a record that is cut off, an unknown
+//   kind of value and a damaged value it hands on. It does not check that the text of a value or
+//   map key it passes over is UTF-8 ([`Skipped`]).
+// - A label test reads the labels and nothing after them ([`node_record_has_label`]), so it
+//   reports nothing about the properties.
+//
+// Damage not reported here is reported by the first read that needs those bytes. The engine's
+// block checksums cover the stored bytes all along.
+
+/// Hands on the properties the first function names and passes over every other value without
+/// allocating. The whole map is read, and a repeated key is handed on each time.
 struct PickProps<W, F>(W, F);
 
 impl<'de, W: Fn(PropKeyId) -> bool, F: FnMut(PropKeyId, Value)> DeserializeSeed<'de>
@@ -288,7 +299,7 @@ impl<'de, W: Fn(PropKeyId) -> bool, F: FnMut(PropKeyId, Value)> DeserializeSeed<
                     if (self.0)(key) {
                         (self.1)(key, map.next_value()?);
                     } else {
-                        map.next_value::<ValueExtra>()?;
+                        map.next_value::<Skipped>()?;
                     }
                 }
                 Ok(())
@@ -298,14 +309,24 @@ impl<'de, W: Fn(PropKeyId) -> bool, F: FnMut(PropKeyId, Value)> DeserializeSeed<
     }
 }
 
-/// Whether a postcard-encoded [`NodeRecord`] has `label`. The properties are walked and not
-/// built, so a damaged record fails as a full decode does.
+/// Stands for the property map where a read has no use for it: it takes no bytes.
+struct Unread;
+
+impl<'de> DeserializeSeed<'de> for Unread {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, _: D) -> Result<(), D::Error> {
+        Ok(())
+    }
+}
+
+/// Whether a postcard-encoded [`NodeRecord`] has `label`. Only the labels are read.
 pub fn node_record_has_label(bytes: &[u8], label: LabelId) -> Result<bool, super::StorageError> {
     let mut found = false;
     walk_node(
         &mut postcard::Deserializer::from_bytes(bytes),
         |at| found |= at == label,
-        PickProps(|_| false, |_, _| {}),
+        Unread,
     )
     .map_err(|e| super::StorageError::Codec(e.to_string()))?;
     Ok(found)
@@ -556,6 +577,102 @@ impl<'de> Deserialize<'de> for ValueExtra {
             ],
             V,
         )
+    }
+}
+
+/// Passes over one [`Value`]: its kind and lengths are read as a decode reads them, and its text
+/// is taken as bytes, so it is not checked to be UTF-8.
+struct Skipped;
+
+impl<'de> Deserialize<'de> for Skipped {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Skipped;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a Value")
+            }
+            fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Skipped, A::Error> {
+                let (idx, variant): (VariantIdx, _) = data.variant()?;
+                match idx.0 {
+                    0 => variant.unit_variant()?,
+                    1 => {
+                        variant.newtype_variant::<ConsumeBool>()?;
+                    }
+                    2 => {
+                        variant.newtype_variant::<ConsumeI64>()?;
+                    }
+                    3 => {
+                        variant.newtype_variant::<ConsumeF64>()?;
+                    }
+                    // Str and Bytes are stored alike.
+                    4 | 5 => {
+                        variant.newtype_variant::<BytesLen>()?;
+                    }
+                    6 => {
+                        variant.newtype_variant::<SkippedList>()?;
+                    }
+                    7 => {
+                        variant.newtype_variant::<SkippedMap>()?;
+                    }
+                    other => {
+                        return Err(de::Error::custom(format!(
+                            "unknown Value variant index {other}"
+                        )))
+                    }
+                }
+                Ok(Skipped)
+            }
+        }
+        d.deserialize_enum(
+            "Value",
+            &[
+                "Null", "Bool", "Int", "Float", "Str", "Bytes", "List", "Map",
+            ],
+            V,
+        )
+    }
+}
+
+/// [`Skipped`] for the elements of a `Value::List`.
+struct SkippedList;
+
+impl<'de> Deserialize<'de> for SkippedList {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = SkippedList;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a list of Value")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<SkippedList, A::Error> {
+                while seq.next_element::<Skipped>()?.is_some() {}
+                Ok(SkippedList)
+            }
+        }
+        d.deserialize_seq(V)
+    }
+}
+
+/// [`Skipped`] for the entries of a `Value::Map`.
+struct SkippedMap;
+
+impl<'de> Deserialize<'de> for SkippedMap {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = SkippedMap;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a map of String to Value")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<SkippedMap, A::Error> {
+                while map.next_key::<BytesLen>()?.is_some() {
+                    map.next_value::<Skipped>()?;
+                }
+                Ok(SkippedMap)
+            }
+        }
+        d.deserialize_map(V)
     }
 }
 
@@ -1307,21 +1424,35 @@ mod property_read_tests {
         prop::collection::btree_map((0u32..8).prop_map(PropKeyId), value(), 0..6)
     }
 
-    /// The skipping reads of `bytes` against the full decodes, values and errors alike. Compared
-    /// as text, so that a `NaN` equals itself.
+    /// A skipping property read against the full decode: the same value or error, except that a
+    /// read may pass over text that the decode refuses. Compared as text, so that a `NaN` equals
+    /// itself.
+    fn same<T: std::fmt::Debug>(
+        picked: Result<T, crate::StorageError>,
+        full: Result<T, crate::StorageError>,
+        bytes: &[u8],
+    ) {
+        let text = format!("{full:?}");
+        if !text.contains("utf-8") {
+            assert_eq!(format!("{picked:?}"), text, "{bytes:?}");
+        }
+    }
+
+    /// The skipping reads of `bytes` against the decodes of what they read.
     fn agrees(bytes: &[u8]) {
         for label in [0, 1, 7, 299].map(LabelId) {
-            let node = decode::<NodeRecord>(bytes).map(|r| r.labels.contains(&label));
+            // The labels alone, which come first.
+            let labels = decode::<Vec<LabelId>>(bytes).map(|labels| labels.contains(&label));
             let walked = node_record_has_label(bytes, label);
-            assert_eq!(format!("{walked:?}"), format!("{node:?}"), "{bytes:?}");
+            assert_eq!(format!("{walked:?}"), format!("{labels:?}"), "{bytes:?}");
         }
         for key in (0..9).map(PropKeyId) {
             let node = decode::<NodeRecord>(bytes).map(|mut r| r.props.remove(&key));
             let picked = node_record_property(bytes, key);
-            assert_eq!(format!("{picked:?}"), format!("{node:?}"), "{bytes:?}");
+            same(picked, node, bytes);
             let edge = decode::<EdgeRecord>(bytes).map(|mut r| r.props.remove(&key));
             let picked = edge_record_property(bytes, key);
-            assert_eq!(format!("{picked:?}"), format!("{edge:?}"), "{bytes:?}");
+            same(picked, edge, bytes);
         }
     }
 
@@ -1358,11 +1489,36 @@ mod property_read_tests {
     }
 
     #[test]
-    fn a_label_test_fails_on_properties_that_are_cut_off() {
+    fn a_label_test_reads_the_labels_only() {
         // Label 1; one property, a string of two bytes with one of them missing.
         let bytes = [1, 1, 1, 2, 4, 2, b'a'];
-        assert!(node_record_has_label(&bytes, LabelId(1)).is_err());
+        assert!(matches!(
+            node_record_has_label(&bytes, LabelId(1)),
+            Ok(true)
+        ));
+        assert!(node_record_property(&bytes, PropKeyId(2)).is_err());
+        // Cut off inside the labels.
+        assert!(node_record_has_label(&bytes[..1], LabelId(1)).is_err());
         agrees(&bytes);
+    }
+
+    #[test]
+    fn text_that_is_passed_over_is_not_checked() {
+        // No labels; key 1: the text `0xff`, alone, in a list and as a map's key; key 2: `Int(1)`.
+        for first in [&[4, 1, 0xff][..], &[6, 1, 4, 1, 0xff], &[7, 1, 1, 0xff, 0]] {
+            let bytes = [&[0, 2, 1][..], first, &[2, 2, 2]].concat();
+            assert!(matches!(
+                node_record_property(&bytes, PropKeyId(2)),
+                Ok(Some(Value::Int(1)))
+            ));
+            assert!(node_record_property(&bytes, PropKeyId(1)).is_err());
+            assert!(decode::<NodeRecord>(&bytes).is_err());
+            assert!(node_record_extra_bytes(&bytes).is_err());
+            assert!(probe_node(&bytes, |_| {}).is_err());
+        }
+        // An unknown kind of value is reported also where it is passed over.
+        let bytes = [0, 2, 1, 9, 2, 2, 2];
+        assert!(node_record_property(&bytes, PropKeyId(2)).is_err());
     }
 
     #[test]

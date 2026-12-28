@@ -93,17 +93,20 @@ described in "Operator operations".
 
 `storage.memory_limit_mib` and `storage.cache_mib`, the memory the database works within, are set
 in the configuration file only. `storage.memory_limit_mib` is 1024 by default, and
-`storage.cache_mib`, the block cache of the storage engine, a quarter of the limit. The start log
+`storage.cache_mib`, the block cache of the storage engine, a quarter of the limit, rounded down to
+whole MiB. The start log
 gives both, in the line `event=memory`. A change needs a restart.
 
 The limit covers what the server accounts for: the cache, the memory of statements and writes, the
 responses waiting for their clients and the log's queue. It does not cover the storage engine's
 memory outside the cache, the bodies of large requests or the stacks of threads, so the process can
 take more than the limit, and nothing promises that it stays below it. A limit above the memory of
-the machine, or of its control group, is taken and warned of (`event=memory_warning`).
+the machine, or of its control group, is taken, and warned of (`event=memory_warning`) where that
+memory can be read.
 
-A value that cannot work is refused at the start, before the database is touched, with a line that
-names the key and the least or the most that works. A write may take 256 MiB and eight reads 16 MiB
+A value that cannot work is refused at the start, before the database is touched, with exit `2`
+and a line that names the key and the least or the most that works, or, where both keys must change,
+a pair that works. A write may take 256 MiB and eight reads 16 MiB
 each, so the limit must be at least 599 MiB with the default cache, and at least 466 MiB with the
 least cache, 16 MiB.
 
@@ -156,7 +159,7 @@ The exit numbers, with the name the `event=failed` and `event=exit` lines give t
 | `0` | `clean` | nothing failed |
 | `2` | `configuration_invalid` | the arguments, environment, file or settings were refused |
 | `3` | `storage_refused` | the database could not be opened or created, or its store had failed |
-| `4` | `service_refused` | the service could not be started, or a resource or memory limit refused; see below |
+| `4` | `service_refused` | the service could not be started, or a resource limit refused; see below |
 | `5` | `listener_bind_failure` | an address could not be bound |
 | `6` | `task_panicked` | a task or thread panicked |
 | `7` | `shutdown_step_failed` | the shutdown ran with a failed step; see below |
@@ -215,7 +218,7 @@ its class, such as a listener that panicked, no `detail=signals` line is added, 
 have exited with `7` now exits with `6` and the line is written. That stop waits for the panic's own
 line, so a blocked standard error delays it
 too. A database that cannot be opened or created exits with `3`, or with `4` when the refusal is a
-resource limit or the memory settings. The line of a refusal names what was detected where that is
+resource limit. The line of a refusal names what was detected where that is
 known: the engine, the layout finding, and in `detected_schema` the schema number the store holds. A
 database that another process or handle holds also exits with `3`, with `detail=lock_conflict`; its
 holder is not disturbed. While another process is still creating a database, the refusal can name
@@ -235,7 +238,7 @@ and a `run_id` of this run; it, the readiness line, the address lines, the start
 failure of the start after the first are written whatever `logging.filter` says, in
 `logging.format`, and also to standard error when the log goes to standard output. A log that cannot
 be installed exits with `4`; a process takes one. The log reserves about 64 MiB from the database's
-memory budget, so a very small memory setting now exits with `4`. A run that would otherwise succeed
+memory budget, which the check of the memory settings counts. A run that would otherwise succeed
 exits with `7` if its log did not close cleanly and in time. A run that would otherwise exit with
 `0` or `7` exits with `6` if one of the server's own threads or tasks panicked between the start of
 the run and the decision to stop, or if the signal thread or the log's writer panicked at any time.

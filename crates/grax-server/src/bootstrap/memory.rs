@@ -14,9 +14,8 @@ pub(super) fn memory_config(limit_mib: u64, cache_mib: Option<u64>) -> MemoryCon
     let bytes =
         |mib: u64| usize::try_from(mib).map_or(usize::MAX, |mib| mib.saturating_mul(1 << 20));
     let mut memory = MemoryConfig::with_ceiling(bytes(limit_mib));
-    if let Some(cache) = cache_mib {
-        memory.store_cache = bytes(cache);
-    }
+    // The default is a quarter in whole MiB, so that the start log says what is in force.
+    memory.store_cache = bytes(cache_mib.unwrap_or(limit_mib / 4));
     memory
 }
 
@@ -57,7 +56,7 @@ fn first(mut from: u64, mut to: u64, holds: impl Fn(u64) -> bool) -> Option<u64>
     Some(from)
 }
 
-/// Refuses settings that do not work, naming the one to change and how far.
+/// Refuses settings that do not work. A bound is named only where the settings work with it.
 pub(super) fn check_memory(
     limit_mib: u64,
     cache_mib: Option<u64>,
@@ -80,13 +79,22 @@ pub(super) fn check_memory(
         // The least cache any limit can hold; half the range leaves room for the rest.
         if let Some(least) = first(1, most_mib / 2, |cache| fits(most_mib, Some(cache))) {
             let key = BootstrapExtendedKey::StorageCacheMib;
-            if cache < least {
-                return refused(key, cache, least, true);
-            }
-            // The most cache this limit holds, if it holds any.
             if fits(limit_mib, Some(least)) {
+                if cache < least {
+                    return refused(key, cache, least, true);
+                }
                 let over = first(least, limit_mib, |cache| !fits(limit_mib, Some(cache)));
                 return refused(key, cache, over.map_or(limit_mib, |over| over - 1), false);
+            }
+            // This limit holds no cache. It alone will do only if some limit holds this one.
+            if cache < least || !fits(most_mib, Some(cache)) {
+                let limit = first(1, most_mib, |limit| fits(limit, Some(least)));
+                return Err(BootstrapValidationError::MemoryBoth {
+                    limit_mib,
+                    cache_mib: cache,
+                    works_limit_mib: limit.unwrap_or(most_mib),
+                    works_cache_mib: least,
+                });
             }
         }
     }
@@ -108,6 +116,37 @@ mod tests {
                 at_least,
             }) => (key.label(), value_mib, bound_mib, at_least),
             other => panic!("{limit_mib} {cache_mib:?}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn what_a_refusal_says_works_when_applied() {
+        const MOST: u64 = 1 << 30;
+        let caches = [1, 15, 16, 64, 466, 2000, MOST].map(Some);
+        for limit in [1, 100, 465, 466, 598, 599, 1024, MOST] {
+            for cache in caches.into_iter().chain([None]) {
+                let server = ServerConfig::default();
+                let (limit, cache) = match check_memory(limit, cache, &server) {
+                    Ok(()) => continue,
+                    Err(BootstrapValidationError::Memory { key, bound_mib, .. }) => match key {
+                        BootstrapExtendedKey::StorageCacheMib => (limit, Some(bound_mib)),
+                        _ => (bound_mib, cache),
+                    },
+                    Err(BootstrapValidationError::MemoryBoth {
+                        works_limit_mib,
+                        works_cache_mib,
+                        ..
+                    }) => (works_limit_mib, Some(works_cache_mib)),
+                    Err(other) => panic!("{other:?}"),
+                };
+                assert!(taken(limit, cache), "{limit} {cache:?}");
+            }
+        }
+        for (limit, cache) in [(1, 1), (100, MOST), (100, 1)] {
+            assert!(matches!(
+                check_memory(limit, Some(cache), &ServerConfig::default()),
+                Err(BootstrapValidationError::MemoryBoth { .. })
+            ));
         }
     }
 

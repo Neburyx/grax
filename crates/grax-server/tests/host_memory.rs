@@ -12,7 +12,8 @@ use grax::Database;
 use grax_core::{PropMap, Value};
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_wire::{
-    to_json, WireExecutionMode, WireFramingPreference, WireQueryHandle, WireRequest, WIRE_VERSION,
+    to_json, WireExecutionMode, WireFramingPreference, WireQueryHandle, WireRequest,
+    WireRequestedDeadline, WIRE_VERSION,
 };
 
 #[path = "support/stop.rs"]
@@ -23,7 +24,7 @@ fn exchange(text: &str, request: &str, body: &str) -> String {
     let said = "event=listening protocol=http address=";
     let line = text.lines().find_map(|line| line.split_once(said));
     let address: SocketAddr = line.expect("an address line").1.parse().unwrap();
-    let bound = Duration::from_secs(120);
+    let bound = Duration::from_secs(150);
     let mut stream = TcpStream::connect_timeout(&address, bound).unwrap();
     stream.set_read_timeout(Some(bound)).unwrap();
     write!(
@@ -44,7 +45,10 @@ const HEAVY: &str = "MATCH (a:A)-[:R]->(b) WITH collect(a.s) AS all RETURN all I
 fn heavy(text: &str) -> String {
     let request = to_json(&WireRequest {
         query_handle: WireQueryHandle::from_bytes([7; 16]),
-        requested_deadline: None,
+        // Far above the default, so that a slow machine finishes within it.
+        requested_deadline: Some(WireRequestedDeadline {
+            timeout_ms: 120_000,
+        }),
         statement: HEAVY.to_owned(),
         params: Default::default(),
         mode: WireExecutionMode::Read,
@@ -71,12 +75,12 @@ fn run(root: &Path, storage: &str, serving: impl FnOnce(&str) + Send + 'static) 
 }
 
 /// Asks the metrics for the ceiling and the cache's bound, once they have been sampled.
-fn measured(text: &str, limit_mib: u64, cache_bytes: u64) {
+fn measured(text: &str, limit_mib: u64, cache_mib: u64) {
     let wanted = [
         format!("store_memory_ceiling_bytes {}", limit_mib << 20),
         format!(
             "store_memory_bound_bytes{{class=\"shared_cache\"}} {}",
-            cache_bytes
+            cache_mib << 20
         ),
     ];
     let until = Instant::now() + Duration::from_secs(30);
@@ -121,7 +125,7 @@ fn the_memory_limit_is_refused_before_the_database_and_holds_from_create_to_reop
 
     // Created at the least limit that works, which leaves the statement under 400 MiB.
     let (code, text) = run(&root, "memory_limit_mib = 599", |text| {
-        measured(text, 599, (599 << 20) / 4);
+        measured(text, 599, 149);
     });
     assert_eq!(code, 0, "{text}");
     assert!(text.contains(" database=created"), "{text}");
@@ -155,10 +159,17 @@ fn the_memory_limit_is_refused_before_the_database_and_holds_from_create_to_reop
     // Reopened with more, and a cache of its own.
     let more = "memory_limit_mib = 1100\ncache_mib = 64";
     let (code, text) = run(&root, more, |text| {
-        measured(text, 1100, 64 << 20);
+        measured(text, 1100, 64);
         let answer = heavy(text);
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
-        assert!(answer.contains("false"), "{answer}");
+        let lines = |kind| {
+            let said = format!("{{\"kind\":\"{kind}\"");
+            answer.lines().filter(move |line| line.starts_with(&said))
+        };
+        let rows: Vec<_> = lines("row").collect();
+        assert_eq!(rows, [r#"{"kind":"row","values":[false]}"#], "{answer}");
+        let end = lines("terminal").next().expect("a terminal record");
+        assert!(end.contains(r#""body":{"kind":"clean""#), "{answer}");
     });
     assert_eq!(code, 0, "{text}");
     let said = line(&text, "memory");

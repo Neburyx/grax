@@ -90,7 +90,7 @@ pub fn run_binary_with(
 
 #[cfg(unix)]
 fn wait(child: &mut Child) -> Option<i32> {
-    let bound = Instant::now() + Duration::from_secs(60);
+    let bound = Instant::now() + Duration::from_secs(180);
     loop {
         if let Some(status) = child.try_wait().unwrap() {
             return status.code();

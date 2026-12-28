@@ -94,6 +94,13 @@ pub enum BootstrapValidationError {
         /// Whether `bound_mib` is the least.
         at_least: bool,
     },
+    /// Neither memory setting can be changed alone to one that works.
+    MemoryBoth {
+        limit_mib: u64,
+        cache_mib: u64,
+        works_limit_mib: u64,
+        works_cache_mib: u64,
+    },
 }
 
 impl fmt::Display for BootstrapValidationError {
@@ -108,7 +115,7 @@ impl fmt::Display for BootstrapValidationError {
             Self::DefaultDeadlineAboveMaximum => {
                 "query.default_deadline_ms is above query.max_deadline_ms"
             }
-            Self::Memory { .. } => "invalid bootstrap memory setting",
+            Self::Memory { .. } | Self::MemoryBoth { .. } => "invalid bootstrap memory setting",
         };
         f.write_str(message)
     }
@@ -122,7 +129,10 @@ impl std::error::Error for BootstrapValidationError {
             Self::DatabasePath(error) => Some(error),
             Self::Listener(error) => Some(error),
             Self::Logging(error) => Some(error),
-            Self::DeadlinePolicy | Self::DefaultDeadlineAboveMaximum | Self::Memory { .. } => None,
+            Self::DeadlinePolicy
+            | Self::DefaultDeadlineAboveMaximum
+            | Self::Memory { .. }
+            | Self::MemoryBoth { .. } => None,
         }
     }
 }

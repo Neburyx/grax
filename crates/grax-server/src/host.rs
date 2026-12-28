@@ -1162,6 +1162,21 @@ fn refused(error: BootstrapValidationError) -> Failure {
                 ),
             }
         }
+        BootstrapValidationError::MemoryBoth {
+            limit_mib,
+            cache_mib,
+            works_limit_mib,
+            works_cache_mib,
+        } => Failure {
+            class: ExitClass::ConfigurationInvalid,
+            detail: "memory",
+            fields: format!(
+                "error=BothMustChange keys={},{} limit_mib={limit_mib} cache_mib={cache_mib} \
+                 works_limit_mib={works_limit_mib} works_cache_mib={works_cache_mib}",
+                crate::bootstrap::BootstrapExtendedKey::StorageMemoryLimitMib.label(),
+                crate::bootstrap::BootstrapExtendedKey::StorageCacheMib.label()
+            ),
+        },
         BootstrapValidationError::Listener(error) => Failure::new("listener", error),
         BootstrapValidationError::Logging(error) => Failure::new("logging", error),
         error @ BootstrapValidationError::DeadlinePolicy => Failure::new("deadline_policy", error),

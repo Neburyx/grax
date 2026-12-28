@@ -124,6 +124,17 @@ impl SnapshotRead {
         &self.lease
     }
 
+    /// Whether the slots hold the record of node `id`: it was read a moment ago.
+    pub(crate) fn holds_node(&self, id: u64) -> bool {
+        self.records.holds(CfId::Nodes, id)
+    }
+
+    /// Keeps the record of a node a scan has read, for the property reads that follow; false if
+    /// it is too long to keep.
+    pub(crate) fn keep_node(&self, id: u64, bytes: &[u8]) -> bool {
+        self.records.put(CfId::Nodes, id, bytes)
+    }
+
     /// The node scan that was being read has ended.
     pub(crate) fn scan_ended(&self) {
         self.run.close();

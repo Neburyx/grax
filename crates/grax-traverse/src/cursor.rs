@@ -9,7 +9,7 @@
 //! thread still decrements the right count.
 
 use grax_core::{Direction, LabelId, MemoryGovernor, NodeId, RelTypeId};
-use grax_storage::{IndexReadProduct, StorageError, TraversalScanProduct};
+use grax_storage::{StorageError, TraversalScanProduct};
 use grax_topology::{Share, Topology, TopologyError};
 
 #[cfg(any(test, feature = "control-test"))]
@@ -108,13 +108,13 @@ pub(crate) fn all_nodes<'r, R: TraversalScanProduct>(
     read.all_nodes_cursor(governor).map(Counted::new)
 }
 
-/// Every node carrying `label`, in storage order.
-pub(crate) fn label<'r, R: IndexReadProduct>(
+/// The nodes of `label` for a scan, in storage order.
+pub(crate) fn scan<'r, R: TraversalScanProduct>(
     read: &'r R,
     label: LabelId,
     governor: Option<&MemoryGovernor>,
-) -> Result<Counted<R::LabelCursor<'r>>, StorageError> {
-    read.label_cursor(label.get(), governor).map(Counted::new)
+) -> Result<Counted<R::ScanCursor<'r>>, StorageError> {
+    read.scan_cursor(label.get(), governor).map(Counted::new)
 }
 
 /// `node`'s relationships in `direction`, optionally of one type, in the topology's order.

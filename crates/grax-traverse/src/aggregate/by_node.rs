@@ -3,7 +3,8 @@
 //!
 //! 1. [`Partials::fold`] folds a row into its node's partial group, kept in first-seen order.
 //! 2. [`Accumulator::merge`] takes one partial fold into another.
-//! 3. [`Aggregate::read_keys`] reads each node's keys once, in id order.
+//! 3. [`Aggregate::read_piece`] reads each node's keys once, in id order within a piece of the
+//!    table; a large enough budget makes one piece of all of it.
 //! 4. [`Aggregate::merge_partials`] puts the partial groups of equal keys together, in first-seen
 //!    order, which keeps the groups, their order and their first-seen keys those of a fold by key.
 
@@ -27,6 +28,22 @@ use crate::profile::ProfileSink;
 /// The rows after which grouping by node is given up if nearly every one had a node of its own.
 pub(super) const SAMPLE_ROWS: u64 = 16_384;
 const MOST_NEW_PERCENT: u64 = 95;
+/// The fewest nodes whose keys are read ahead together.
+const FEWEST_AHEAD: usize = 1 << 16;
+/// What one node's keys are taken to be charged, to size a piece by.
+const KEYS_GUESS: usize = 64;
+/// The room beyond a group's two copies of its key that one merge step may take.
+const SPARE: usize = 1024;
+
+/// The nodes to read ahead where the table has `room`, which grows as groups leave it: as many
+/// as it is likely to hold.
+fn piece_nodes(room: usize) -> usize {
+    #[cfg(test)]
+    if let Some(nodes) = tests::PIECE.get() {
+        return nodes;
+    }
+    (room / KEYS_GUESS).max(FEWEST_AHEAD)
+}
 
 /// Node ids are the engine's own, so they need no defence against chosen keys.
 #[derive(Default)]
@@ -350,42 +367,42 @@ impl<P: ProfileSink> Aggregate<'_, P> {
         self.keys(frame)
     }
 
-    /// Every partial group's keys, in the partial table's order, read in node id order. `None`
-    /// when the memory to hold them all is refused.
-    fn read_keys(
+    /// The keys of `piece`, in its order, read in node id order. Where the memory for one is
+    /// refused, it and those after it in id order stay empty. Returns what was charged.
+    fn read_piece(
         &self,
         slot: usize,
-        partials: &mut Partials,
+        piece: &[Partial],
+        charge: &mut Reservation,
+        limit: usize,
         frame: &mut Frame,
         ctx: &ExecCtx<'_, P>,
-    ) -> Result<Option<Vec<Vec<EvalCell>>>, TraverseError> {
+    ) -> Result<(Vec<Vec<EvalCell>>, usize), TraverseError> {
         ctx.check_control()?;
-        let mut by_id: Vec<usize> = (0..partials.table.len()).collect();
-        by_id.sort_unstable_by_key(|&at| partials.table[at].node);
-        ctx.check_control()?;
-        let mut keys = vec![Vec::new(); partials.table.len()];
-        let mut charged = 0;
+        let mut by_id: Vec<usize> = (0..piece.len()).collect();
+        by_id.sort_unstable_by_key(|&at| piece[at].node);
+        let mut keys = vec![Vec::new(); piece.len()];
+        let mut held = 0;
         for at in by_id {
             ctx.check_control()?;
-            let cells = self.keys_of(slot, partials.table[at].node, frame)?;
+            let cells = self.keys_of(slot, piece[at].node, frame)?;
             let bytes = keys_bytes(&cells)?;
-            if !partials.grow(bytes) {
-                partials.charge.shrink(charged);
-                return Ok(None);
+            if charge.bytes().saturating_add(bytes) > limit || charge.try_grow(bytes).is_err() {
+                break;
             }
-            charged += bytes;
+            held += bytes;
             keys[at] = cells;
         }
-        Ok(Some(keys))
+        Ok((keys, held))
     }
 
-    /// Puts each partial group into the group of its keys, releasing its charge as it goes. With
-    /// no `keys` read beforehand, each node's are read as its turn comes.
+    /// Puts each partial group into the group of its keys, releasing its charge as it goes. The
+    /// keys are read ahead a piece of the table at a time; one that was not is read as its turn
+    /// comes.
     fn merge_partials(
         &self,
         slot: usize,
         partials: Partials,
-        mut keys: Option<Vec<Vec<EvalCell>>>,
         frame: &mut Frame,
         ctx: &ExecCtx<'_, P>,
         by_key: ByKey<'_>,
@@ -396,23 +413,49 @@ impl<P: ProfileSink> Aggregate<'_, P> {
             reservation,
             unique_key,
         } = by_key;
-        let mut charge = partials.charge;
+        let (mut charge, limit) = (partials.charge, partials.limit);
+        let mut entries = partials.table.into_iter();
+        // The keys read ahead, one for each of the next entries, and what they are charged.
+        let (mut keys, mut held) = (Vec::new().into_iter(), 0);
+        let mut ahead = true;
         // For each group, the row that set each of its `min`/`max` values.
         let mut since: Vec<Vec<u64>> = Vec::new();
-        for (at, partial) in partials.table.into_iter().enumerate() {
+        loop {
             ctx.check_control()?;
+            if ahead && keys.len() == 0 {
+                let piece = piece_nodes(limit.saturating_sub(charge.bytes()));
+                let next = &entries.as_slice()[..entries.len().min(piece)];
+                let (read, bytes) = self.read_piece(slot, next, &mut charge, limit, frame, ctx)?;
+                (keys, held) = (read.into_iter(), bytes);
+            }
+            let Some(partial) = entries.next() else {
+                return Ok(());
+            };
+            let mut cells: Vec<EvalCell> = keys.next().unwrap_or_default();
+            let mut read_ahead = !cells.is_empty();
+            if !read_ahead {
+                cells = self.keys_of(slot, partial.node, frame)?;
+            }
+            let own = keys_bytes(&cells)?;
+            // Keys read ahead must not take the room the groups need, a group holding its key
+            // twice: they are let go, and no more are read, while that much is still free.
+            let free = ctx.governor.cap().saturating_sub(ctx.governor.in_use());
+            let needed = held
+                .saturating_add(own.saturating_mul(2))
+                .saturating_add(SPARE);
+            if held > 0 && free < needed {
+                charge.shrink(held);
+                (keys, held, ahead) = (Vec::new().into_iter(), 0, false);
+                read_ahead = false;
+            }
             let mut bytes = entry_bytes(partial.accs.len()) - merge_bytes(partial.accs.len());
             for acc in &partial.accs {
                 bytes += acc.held_bytes()?;
             }
-            let cells = match &mut keys {
-                Some(keys) => {
-                    let cells = std::mem::take(&mut keys[at]);
-                    bytes += keys_bytes(&cells)?;
-                    cells
-                }
-                None => self.keys_of(slot, partial.node, frame)?,
-            };
+            if read_ahead {
+                bytes += own;
+                held -= own;
+            }
             charge.shrink(bytes);
             let alone = unique_key
                 .and_then(|key| cells.get(key))
@@ -436,21 +479,19 @@ impl<P: ProfileSink> Aggregate<'_, P> {
                 }
             }
         }
-        Ok(())
     }
 
     /// Steps 3 and 4: the partial groups become the groups of a fold by key.
     pub(super) fn flush(
         &self,
         slot: usize,
-        mut partials: Partials,
+        partials: Partials,
         frame: &mut Frame,
         ctx: &ExecCtx<'_, P>,
         by_key: ByKey<'_>,
     ) -> Result<(), TraverseError> {
         let row_node = frame.get(slot).clone();
-        let keys = self.read_keys(slot, &mut partials, frame, ctx)?;
-        self.merge_partials(slot, partials, keys, frame, ctx, by_key)?;
+        self.merge_partials(slot, partials, frame, ctx, by_key)?;
         frame.set_slot(slot, row_node);
         Ok(())
     }
@@ -458,7 +499,7 @@ impl<P: ProfileSink> Aggregate<'_, P> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
     use grax_core::{CancellationToken, DatabaseId, MemoryGovernor, MemoryOwner, NodeId, Value};
@@ -471,6 +512,19 @@ mod tests {
     use crate::exec::{Caps, ExecCtx, OpId, Operator};
     use crate::frame::Frame;
     use crate::profile::{NoProfile, ProfileSink};
+
+    thread_local! {
+        /// The nodes this thread's folds read ahead together, in place of what room allows.
+        pub(super) static PIECE: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    /// `run` with keys read ahead `nodes` at a time.
+    fn in_pieces<T>(nodes: usize, run: impl FnOnce() -> T) -> T {
+        PIECE.set(Some(nodes));
+        let out = run();
+        PIECE.set(None);
+        out
+    }
 
     type Row = (Option<u64>, EvalCell);
 
@@ -528,6 +582,10 @@ mod tests {
         /// Two keys in place of one: the node's number, `null` from node 30 on, and its number
         /// modulo 3. With `true`, the first is said to be unique.
         two_keys: Option<bool>,
+        /// Nodes from this id on have a long key of their own; those below share one.
+        long_keys_from: Option<u64>,
+        /// The nodes whose first key was read, in that order.
+        read: Rc<RefCell<Vec<u64>>>,
     }
 
     #[derive(Clone, Copy, Default, PartialEq)]
@@ -591,12 +649,21 @@ mod tests {
         watch: Watch,
     ) -> Result<Vec<String>, TraverseError> {
         let cancel = watch.cancel.clone();
+        let read = Rc::clone(&watch.read);
+        let long_from = watch.long_keys_from;
         let key = GroupColumn {
             key: Box::new(move |frame: &Frame| {
                 if let Some(cancel) = &cancel {
                     cancel.cancel();
                 }
+                if let EvalCell::NodeRef(id) = frame.get(0) {
+                    read.borrow_mut().push(id.0);
+                }
                 Ok(match frame.get(0) {
+                    EvalCell::NodeRef(id) if long_from.is_some_and(|from| id.0 >= from) => {
+                        EvalCell::Value(Value::Str(format!("{:010000}", id.0)))
+                    }
+                    EvalCell::NodeRef(_) if long_from.is_some() => EvalCell::Value(Value::Int(0)),
                     EvalCell::NodeRef(id) => EvalCell::Value(Value::Int((id.0 % 5) as i64)),
                     _ => EvalCell::Value(Value::Null),
                 })
@@ -732,6 +799,81 @@ mod tests {
         assert!(groups(&[], &EVERY, Some(SAMPLE_ROWS), 1 << 24)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn keys_read_in_pieces_give_the_same_groups() {
+        let rows = rows();
+        let kinds = ordered(&EVERY);
+        let by_key = groups(&rows, &kinds, None, 1 << 24).unwrap();
+        // 41 nodes, the null node included.
+        for nodes in [0, 1, 7, 8, 40, 41] {
+            let found = in_pieces(nodes, || groups(&rows, &kinds, Some(SAMPLE_ROWS), 1 << 24));
+            assert_eq!(found.unwrap(), by_key, "{nodes}");
+            let parts = in_pieces(nodes, || split(&rows, &kinds, Some(SAMPLE_ROWS), 300));
+            assert_eq!(parts, by_key, "{nodes}");
+            let watch = Watch {
+                cancel: Some(CancellationToken::new()),
+                ..Watch::default()
+            };
+            let cancelled = in_pieces(nodes, || {
+                run(&rows, &kinds, Some(SAMPLE_ROWS), 1 << 24, watch)
+            });
+            assert!(
+                matches!(cancelled, Err(TraverseError::Cancelled)),
+                "{nodes}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_piece_is_read_in_node_id_order_before_the_next() {
+        // Nodes first seen from the highest id down.
+        let rows: Vec<Row> = (0..10)
+            .rev()
+            .map(|n| (Some(n), EvalCell::Value(Value::Int(1))))
+            .collect();
+        let read = Rc::new(RefCell::new(Vec::new()));
+        let watch = Watch {
+            read: Rc::clone(&read),
+            ..Watch::default()
+        };
+        in_pieces(4, || {
+            run(&rows, &[AggKind::Sum], Some(SAMPLE_ROWS), 1 << 24, watch).unwrap()
+        });
+        assert_eq!(*read.borrow(), [6, 7, 8, 9, 2, 3, 4, 5, 0, 1]);
+    }
+
+    #[test]
+    fn reading_keys_ahead_refuses_no_statement_that_fits_without() {
+        // Ten nodes seen first need a large group each; the two hundred after them, read ahead
+        // before them by id, share one.
+        let rows: Vec<Row> = (1000..1010)
+            .chain(0..200)
+            .chain(1000..1010)
+            .chain(0..200)
+            .map(|n| (Some(n), EvalCell::Value(Value::Int(1))))
+            .collect();
+        let mut fitted = 0;
+        for cap in (100_000..600_000).step_by(1499) {
+            let run = |nodes| {
+                in_pieces(nodes, || {
+                    let watch = Watch {
+                        long_keys_from: Some(1000),
+                        ..Watch::default()
+                    };
+                    run(&rows, &[AggKind::Sum], Some(SAMPLE_ROWS), cap, watch)
+                })
+            };
+            let Ok(without) = run(0) else {
+                continue;
+            };
+            fitted += 1;
+            for nodes in [8, 1000] {
+                assert_eq!(run(nodes).unwrap(), without, "cap {cap}, {nodes}");
+            }
+        }
+        assert!(fitted > 0);
     }
 
     #[test]

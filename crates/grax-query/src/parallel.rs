@@ -300,9 +300,13 @@ impl Split<'_> {
     }
 
     /// The whole input folded, if the scans of its chunks gave what the label counts.
-    fn folded<P>(&self, aggregate: &Aggregate<'_, P>) -> Result<Folded, Failed> {
+    fn folded<P>(
+        &self,
+        aggregate: &Aggregate<'_, P>,
+        ctx: &ExecCtx<'_, P>,
+    ) -> Result<Folded, Failed> {
         let scanned = Scanned::default();
-        let folded = self.folded_in_chunks(aggregate, &scanned)?;
+        let folded = self.folded_in_chunks(aggregate, ctx, &scanned)?;
         #[cfg(test)]
         tests::RECORD_READS.set(scanned.record_reads.load(Ordering::Relaxed));
         let counted = self
@@ -319,6 +323,7 @@ impl Split<'_> {
     fn folded_in_chunks<P>(
         &self,
         aggregate: &Aggregate<'_, P>,
+        ctx: &ExecCtx<'_, P>,
         scanned: &Scanned,
     ) -> Result<Folded, Failed> {
         let chunks = self.chunks()?;
@@ -357,7 +362,8 @@ impl Split<'_> {
             for (chunk, part) in &receive {
                 early.insert(chunk, part);
                 while let Some(part) = early.remove(&at) {
-                    let taken = part.and_then(|part| Ok(aggregate.absorb(&mut folded, part)?));
+                    let taken =
+                        part.and_then(|part| Ok(aggregate.absorb(&mut folded, part, ctx)?));
                     if !matches!(taken, Ok(true)) {
                         stop.store(true, Ordering::Relaxed);
                         return Err(taken.err().unwrap_or(Failed::Refused));
@@ -430,9 +436,9 @@ impl<P> Parts<P> for Split<'_> {
     fn fold(
         &mut self,
         aggregate: &Aggregate<'_, P>,
-        _ctx: &ExecCtx<'_, P>,
+        ctx: &ExecCtx<'_, P>,
     ) -> Result<Option<Folded>, TraverseError> {
-        match self.folded(aggregate) {
+        match self.folded(aggregate, ctx) {
             Ok(folded) => Ok(Some(folded)),
             Err(Failed::Refused) => {
                 count_refusal();

@@ -10,6 +10,9 @@ use crate::error::TraverseError;
 use crate::exec::{ExecCtx, Operator};
 use crate::groupkey::GroupKey;
 
+/// Taking a part in looks at cancel and the deadline once in so many groups.
+pub(super) const GROUPS_PER_CHECK: usize = 1024;
+
 /// The groups of a run of rows that have not been emitted yet.
 pub struct Folded {
     /// The partial groups by node and the slot the node is in, while the rows are folded so.
@@ -118,14 +121,30 @@ impl<'t, P> Aggregate<'t, P> {
     }
 
     /// Takes `part`, the fold of the rows that follow those of `into`, into `into`. `false` when
-    /// the memory is refused; `into` is then of no further use.
-    pub fn absorb(&self, into: &mut Folded, part: Folded) -> Result<bool, TraverseError> {
+    /// the memory is refused; `into` is then of no further use. What `part` holds for a group is
+    /// given back before `into` is charged for it, and `ctx` can stop it on the way.
+    pub fn absorb(
+        &self,
+        into: &mut Folded,
+        mut part: Folded,
+        ctx: &ExecCtx<'_, P>,
+    ) -> Result<bool, TraverseError> {
         into.rows += part.rows;
         match (&mut into.partials, part.partials) {
-            (Some((_, mine)), Some((_, theirs))) => mine.absorb(theirs, self.db),
+            (Some((_, mine)), Some((_, theirs))) => mine.absorb(theirs, self.db, ctx),
             (None, None) => {
-                for group in part.table {
-                    let at = self.open(
+                for (nth, group) in part.table.into_iter().enumerate() {
+                    if nth % GROUPS_PER_CHECK == 0 {
+                        ctx.check_control()?;
+                    }
+                    let (key, indexed) = Self::indexed(&group.keys)?;
+                    let mut held = self.group_bytes(&group.keys, indexed)?;
+                    for acc in &group.accs {
+                        held = held.saturating_add(acc.held_bytes()?);
+                    }
+                    part.reservation.shrink(held);
+                    let at = self.open_indexed(
+                        (key, indexed),
                         group.keys,
                         &mut into.index,
                         &mut into.table,

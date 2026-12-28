@@ -227,6 +227,15 @@ impl Reservation {
         Ok(())
     }
 
+    /// Moves up to `bytes` of what this one holds to `to`, a reservation of the same owner from
+    /// the same governor. Nothing is released or charged, so it cannot be refused.
+    pub fn hand_over(&mut self, to: &mut Reservation, bytes: usize) {
+        assert!(Arc::ptr_eq(&self.inner, &to.inner) && self.owner == to.owner);
+        let moved = bytes.min(self.bytes);
+        self.bytes -= moved;
+        to.bytes += moved;
+    }
+
     /// Shrink this reservation by `bytes` (saturating at 0).
     pub fn shrink(&mut self, bytes: usize) {
         let drop_by = bytes.min(self.bytes);

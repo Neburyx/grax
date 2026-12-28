@@ -365,11 +365,29 @@ impl<P> Aggregate<'_, P> {
         table: &mut Vec<Group>,
         reservation: &mut Reservation,
     ) -> Result<usize, TraverseError> {
+        let indexed = Self::indexed(&keys)?;
+        self.open_indexed(indexed, keys, index, table, reservation)
+    }
+
+    /// The key that finds `keys`' group, and the bytes finding it by that key takes.
+    fn indexed(keys: &[EvalCell]) -> Result<(GroupKey, usize), TraverseError> {
         let (key, key_bytes) = GroupKey::of_cells(keys.iter())?;
+        let indexed = key_bytes.saturating_add(size_of::<(GroupKey, usize)>());
+        Ok((key, indexed))
+    }
+
+    /// [`Aggregate::open`] with the key already made.
+    fn open_indexed(
+        &self,
+        (key, indexed): (GroupKey, usize),
+        keys: Vec<EvalCell>,
+        index: &mut HashMap<GroupKey, usize>,
+        table: &mut Vec<Group>,
+        reservation: &mut Reservation,
+    ) -> Result<usize, TraverseError> {
         if let Some(&at) = index.get(&key) {
             return Ok(at);
         }
-        let indexed = key_bytes.saturating_add(size_of::<(GroupKey, usize)>());
         let at = self.push(keys, indexed, table, reservation)?;
         index.insert(key, at);
         Ok(at)
@@ -383,18 +401,23 @@ impl<P> Aggregate<'_, P> {
         table: &mut Vec<Group>,
         reservation: &mut Reservation,
     ) -> Result<usize, TraverseError> {
+        reservation.try_grow(self.group_bytes(&keys, indexed)?)?;
+        let accs = self.aggs.iter().map(|a| Accumulator::new(a.kind)).collect();
+        table.push(Group { keys, accs });
+        Ok(table.len() - 1)
+    }
+
+    /// What a new group of `keys` is charged.
+    fn group_bytes(&self, keys: &[EvalCell], indexed: usize) -> Result<usize, TraverseError> {
         let mut bytes = indexed
             .saturating_add(self.aggs.len().saturating_mul(size_of::<Accumulator>()))
             .saturating_add(size_of::<Group>());
-        for cell in &keys {
+        for cell in keys {
             bytes = bytes
                 .saturating_add(size_of::<EvalCell>())
                 .saturating_add(cell_bytes(cell, 0)?);
         }
-        reservation.try_grow(bytes)?;
-        let accs = self.aggs.iter().map(|a| Accumulator::new(a.kind)).collect();
-        table.push(Group { keys, accs });
-        Ok(table.len() - 1)
+        Ok(bytes)
     }
 }
 

@@ -60,14 +60,30 @@ fn films(body: impl FnOnce(&Database)) {
     let name = write.intern_propkey("name").unwrap();
     let year = write.intern_propkey("year").unwrap();
     let code = write.intern_propkey("code").unwrap();
+    let mixed = write.intern_propkey("mixed").unwrap();
+    let weight = write.intern_propkey("weight").unwrap();
+    // Values that group together without being the same, and two that do not.
+    let kinds = [
+        Value::Int(1),
+        Value::Float(1.0),
+        Value::Float(f64::NAN),
+        Value::Float(-0.0),
+        Value::Float(0.0),
+        Value::Float(2.5),
+    ];
     let films: Vec<_> = (0..97i64)
         .map(|i| {
-            let props = PropMap::from([(year, Value::Int(1900 + i % 13))]);
+            let of = kinds[usize::try_from(i % 6).unwrap()].clone();
+            let props = PropMap::from([(year, Value::Int(1900 + i % 13)), (mixed, of)]);
             write.create_node(vec![film], props).unwrap()
         })
         .collect();
     for i in 0..PEOPLE {
-        let props = PropMap::from([(name, Value::Int(i % 29)), (code, Value::Int(i))]);
+        let props = PropMap::from([
+            (name, Value::Int(i % 29)),
+            (code, Value::Int(i)),
+            (weight, Value::Float(0.1 * i as f64)),
+        ]);
         let from = write.create_node(vec![person], props).unwrap();
         for k in 0..2 + i % 3 {
             let to = films[usize::try_from((i * 7 + k * 31) % 97).unwrap()];
@@ -143,6 +159,30 @@ fn any_number_of_threads_gives_the_rows_of_one() {
         LEADING.set(None);
         // Under the leading rows, one thread does it all.
         assert_eq!(run(db, QUERIES[1], 8, 1 << 26, None).1, 0);
+    });
+}
+
+/// Nodes of different parts have keys that are equal without being the same.
+#[test]
+fn equal_keys_of_different_nodes_are_one_group_and_floats_add_alike_on_any_threads() {
+    films(|db| {
+        LEADING.set(Some(16));
+        let exact = "MATCH (p:Person)-[:MADE]->(f:Film) \
+                     RETURN f.mixed, count(*), min(p.code), max(f.mixed)";
+        let float = "MATCH (p:Person)-[:MADE]->(f:Film) \
+                     RETURN f.mixed, sum(p.weight), avg(p.weight)";
+        let (one, _) = run(db, exact, 1, 1 << 26, None);
+        let (two, _) = run(db, float, 2, 1 << 26, None);
+        let (one, two) = (one.unwrap(), two.unwrap());
+        for threads in [2, 4, 8] {
+            REFUSALS.set(0);
+            let (many, parts) = run(db, exact, threads, 1 << 26, None);
+            assert_eq!(many.unwrap(), one, "{threads}");
+            assert!(parts > 1, "{parts} parts");
+            assert_eq!(run(db, float, threads, 1 << 26, None).0.unwrap(), two);
+            assert_eq!(REFUSALS.get(), 0);
+        }
+        LEADING.set(None);
     });
 }
 

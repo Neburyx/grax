@@ -553,7 +553,7 @@ impl Parts<NoProfile> for Chunks<'_> {
         let second = chunk(self.last_of_first + 1..=u64::MAX, &mut frame, second)?;
         assert_eq!(first.rows() + second.rows(), 3);
         assert_eq!(tally.take(), (3, false));
-        assert!(aggregate.absorb(&mut first, second)?);
+        assert!(aggregate.absorb(&mut first, second, ctx)?);
         Ok(Some(first))
     }
 }

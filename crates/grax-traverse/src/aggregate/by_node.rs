@@ -14,6 +14,7 @@ use std::mem::size_of;
 
 use grax_core::{DatabaseId, MemoryGovernor, MemoryOwner, NodeId, Reservation, Value};
 
+use super::parts::GROUPS_PER_CHECK;
 use super::{ranks_before, Accumulator, AggKind, Aggregate, Group, State};
 use crate::cell::EvalCell;
 use crate::error::TraverseError;
@@ -94,30 +95,39 @@ impl Partials {
 
     /// Takes in `other`, the fold of the rows that follow these: its new nodes go behind these,
     /// and what it counted as its rows counts on from these. `false` when the memory is refused.
-    pub(super) fn absorb(
+    pub(super) fn absorb<P>(
         &mut self,
-        other: Partials,
+        mut other: Partials,
         db: DatabaseId,
+        ctx: &ExecCtx<'_, P>,
     ) -> Result<bool, TraverseError> {
-        for mut partial in other.table {
+        for (nth, mut partial) in other.table.into_iter().enumerate() {
+            if nth % GROUPS_PER_CHECK == 0 {
+                ctx.check_control()?;
+            }
             for since in &mut partial.since {
                 *since += self.rows;
             }
             let id = partial.node.map_or(u64::MAX, |node| node.0);
+            let mut held = 0;
+            for acc in &partial.accs {
+                held += acc.held_bytes()?;
+            }
             let Some(&at) = self.index.get(&id) else {
-                let mut bytes = entry_bytes(partial.accs.len());
-                for acc in &partial.accs {
-                    if let State::Extreme(Some(cell)) = &acc.state {
-                        bytes = bytes.saturating_add(cell_bytes(cell, 0)?);
-                    }
-                }
-                if !self.grow(bytes) {
+                // Handed over, not released and charged again: the threads are charging meanwhile.
+                let bytes = entry_bytes(partial.accs.len()).saturating_add(held);
+                if self.charge.bytes().saturating_add(bytes) > self.limit {
                     return Ok(false);
                 }
+                other.charge.hand_over(&mut self.charge, bytes);
                 self.index.insert(id, self.table.len());
                 self.table.push(partial);
                 continue;
             };
+            // The values are about to be charged to this side; the rest goes with `other`.
+            if held > 0 {
+                other.charge.shrink(held);
+            }
             let mine = &mut self.table[at];
             for (i, (acc, theirs)) in mine.accs.iter_mut().zip(partial.accs).enumerate() {
                 if acc.merge(theirs, false, db, &mut self.charge)? {
@@ -231,6 +241,18 @@ fn keys_bytes(keys: &[EvalCell]) -> Result<usize, TraverseError> {
 }
 
 impl Accumulator {
+    /// What the values this one holds are charged.
+    pub(super) fn held_bytes(&self) -> Result<usize, TraverseError> {
+        Ok(match &self.state {
+            State::Extreme(Some(cell)) => cell_bytes(cell, 0)?,
+            State::Collect(items) => items.iter().try_fold(0usize, |bytes, item| {
+                let item = cell_bytes(item, 0)? + size_of::<EvalCell>();
+                Ok::<_, TraverseError>(bytes.saturating_add(item))
+            })?,
+            _ => 0,
+        })
+    }
+
     /// Takes in `other`, a fold of other rows of the same group. `earlier` says that what `other`
     /// holds as its `min`/`max` arrived before what this one holds, which decides a tie as one fold
     /// over all the rows would. Returns whether this one now holds `other`'s.
@@ -377,9 +399,7 @@ impl<P: ProfileSink> Aggregate<'_, P> {
             ctx.check_control()?;
             let mut bytes = entry_bytes(partial.accs.len()) - merge_bytes(partial.accs.len());
             for acc in &partial.accs {
-                if let State::Extreme(Some(cell)) = &acc.state {
-                    bytes += cell_bytes(cell, 0)?;
-                }
+                bytes += acc.held_bytes()?;
             }
             let cells = match &mut keys {
                 Some(keys) => {
@@ -437,7 +457,7 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    use grax_core::{CancellationToken, DatabaseId, MemoryGovernor, NodeId, Value};
+    use grax_core::{CancellationToken, DatabaseId, MemoryGovernor, MemoryOwner, NodeId, Value};
 
     use super::{Aggregate, SAMPLE_ROWS};
     use crate::aggregate::{AggColumn, AggKind, Folded, GroupColumn, Parts};
@@ -499,9 +519,20 @@ mod tests {
         part_limit: Option<usize>,
         /// Set when they did.
         declined: Rc<Cell<bool>>,
+        /// What befalls the statement between folding the second part and taking it in.
+        then: Then,
         /// Two keys in place of one: the node's number, `null` from node 30 on, and its number
         /// modulo 3. With `true`, the first is said to be unique.
         two_keys: Option<bool>,
+    }
+
+    #[derive(Clone, Copy, Default, PartialEq)]
+    enum Then {
+        #[default]
+        Nothing,
+        /// Nothing is left of the governor.
+        Full,
+        Cancelled,
     }
 
     /// Folds `rows` in two parts, as the threads of a split fold do.
@@ -510,13 +541,14 @@ mod tests {
         at: usize,
         part_limit: Option<usize>,
         declined: Rc<Cell<bool>>,
+        then: Then,
     }
 
-    impl<P: ProfileSink> Parts<P> for Halves<'_> {
+    impl Parts<NoProfile> for Halves<'_> {
         fn fold(
             &mut self,
-            aggregate: &Aggregate<'_, P>,
-            ctx: &ExecCtx<'_, P>,
+            aggregate: &Aggregate<'_, NoProfile>,
+            ctx: &ExecCtx<'_, NoProfile>,
         ) -> Result<Option<Folded>, TraverseError> {
             let (before, after) = self.rows.split_at(self.at);
             let mut frame = Frame::new(16, 0);
@@ -532,7 +564,17 @@ mod tests {
                 self.declined.set(true);
                 return Ok(None);
             };
-            assert!(aggregate.absorb(&mut first, second)?);
+            let free = ctx.governor.cap() - ctx.governor.in_use();
+            let _rest = (self.then == Then::Full)
+                .then(|| ctx.governor.try_reserve(MemoryOwner::Query, free))
+                .transpose()?;
+            let token = CancellationToken::new();
+            let ctx = ExecCtx::new(&NoProfile, ctx.governor, Caps::default());
+            let ctx = ctx.with_cancel(token.clone());
+            if self.then == Then::Cancelled {
+                token.cancel();
+            }
+            assert!(aggregate.absorb(&mut first, second, &ctx)?);
             Ok(Some(first))
         }
     }
@@ -607,6 +649,7 @@ mod tests {
                 at,
                 part_limit: watch.part_limit,
                 declined: watch.declined,
+                then: watch.then,
             }));
         }
         let governor = MemoryGovernor::new(cap);
@@ -685,6 +728,25 @@ mod tests {
         assert!(groups(&[], &EVERY, Some(SAMPLE_ROWS), 1 << 24)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn taking_a_part_in_charges_no_value_twice_and_can_be_cancelled() {
+        let rows = rows();
+        for (by_node, kinds) in [(None, EVERY.to_vec()), (Some(SAMPLE_ROWS), ordered(&EVERY))] {
+            let taken = |then| {
+                let watch = Watch {
+                    split: Some(300),
+                    then,
+                    ..Watch::default()
+                };
+                run(&rows, &kinds, by_node, 1 << 24, watch)
+            };
+            let whole = groups(&rows, &kinds, by_node, 1 << 24).unwrap();
+            assert_eq!(taken(Then::Full).unwrap(), whole);
+            let cancelled = taken(Then::Cancelled);
+            assert!(matches!(cancelled, Err(TraverseError::Cancelled)));
+        }
     }
 
     #[test]

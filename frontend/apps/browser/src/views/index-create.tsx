@@ -11,14 +11,8 @@ import {
   useSyncExternalStore,
 } from 'react';
 import type { Mark } from '../format/words.ts';
-import {
-  clock,
-  EVERY_MS,
-  isReadOnly,
-  isStale,
-  READ_ONLY_SAID,
-  subscribeConsole,
-} from '../state/admin.ts';
+import { middle } from '../shorten.ts';
+import { clock, isReadOnly, isStale, READ_ONLY_SAID, subscribeConsole } from '../state/admin.ts';
 import {
   clearFinished,
   create,
@@ -26,7 +20,6 @@ import {
   get,
   type Job,
   type Note,
-  readHeld,
   readJobs,
   running,
   say,
@@ -61,8 +54,8 @@ function fault(field: Field, name: string): string | undefined {
 
 const Name = ({ label, property }: { label: string; property: string }) => (
   <code className="ix">
-    :<DbText text={label} limit={NAME_LIMIT} />(
-    <DbText text={property} limit={NAME_LIMIT} />)
+    :<DbText text={middle(label, NAME_LIMIT)} limit={2 * NAME_LIMIT} />(
+    <DbText text={middle(property, NAME_LIMIT)} limit={2 * NAME_LIMIT} />)
   </code>
 );
 
@@ -114,6 +107,7 @@ function Notice({ note, stale, onDismiss }: { note: Note; stale: boolean; onDism
           </>
         )}
         <Held note={note} stale={stale} />
+        {note.earlier && ' An earlier create of it got no clear answer and may still be applied.'}
       </p>
       <button type="button" onClick={onDismiss}>
         Dismiss
@@ -245,8 +239,9 @@ function Combo({ field, title, value, wrong, onValue, input }: ComboProps) {
   const kind = field === 'label' ? 'labels' : 'propertyKeys';
   const what = field === 'label' ? 'label' : 'property';
   const plural = field === 'label' ? 'labels' : 'properties';
-  // Only what a statement can write can be indexed.
-  const all = read.state === 'read' ? read[kind].filter(writable) : [];
+  // Only what a statement can write can be indexed. Not gone through while the list is closed.
+  const offered = () => (read.state === 'read' ? read[kind].filter(writable) : []);
+  const all = open ? offered() : [];
   const matching = narrowed(all, typed ? value.trim() : '');
   const shown = matching.slice(0, SHOWN_NAMES);
   const id = `index-${field}`;
@@ -260,7 +255,8 @@ function Combo({ field, title, value, wrong, onValue, input }: ComboProps) {
     line = `And ${(matching.length - shown.length).toLocaleString('en-US')} more. Type to narrow the list.`;
   }
 
-  function show(at = shown.indexOf(value)) {
+  /** `at` among the names the list opens with: all of them, its first page. */
+  function show(at = offered().slice(0, SHOWN_NAMES).indexOf(value)) {
     if (read.state === 'failed') void schema.reload();
     setTyped(false);
     setActive(at);
@@ -306,8 +302,9 @@ function Combo({ field, title, value, wrong, onValue, input }: ComboProps) {
       event.preventDefault();
       const down = event.key === 'ArrowDown';
       if (!open) {
-        const at = all.slice(0, SHOWN_NAMES).indexOf(value);
-        show(at >= 0 ? at : down ? 0 : Math.min(all.length, SHOWN_NAMES) - 1);
+        const names = offered().slice(0, SHOWN_NAMES);
+        const at = names.indexOf(value);
+        show(at >= 0 ? at : down ? 0 : names.length - 1);
       } else if (shown.length > 0) {
         const next = active < 0 ? (down ? 0 : -1) : active + (down ? 1 : -1);
         setActive((next + shown.length) % shown.length);
@@ -415,7 +412,7 @@ function Combo({ field, title, value, wrong, onValue, input }: ComboProps) {
 }
 
 export function IndexCreate() {
-  const { jobs, sending, note, draft, said } = useSyncExternalStore(subscribe, get, get);
+  const { jobs, sending, notes, lost, draft, said } = useSyncExternalStore(subscribe, get, get);
   const readOnly = useSyncExternalStore(subscribeConsole, isReadOnly, isReadOnly);
   const stale = useSyncExternalStore(subscribeConsole, isStale, isStale);
   const [wrong, setWrong] = useState<{ field: Field; text: string }>();
@@ -426,10 +423,6 @@ export function IndexCreate() {
   useEffect(() => {
     if (following) return clock.register(readJobs, FOLLOW_MS);
   }, [following]);
-  const noted = stale ? undefined : note?.key;
-  useEffect(() => {
-    if (noted !== undefined) return clock.register(readHeld, EVERY_MS);
-  }, [noted]);
 
   const off = stale || readOnly || sending !== undefined;
 
@@ -458,16 +451,23 @@ export function IndexCreate() {
         <p className="sr" role="status">
           {said}
         </p>
-        {note && (
+        {lost > 0 && (
+          <p className="quiet">
+            {lost.toLocaleString('en-US')} older notes on creates with no known outcome are no
+            longer kept.
+          </p>
+        )}
+        {notes.map((note) => (
           <Notice
+            key={note.key}
             note={note}
             stale={stale}
             onDismiss={() => {
-              dismiss();
+              dismiss(note);
               inputs.current.label?.focus();
             }}
           />
-        )}
+        ))}
         <form
           className="inline"
           noValidate

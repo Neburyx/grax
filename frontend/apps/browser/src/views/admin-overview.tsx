@@ -114,16 +114,9 @@ function Size({ bytes }: { bytes: bigint }) {
   );
 }
 
-/** How old a sample was when the answer that gave it came: the page's words do not move on. */
+/** The time that a sample `seconds` old was of, when the answer that gave it came at `at`. */
 function age(seconds: number, at: number): string {
-  const whole = Math.floor(seconds);
-  const old =
-    whole < 120
-      ? `${whole} s`
-      : whole < 7200
-        ? `${Math.floor(whole / 60)} min`
-        : `${Math.floor(whole / 3600)} h`;
-  return `Read ${old} before ${timeOf(at)}`;
+  return `As of ${timeOf(at - Math.floor(seconds) * 1000)}`;
 }
 
 interface Row {
@@ -272,7 +265,7 @@ const server = (health: Health): Row[] => [
 function held({ conditionObserved, remainingMs }: Health['holds'][number], at: number): string {
   const seconds = count((remainingMs + 999n) / 1000n);
   return conditionObserved === 'absent'
-    ? `At ${timeOf(at)} it had recovered. The server was then to wait ${seconds} more seconds before counting this as over, so that it does not switch back and forth.`
+    ? `At ${timeOf(at)} it had recovered. The server counts this as over about ${seconds} ${seconds === '1' ? 'second' : 'seconds'} later, so that it does not switch back and forth.`
     : `At ${timeOf(at)} the server could not tell whether it was over. It was then to count it for at least ${seconds} more seconds.`;
 }
 

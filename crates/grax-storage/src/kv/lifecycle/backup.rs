@@ -168,6 +168,9 @@ pub struct BackupProbe {
     /// Set once the time limit is treated as spent for good.
     #[doc(hidden)]
     pub expired: bool,
+    /// Runs with the path of each source file the estimate counts, listed and not yet sized.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub at_source_file: Option<PathHook>,
     /// Fails the allocation of the staging directory: before it exists, or after it exists and
     /// before it is pinned.
     #[cfg(any(test, feature = "fault-injection"))]
@@ -328,6 +331,8 @@ mod anchored {
     use std::collections::{HashMap, HashSet};
     use std::fs::File;
     use std::os::fd::{AsFd, OwnedFd};
+    #[cfg(any(test, feature = "fault-injection"))]
+    use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
     use std::time::Instant;
 
@@ -845,7 +850,7 @@ mod anchored {
             None => Some(owner.memtable_bytes()?),
         }
         .ok_or_else(|| StorageError::Io("the engine reported no memtable size".to_owned()))?;
-        let (wal, files) = inventory(source)?;
+        let (wal, files) = inventory(source, probe)?;
         let incoming = add(&[memtables, wal, files])?;
         let same = match probe.same_device {
             Some(same) => same,
@@ -878,8 +883,11 @@ mod anchored {
     }
 
     /// The bytes of the write-ahead-log files and of the manifest, options and `CURRENT` files in
-    /// `source`, by status without following links.
-    fn inventory(source: &Path) -> Result<(u64, u64), StorageError> {
+    /// `source`, by status without following links. The engine deletes obsolete logs, manifests
+    /// and options files in the background, so one that is gone once listed is not counted.
+    fn inventory(source: &Path, probe: &mut BackupProbe) -> Result<(u64, u64), StorageError> {
+        #[cfg(not(any(test, feature = "fault-injection")))]
+        let _ = probe;
         let directory = open(source, directory_flags(), Mode::empty()).map_err(copy_io_error)?;
         let (mut wal, mut files) = (0, 0);
         for entry in Dir::read_from(&directory).map_err(copy_io_error)? {
@@ -888,8 +896,15 @@ mod anchored {
             let Some(is_wal) = classify(name.to_bytes()) else {
                 continue;
             };
-            let status =
-                statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW).map_err(copy_io_error)?;
+            #[cfg(any(test, feature = "fault-injection"))]
+            if let Some(hook) = probe.at_source_file.as_mut() {
+                hook(&source.join(std::ffi::OsStr::from_bytes(name.to_bytes())));
+            }
+            let status = match statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(status) => status,
+                Err(Errno::NOENT) => continue,
+                Err(error) => return Err(copy_io_error(error)),
+            };
             if !FileType::from_raw_mode(status.st_mode).is_file() {
                 continue;
             }

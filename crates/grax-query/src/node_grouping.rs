@@ -178,6 +178,7 @@ pub(crate) mod tests {
         OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
     };
     use grax_topology::StoreProductTopology;
+    use grax_traverse::control_test::take_group_openings;
 
     use crate::{execute, parse_statement, prepare_statement, Caps};
 
@@ -280,7 +281,10 @@ pub(crate) mod tests {
         let (plain_two, _) = run(db, by_q_and_k);
         index(db);
         assert_eq!(counts(db), (20, 20));
+        take_group_openings();
         assert_eq!(run(db, by_k), (plain.clone(), Some(0)));
+        // Twenty groups opened directly; the four nodes without `k` looked for theirs.
+        assert_eq!(take_group_openings(), (20, 4));
         // One unique key is enough, and nodes without it still come together by the others.
         assert_eq!(run(db, by_q_and_k), (plain_two, Some(1)));
         assert_eq!(run(db, unlabelled), (plain, None));

@@ -4684,7 +4684,8 @@ where
     /// The grouping key, counted among `items`' keys, that no two nodes with one of `labels`
     /// share a value of: a property with an `Online` index on such a label that holds as many
     /// entries as different values. Equal values have one index key, so no value is then held
-    /// twice. The counts are read from the snapshot that gives the rows and the keys.
+    /// twice. The counts are read from the snapshot that gives the rows and the keys, and are
+    /// trusted as a seek trusts the index's entries.
     fn unique_key(
         &self,
         labels: &[LabelId],

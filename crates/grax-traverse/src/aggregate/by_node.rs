@@ -343,6 +343,8 @@ impl<P: ProfileSink> Aggregate<'_, P> {
             let alone = unique_key
                 .and_then(|key| cells.get(key))
                 .is_some_and(|cell| !matches!(cell, EvalCell::Value(Value::Null)));
+            #[cfg(any(test, feature = "control-test"))]
+            crate::control_test::count_group_opening(alone);
             let group = if alone {
                 self.push(cells, 0, table, reservation)?
             } else {
@@ -390,6 +392,7 @@ mod tests {
     use super::{Aggregate, SAMPLE_ROWS};
     use crate::aggregate::{AggColumn, AggKind, GroupColumn};
     use crate::cell::EvalCell;
+    use crate::control_test::take_group_openings;
     use crate::error::TraverseError;
     use crate::exec::{Caps, ExecCtx, OpId, Operator};
     use crate::frame::Frame;
@@ -604,6 +607,12 @@ mod tests {
         for sample in [1, 64, SAMPLE_ROWS] {
             assert_eq!(two(true, Some(sample)), by_key, "sample {sample}");
         }
+        take_group_openings();
+        two(true, Some(SAMPLE_ROWS));
+        // Thirty nodes have the unique key; the ten others and the null node are looked for.
+        assert_eq!(take_group_openings(), (30, 11));
+        two(false, Some(SAMPLE_ROWS));
+        assert_eq!(take_group_openings(), (0, 41));
     }
 
     #[test]

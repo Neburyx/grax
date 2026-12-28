@@ -95,7 +95,12 @@ impl SnapshotRead {
         Ok(ScannedNodes {
             read: self,
             label,
-            source: Source::Index(snapshot_label_cursor(self.lease(), label, 0, governor)?),
+            source: Source::Index(snapshot_label_cursor(
+                self.lease(),
+                label,
+                0..=u64::MAX,
+                governor,
+            )?),
             governor: governor.cloned(),
             first: 0,
             last: 0,
@@ -130,7 +135,7 @@ impl SnapshotRead {
         from: u64,
         governor: Option<&MemoryGovernor>,
     ) -> Result<Option<u64>, StorageError> {
-        let next = snapshot_label_cursor(self.lease(), label, from, governor)?.next();
+        let next = snapshot_label_cursor(self.lease(), label, from..=u64::MAX, governor)?.next();
         next.transpose()
     }
 
@@ -219,7 +224,8 @@ impl ScannedNodes<'_> {
         self.source = Source::Done;
         if let Some(from) = after.checked_add(1) {
             let governor = self.governor.as_ref();
-            let cursor = snapshot_label_cursor(self.read.lease(), self.label, from, governor)?;
+            let cursor =
+                snapshot_label_cursor(self.read.lease(), self.label, from..=u64::MAX, governor)?;
             self.source = Source::Index(cursor);
         }
         Ok(())

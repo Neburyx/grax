@@ -76,7 +76,7 @@ test('the rail opens the drawer of Schema, by its name, and nothing is read', as
   expect(await reads()).toBe(1);
 });
 
-test('writes a chosen name at the cursor, and runs nothing', async ({ page, app }) => {
+test('writes a chosen property key at the cursor, and runs nothing', async ({ page, app }) => {
   await shown(
     page,
     document({ labels: ['Person'], relationship_types: ['KNOWS'], property_keys: ['age'] }),
@@ -84,32 +84,64 @@ test('writes a chosen name at the cursor, and runs nothing', async ({ page, app 
   await expect(named(page, 'Labels')).toHaveText(['Person']);
   await expect(named(page, 'Relationship types')).toHaveText(['KNOWS']);
   await expect(named(page, 'Property keys')).toHaveText(['age']);
-  await write(page, 'MATCH (n:) RETURN n');
-  // Behind the colon.
-  for (let back = 0; back < ') RETURN n'.length; back++) await page.keyboard.press('ArrowLeft');
-  const person = named(page, 'Labels').first();
-  const written = 'MATCH (n:Person) RETURN n';
+  await write(page, 'RETURN n.');
+  const age = drawer(page).getByRole('button', { name: 'Write age at the cursor' });
+  await expect(age).toHaveAttribute('title', 'Write age at the cursor');
+  await age.click();
+  await expect(editor(page)).toBeFocused();
+  await expect.poll(() => lines(page)).toBe('RETURN n.age');
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect.poll(() => lines(page)).toBe('RETURN n.');
+  expect(app.sent).toHaveLength(0);
+});
+
+test('puts a query for a chosen label or type in place of the text, and runs nothing', async ({
+  page,
+  app,
+}) => {
+  await shown(page, document({ labels: ['Person'], relationship_types: ['KNOWS'] }));
+  await write(page, 'draft');
   const undone = async () => {
     await page.keyboard.press('ControlOrMeta+z');
-    await expect.poll(() => lines(page)).toBe('MATCH (n:) RETURN n');
+    await expect.poll(() => lines(page)).toBe('draft');
   };
+  for (const [name, query] of [
+    ['Person', 'MATCH (n:Person) RETURN n LIMIT 25'],
+    ['KNOWS', 'MATCH (a)-[r:KNOWS]->(b) RETURN a, r, b LIMIT 25'],
+  ] as const) {
+    const chip = drawer(page).getByRole('button', { name: `Write a query for ${name}` });
+    await expect(chip).toHaveAttribute('title', `Write a query for ${name}`);
+    await chip.click();
+    await expect(editor(page)).toBeFocused();
+    await expect.poll(() => lines(page)).toBe(query);
+    // The cursor is at the end.
+    await page.keyboard.type(';');
+    await expect.poll(() => lines(page)).toBe(`${query};`);
+    await page.keyboard.press('ControlOrMeta+z');
+    await expect.poll(() => lines(page)).toBe(query);
+    await undone();
 
-  await person.click();
-  await expect(editor(page)).toBeFocused();
-  await expect.poll(() => lines(page)).toBe(written);
-  await undone();
-
-  await person.focus();
-  await page.keyboard.press('Enter');
-  await expect(editor(page)).toBeFocused();
-  await expect.poll(() => lines(page)).toBe(written);
-  await undone();
-
-  await person.dblclick();
-  await expect(editor(page)).toBeFocused();
-  await expect.poll(() => lines(page)).toBe(written);
-  await undone();
+    // Held or pressed twice, it is written once: one undo gives the text back.
+    await chip.focus();
+    for (let again = 0; again < 3; again++) await page.keyboard.down('Enter');
+    await page.keyboard.up('Enter');
+    await expect.poll(() => lines(page)).toBe(query);
+    await undone();
+    await chip.dblclick();
+    await expect(editor(page)).toBeFocused();
+    await expect.poll(() => lines(page)).toBe(query);
+    await undone();
+  }
   expect(app.sent).toHaveLength(0);
+});
+
+test('shuts a drawer that lies over the page once it has written', async ({ page, app: _ }) => {
+  await page.setViewportSize({ width: 800, height: 700 });
+  await shown(page, document({ labels: ['Person'] }));
+  await drawer(page).getByRole('button', { name: 'Write a query for Person' }).click();
+  await expect(drawer(page)).toHaveCount(0);
+  await expect(editor(page)).toBeFocused();
+  await expect.poll(() => lines(page)).toBe('MATCH (n:Person) RETURN n LIMIT 25');
 });
 
 test('shows what Refresh reads, and nothing of what was there', async ({ page, app: _ }) => {
@@ -140,7 +172,9 @@ test('reads again by itself after a write, from the database', async ({ page, ap
       while ((await next.count()) && (await next.getAttribute('aria-disabled')) === 'false') {
         await next.click();
       }
-      await expect(list(page, kind).getByRole('button', { name, exact: true })).toBeVisible({
+      const says =
+        kind === 'Property keys' ? `Write ${name} at the cursor` : `Write a query for ${name}`;
+      await expect(list(page, kind).getByRole('button', { name: says, exact: true })).toBeVisible({
         timeout: 1_000,
       });
     }).toPass();
@@ -153,22 +187,32 @@ test('draws a hostile name as text, and a long one cut but written whole', async
 }) => {
   const hostile = '<img src=x onerror=alert(1)>\u202e';
   const long = 'L'.repeat(1_000);
-  await shown(page, document({ labels: [hostile, long, '  ', 'two words', '1st'] }));
+  // Nothing quotes a name, so one with a quote, a backtick or a control has no button.
+  const odd = ["a'b", 'a"b', 'a`b', 'a\u0001b'];
+  await shown(page, document({ labels: [hostile, long, '  ', 'two words', '1st', ...odd] }));
   const items = list(page, 'Labels').getByRole('listitem');
   const no = 'cannot be written in a statement';
   await expect(items).toHaveText([
     `<img src=x onerror=alert(1)>\\u202E ${no}`,
-    `${'L'.repeat(200)}… 800 more characters`,
+    `${'L'.repeat(24)}…${'L'.repeat(24)}`,
     `blank name    ${no}`,
     `two words ${no}`,
     `1st ${no}`,
+    `a'b ${no}`,
+    `a"b ${no}`,
+    `a\`b ${no}`,
+    `a\\u0001b ${no}`,
   ]);
-  await expect(drawer(page).locator('bdi .escaped')).toHaveText('\\u202E');
+  await expect(drawer(page).locator('bdi .escaped')).toHaveText(['\\u202E', '\\u0001']);
   await expect(drawer(page).locator('img')).toHaveCount(0);
   // The long one alone can be written.
   await expect(named(page, 'Labels')).toHaveCount(1);
+  // Spoken and hovered, more of it than is drawn.
+  const says = `Write a query for ${'L'.repeat(100)}…${'L'.repeat(99)}`;
+  await expect(named(page, 'Labels')).toHaveAttribute('title', says);
+  await expect(named(page, 'Labels')).toHaveAttribute('aria-label', says);
   await named(page, 'Labels').click();
-  await expect.poll(() => lines(page)).toBe(long);
+  await expect.poll(() => lines(page)).toBe(`MATCH (n:${long}) RETURN n LIMIT 25`);
 });
 
 test('draws a reserved word as a name that cannot be written', async ({ page, app: _ }) => {

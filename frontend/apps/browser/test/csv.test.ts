@@ -138,9 +138,7 @@ describe('a result as CSV', () => {
 
   it('holds the names of the columns to the same rules', async () => {
     const columns = ['=x', '-1', 'a,b', 'q"', '', 'n'];
-    expect(await read(csvBlob({ columns, rows: [] }))).toBe(
-      `${BOM}'=x,'-1,"a,b","q""",""` + ',n\r\n',
-    );
+    expect(await read(csvBlob({ columns, rows: [] }))).toBe(`${BOM}'=x,'-1,"a,b","q""","",n\r\n`);
   });
 
   it('marks and quotes the names of the columns by the same characters', async () => {

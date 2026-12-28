@@ -74,7 +74,8 @@ test('a statement past its deadline says the limit that the server had', async (
         await readable(page, [
           ['.card h2 .end', '--warn'],
           ['.card p', '--text'],
-          ['.tools button', '--text'],
+          // The last button of the row itself, not that of a dialog kept in it.
+          ['.tools button:not(dialog *)', '--text'],
         ]);
         for (const width of [1440, 800]) {
           await page.setViewportSize({ width, height: 900 });

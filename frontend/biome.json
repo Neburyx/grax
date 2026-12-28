@@ -22,7 +22,7 @@
   },
   "overrides": [
     {
-      "includes": ["packages/**", "!packages/client/**", "apps/**", "test-page/**"],
+      "includes": ["packages/**", "!packages/client/src/request.ts", "apps/**", "test-page/**"],
       "linter": {
         "rules": {
           "style": {
@@ -30,11 +30,14 @@
               "level": "error",
               "options": {
                 "deniedGlobals": {
-                  "fetch": "Only client makes requests.",
-                  "XMLHttpRequest": "Only client makes requests.",
-                  "WebSocket": "Only client makes requests.",
-                  "EventSource": "Only client makes requests.",
-                  "sendBeacon": "Only client makes requests."
+                  "fetch": "Only packages/client/src/request.ts makes requests.",
+                  "XMLHttpRequest": "Only packages/client/src/request.ts makes requests.",
+                  "WebSocket": "Only packages/client/src/request.ts makes requests.",
+                  "EventSource": "Only packages/client/src/request.ts makes requests.",
+                  "sendBeacon": "Only packages/client/src/request.ts makes requests.",
+                  "WebTransport": "Only packages/client/src/request.ts makes requests.",
+                  "fetchLater": "Only packages/client/src/request.ts makes requests.",
+                  "importScripts": "Only packages/client/src/request.ts makes requests."
                 }
               }
             }

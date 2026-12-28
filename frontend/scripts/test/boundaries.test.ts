@@ -58,10 +58,16 @@ describe('request APIs', () => {
     'navigator.sendBeacon("/");',
     'new window.XMLHttpRequest();',
     'const { fetch: get } = globalThis;',
-  ])('are refused outside client: %s', async (source) => {
+    'new self.WebTransport(url);',
+    'window.fetchLater("/");',
+    'self.importScripts("a.js");',
+  ])('are refused outside the request function of client: %s', async (source) => {
     expect(await count('packages/wire/src/a.ts', source)).toBe(1);
     expect(await count('test-page/main.ts', source)).toBe(1);
-    expect(await count('packages/client/src/a.ts', source)).toBe(0);
+    expect(await count('apps/browser/src/a.ts', source)).toBe(1);
+    expect(await count('packages/client/src/a.ts', source)).toBe(1);
+    expect(await count('packages/client/src/request.ts', source)).toBe(0);
+    expect(await count('packages/client/src/deep/request.ts', source)).toBe(1);
   });
 });
 
@@ -104,12 +110,30 @@ describe('what the check cannot read', () => {
     [wire, "new URL('//example.test/a', import.meta.url);"],
     [wire, 'new URL(path, base);'],
     [wire, 'const row = data[key]; rows[0]; const { [key]: value } = data;'],
-    [client, 'window[method];'],
+    ['packages/client/src/request.ts', 'window[method];'],
     [wire, '/// <reference path="other.d.ts" />'],
     [wire, "reader.require(':'); options.fetch(); const { WebSocket } = kinds;"],
     ['packages/wire/test/a.ts', "import 'node:fs'; new URL('../../../../x', import.meta.url);"],
   ])('is allowed in %s: %s', async (path, source) => {
     expect(await count(path, source)).toBe(0);
+  });
+});
+
+describe('the layout package', () => {
+  const from = (path: string, name: string) => count(path, `import '${name}';`);
+
+  it.each([
+    'graphology-layout-forceatlas2/worker',
+    'graphology-layout-forceatlas2/worker.js',
+    'graphology-layout-forceatlas2/webworker',
+    'graphology-layout-forceatlas2/helpers',
+  ])('keeps its own worker out of every folder: %s', async (name) => {
+    expect(await from('test-page/graph.ts', name)).toBe(1);
+    expect(await from('packages/graph-view/src/a.ts', name)).toBe(1);
+  });
+
+  it('may be imported itself', async () => {
+    expect(await from('test-page/graph.ts', 'graphology-layout-forceatlas2')).toBe(0);
   });
 });
 
@@ -149,6 +173,10 @@ describe('applications and the packages for them', () => {
   it.each([
     ['packages/language/src/a.ts', "import 'react';"],
     ['packages/language/src/a.ts', "import '@grax/client';"],
+    ['packages/graph-view/src/a.ts', "import 'react';"],
+    ['packages/graph-view/src/a.ts', "import '@grax/client';"],
+    ['packages/graph-view/src/a.ts', "import '@sigma/node-border';"],
+    [app, "import 'sigma';"],
     ['apps/other/src/a.ts', "import 'react';"],
     ['apps/browser/index.html', '<script type="module" src="/src/main.tsx"></script>'],
     ['apps/browser/index.html', '<script type="module" src="vite"></script>'],
@@ -169,8 +197,12 @@ describe('applications and the packages for them', () => {
     [language, "import '@codemirror/state'; import '@codemirror/view'; import './b.ts';"],
     ['apps/browser/index.html', '<script type="module" src="./src/main.tsx"></script>'],
     ['apps/browser/test/a.test.ts', "import 'vitest'; import 'node:fs'; import '../src/a.ts';"],
-    [client, "import '@grax/wire'; fetch; window.fetch('/query');"],
+    ['packages/client/src/request.ts', "import '@grax/wire'; fetch; window.fetch('/query');"],
     ['packages/client/test/a.test.ts', "import 'vitest'; import '@grax/wire';"],
+    [app, "import '@grax/graph-view';"],
+    ['packages/graph-view/src/a.ts', "import '@grax/wire'; import 'sigma/rendering';"],
+    ['packages/graph-view/src/a.ts', "import 'graphology'; import 'graphology-types';"],
+    ['packages/graph-view/src/a.ts', "import 'graphology-layout-forceatlas2';"],
   ])('is allowed in %s: %s', async (path, source) => {
     expect(await count(path, source)).toBe(0);
   });
@@ -262,7 +294,7 @@ describe('applications and the packages for them', () => {
     // With no application there is no file for the linter to refuse; its list is what is held.
     const { overrides } = JSON.parse(readFileSync(join(WORKSPACE, 'biome.json'), 'utf8'));
     expect(overrides.map(({ includes }: { includes: string[] }) => includes)).toEqual([
-      ['packages/**', '!packages/client/**', 'apps/**', 'test-page/**'],
+      ['packages/**', '!packages/client/src/request.ts', 'apps/**', 'test-page/**'],
     ]);
   });
 });

@@ -186,7 +186,8 @@ test('clears what is stored and the history, once it is confirmed', async ({ pag
   await expect(cancel(page)).toBeFocused();
   await expect(dialog(page).locator('p')).toHaveText([
     'This deletes 2 saved statements and this page’s history. It cannot be undone. The database is not touched.',
-    'Everything stored for this address and port goes, the theme and Read-only choices of this tab included. Results, parameters and the editor stay, and the theme and Read-only stay as they are until this page is reloaded: then the theme follows the system and Read-only is off.',
+    'The colours, sizes and texts chosen for labels and types go too.',
+    'Results, parameters and the editor stay, and the theme and Read-only stay as they are until this page is reloaded: then the theme follows the system and Read-only is off.',
     'Other open tabs keep their history and results until they are closed.',
   ]);
   await cancel(page).click();
@@ -371,7 +372,7 @@ for (const scheme of ['light', 'dark'] as const) {
     await button(page, 'Saved').click();
     await opener(page).click();
     // In the dialog's own colour, not the drawer's quieter one.
-    await readable(page, [['dialog[open] > div > p', '--text']]);
+    await readable(page, [['dialog[open] > div > p:first-child', '--text']]);
     await confirm(page).click();
     await readable(page, [['.clear-data > p', '--text-2']]);
   });

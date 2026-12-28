@@ -108,7 +108,6 @@ test('a result is pinned and released by its button, which keeps the focus', asy
   await page.keyboard.press('Enter');
   await expect(unpin(page, 1)).toBeFocused();
   await expect(unpin(page, 1)).toBeInViewport();
-  await expect(unpin(page, 1)).toHaveText('Unpin');
   expect(await order(page)).toEqual([1, 3, 2]);
   const accent = await token(page, '--accent');
   await expect(card(page, 1)).toHaveCSS('border-top-color', accent);
@@ -173,7 +172,7 @@ test('a refused pin that is pressed again takes neither the focus nor the feed l
   page,
   app: { between },
 }) => {
-  await page.setViewportSize({ width: 1440, height: 450 });
+  await page.setViewportSize({ width: 1440, height: 400 });
   await write(page, 'RETURN 1');
   await send(page, 1);
   between.set('hold');
@@ -214,10 +213,11 @@ test('with a pin, what was removed stays in sight and the new card is not under 
     await expect(removed).toHaveText(
       'The oldest result that is not pinned was removed. This page keeps 10, and the pinned ones.',
     );
-    await expect(removed).toBeInViewport({ ratio: 1 });
+    // The line that is seen: what is round it may go past the edge of a narrow feed.
+    await expect(removed.locator('span')).toBeInViewport({ ratio: 1 });
     for (const colorScheme of ['light', 'dark'] as const) {
       await page.emulateMedia({ colorScheme });
-      await readable(page, [['.removed', '--text-2']]);
+      await readable(page, [['.removed span', '--text']]);
     }
     await expect(card(page, result)).toBeInViewport();
     const notice = await removed.boundingBox();

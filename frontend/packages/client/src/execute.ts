@@ -19,6 +19,7 @@ import {
   type Outcome,
   type ToWorker,
 } from './protocol.ts';
+import { request } from './request.ts';
 
 /** The longest answer in one line; its newline counts. */
 export const MAX_ANSWER = 10 << 20;
@@ -275,12 +276,10 @@ export async function execute(
       dropAt = performance.now() + deadlineMs + DROP_MARGIN;
       dropTimer = arm(dropAt, deadlineMs + DROP_MARGIN);
     }
-    const response = await fetch('/query', {
+    const response = await request('/query', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
       body,
-      cache: 'no-store',
-      redirect: 'error',
       signal: AbortSignal.any([signal, statement.signal]),
     });
     check();

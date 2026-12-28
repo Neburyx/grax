@@ -1,14 +1,30 @@
 /* The rules of the download of a result. */
+dialog .partial {
+  padding: 10px 14px;
+  border-left: 4px solid var(--warn-line);
+  background: var(--warn-bg);
+}
+
+.partial strong {
+  display: block;
+  color: var(--warn);
+}
+
 .formats {
-  margin: 10px 0;
+  min-width: 0;
+  margin: 6px 0 0;
   padding: 0;
   border: 0;
 }
 
+/* Heard, not seen. */
 .formats legend {
-  padding: 0;
-  margin-bottom: 6px;
-  font-weight: 600;
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .choice {
@@ -49,11 +65,7 @@
   font-size: 12px;
 }
 
-.making {
+dialog .making {
   margin: 0;
   color: var(--text-2);
-}
-
-.making:not(:empty) {
-  margin-bottom: 8px;
 }

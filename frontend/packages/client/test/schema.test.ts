@@ -91,7 +91,15 @@ describe('the read of the schema', () => {
     const calls = answers(FIXTURE);
     await readSchema();
     expect(calls).toStrictEqual([
-      ['/schema', { cache: 'no-store', redirect: 'error', signal: expect.any(AbortSignal) }],
+      [
+        '/schema',
+        {
+          cache: 'no-store',
+          redirect: 'error',
+          credentials: 'omit',
+          signal: expect.any(AbortSignal),
+        },
+      ],
     ]);
   });
 

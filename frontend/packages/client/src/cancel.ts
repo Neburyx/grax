@@ -6,6 +6,7 @@ import {
   WireError,
 } from '@grax/wire';
 import type { Released } from './protocol.ts';
+import { request } from './request.ts';
 
 /** The most bytes read of the answer. */
 export const MAX_CANCEL_ANSWER = 1 << 16;
@@ -42,12 +43,10 @@ export async function cancel(
   signal: AbortSignal,
 ): Promise<Released['cancel']> {
   try {
-    const response = await fetch('/query/cancel', {
+    const response = await request('/query/cancel', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: encodeCancelRequest(queryHandle),
-      cache: 'no-store',
-      redirect: 'error',
       signal,
     });
     const text = response.body ? await textWithin(response.body) : undefined;

@@ -17,6 +17,16 @@ export default defineConfig({
   // The database server's own default address.
   plugins: [record.main, devProxy('http://127.0.0.1:8080')],
   worker: { format: 'es', plugins: record.worker },
+  // The drawing loads these only when it first draws. Found that late, they make the development
+  // server reload the page, and the statement is lost.
+  optimizeDeps: {
+    include: [
+      '@grax/graph-view > sigma',
+      '@grax/graph-view > sigma/rendering',
+      '@grax/graph-view > graphology',
+      '@grax/graph-view > graphology-layout-forceatlas2',
+    ],
+  },
   build: {
     outDir: APP,
     emptyOutDir: false,

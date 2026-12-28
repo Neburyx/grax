@@ -368,6 +368,27 @@ const BODIES: Record<ResponseBody['kind'], [body: object, mark: string, said: st
   ],
 };
 
+describe('a failed run with a part of its plan', () => {
+  const PARTIAL = 'The plan shows what was measured up to then.';
+  const refused = (code: ErrorCode, partialPlan: object | null) =>
+    end({ kind: 'refused', error: { code, message: 'No.', partialPlan } });
+
+  it.each<[ErrorCode, string, string, string[]]>([
+    ['RESOURCE_LIMIT', 'Outcome unknown', 'No. (RESOURCE_LIMIT)', [UNKNOWN]],
+    // At the commit, after which the change may be there.
+    ['IO_ERROR', 'Outcome unknown', 'No. (IO_ERROR)', [UNKNOWN]],
+    ['CANCELLED', 'Stopped', CANCELLED, [UNCHANGED]],
+    ['DEADLINE_EXCEEDED', 'Time limit reached', ASKED, [UNCHANGED, SUGGESTS]],
+  ])('says of %s the error, what the plan holds and no outcome of its own', (...row) => {
+    const [code, mark, first, after] = row;
+    expect(of(refused(code, { segments: [] }), AUTO)).toMatchObject({
+      mark,
+      said: [first, PARTIAL, ...after],
+    });
+    expect(of(refused(code, null), AUTO).said).toEqual([first, ...after]);
+  });
+});
+
 describe('the words for every end', () => {
   it('for a profile sent read-only, which changed nothing', () => {
     expect(words(response(plan({})), READ, 0).said).toEqual([

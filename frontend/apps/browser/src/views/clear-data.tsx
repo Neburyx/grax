@@ -1,5 +1,6 @@
 import { type KeyboardEvent, useState, useSyncExternalStore } from 'react';
 import { clear as clearHistory } from '../state/history.ts';
+import { clearStyles } from '../state/label-colours.ts';
 import { clear as clearSaved, get, type Saved, subscribe } from '../state/saved.ts';
 import { choose, current } from '../state/theme.ts';
 import { Dialog } from './dialog.tsx';
@@ -26,6 +27,7 @@ export function clearLocalData(): string {
   }
   // Tells this tab's drawer, which hears no `storage` event of its own writes.
   if (!clearSaved()) done = false;
+  if (!clearStyles()) done = false;
   return done ? CLEARED : NOT_CLEARED;
 }
 
@@ -75,11 +77,10 @@ export function ClearData() {
         said={
           <>
             <p>{deleted(stored)} It cannot be undone. The database is not touched.</p>
-            <p>
-              Everything stored for this address and port goes, the theme and Read-only choices of
-              this tab included. Results, parameters and the editor stay, and the theme and
-              Read-only stay as they are until this page is reloaded: then the theme follows the
-              system and Read-only is off.
+            <p>The colours, sizes and texts chosen for labels and types go too.</p>
+            <p className="clear-data-note">
+              Results, parameters and the editor stay, and the theme and Read-only stay as they are
+              until this page is reloaded: then the theme follows the system and Read-only is off.
             </p>
             <p>Other open tabs keep their history and results until they are closed.</p>
           </>
@@ -92,6 +93,7 @@ export function ClearData() {
           </button>
           <button
             type="button"
+            className="danger"
             {...once(() => {
               setSaid(clearLocalData());
               close();

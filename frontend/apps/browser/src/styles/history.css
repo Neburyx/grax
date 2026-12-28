@@ -1,7 +1,9 @@
 /* The rules of the History drawer. */
-.history p {
-  margin: 8px 0;
+.history [role="status"] p {
+  margin: 0;
+  padding: 4px 14px 8px;
   color: var(--text-2);
+  font-size: 12px;
 }
 
 .history ul {
@@ -11,34 +13,54 @@
 }
 
 .history li {
-  margin-top: 6px;
+  border-bottom: 1px solid var(--line);
 }
 
-.history button {
+.history li button {
+  display: block;
   width: 100%;
   height: auto;
-  padding: 6px 8px;
+  padding: 9px 14px;
+  border: 0;
+  border-radius: 0;
+  background: none;
   text-align: left;
 }
 
-.history button:hover {
+.history li button:hover {
   background: var(--hover);
 }
 
+.history li button:focus-visible {
+  outline-offset: -2px;
+}
+
+/* The end at the left, the time at the right. */
+.history-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2px 8px;
+}
+
+/* The end's name. */
+.history .end {
+  font-weight: 600;
+}
+
 .history time {
-  float: right;
   color: var(--text-2);
 }
 
-/* Three lines of it at most. Its line breaks take no height here; the text itself is as it was. */
+/* One line, cut. Its line breaks take no height here; the text itself is as it was. */
 .history-statement {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;
+  display: block;
   overflow: hidden;
-  margin-top: 4px;
+  margin-top: 3px;
   font: 12px / 1.45 var(--mono);
-  white-space: normal;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .history .more {

@@ -1,6 +1,7 @@
 import { type RefObject, useEffect, useState } from 'react';
 import { type SaveResult, save, subscribe } from '../state/saved.ts';
 import { Dialog } from './dialog.tsx';
+import { Icon } from './icon.tsx';
 
 const UNNAMED = 'Untitled';
 
@@ -60,6 +61,7 @@ export function Save({ text, edited }: Props) {
     <>
       <button
         type="button"
+        className="btn plain"
         aria-label="Save statement"
         onClick={({ detail }) => {
           if (detail > 1) return;
@@ -75,6 +77,7 @@ export function Save({ text, edited }: Props) {
           if (event.repeat && event.key === 'Enter') event.preventDefault();
         }}
       >
+        <Icon name="saved" />
         Save
       </button>
       <p className="save-said" role="status">

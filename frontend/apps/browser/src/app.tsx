@@ -1,4 +1,5 @@
 import {
+  type ComponentType,
   type MouseEvent,
   memo,
   useCallback,
@@ -12,41 +13,42 @@ import {
 import { Editor, type EditorHandle } from './editor.tsx';
 import { PRODUCT } from './name.ts';
 import { type Controller, press } from './state/controller.ts';
-import { get as rowsNow, subscribe as onRows, read, type Row } from './state/params.ts';
-import { get as schemaNow, subscribe as onSchema } from './state/schema.ts';
+import type { Prefix } from './state/explain.ts';
+import { subscribe as onRows, type Row, read, get as rowsNow } from './state/params.ts';
+import { subscribe as onSchema, get as schemaNow } from './state/schema.ts';
+import { Admin, type AdminPage } from './views/admin.tsx';
 import { Card } from './views/card.tsx';
 import { ConfirmProfile } from './views/confirm.tsx';
+import { DbColoured } from './views/db-text.tsx';
 import { DownloadDialog } from './views/download.tsx';
 import { Drawer } from './views/drawer.tsx';
+import { resume as resumeDrawings } from './views/graph-live.ts';
+import { stopLayout } from './views/graph-view.tsx';
 import { HistoryPanel } from './views/history-panel.tsx';
+import { Icon, type IconName } from './views/icon.tsx';
 import { SavedPanel } from './views/saved-panel.tsx';
 import { SchemaPanel } from './views/schema-panel.tsx';
 import { Stale } from './views/stale.tsx';
 import { ThemeButton } from './views/theme-button.tsx';
 
+/** The maker's mark at the head of the rail: a file of the page's own. */
+const MARK = new URL('./assets/neburyx-icon.svg', import.meta.url).href;
+
 /** What the empty page offers: each reads, and needs nothing that a database may not hold. */
 const STARTS = [
-  'MATCH (n) RETURN n LIMIT 25',
-  'MATCH (a)-[r]->(b) RETURN a, r, b LIMIT 25',
-  'MATCH (n) RETURN count(*)',
+  { title: 'List some nodes', statement: 'MATCH (n) RETURN n LIMIT 25' },
+  { title: 'See part of the graph', statement: 'MATCH (a)-[r]->(b) RETURN a, r, b LIMIT 25' },
+  { title: 'Count the nodes', statement: 'MATCH (n) RETURN count(*)' },
 ];
 
 /**
- * The drawers of the rail, each with its button's picture, as strokes of the text's colour. A panel
- * is drawn again for what it reads itself, not at each frame of a run.
+ * The drawers of the rail, each with its button's picture. A panel is drawn again for what it reads
+ * itself, not at each frame of a run.
  */
-const PANELS = [
-  {
-    title: 'Schema',
-    Panel: memo(SchemaPanel),
-    icon: 'M6 2h4v4H6zM2 10h4v4H2zM10 10h4v4h-4zM8 6v2M4 10V8h8v2',
-  },
-  {
-    title: 'History',
-    Panel: memo(HistoryPanel),
-    icon: 'M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2M8 5v3l2 2',
-  },
-  { title: 'Saved', Panel: memo(SavedPanel), icon: 'M4 2h8v12l-4-3-4 3z' },
+const PANELS: { title: string; Panel: ComponentType<EditorHandle>; icon: IconName }[] = [
+  { title: 'Schema', Panel: memo(SchemaPanel), icon: 'schema' },
+  { title: 'Saved', Panel: memo(SavedPanel), icon: 'saved' },
+  { title: 'History', Panel: memo(HistoryPanel), icon: 'history' },
 ];
 
 /**
@@ -81,6 +83,9 @@ export function App({ controller }: { controller: Controller }) {
   /** The title of the open drawer. None is open at load. */
   const [panel, setPanel] = useState<string>();
   const open = PANELS.find(({ title }) => title === panel);
+  /** Whether the admin pages are over the console, which stays as it is; and which of them. */
+  const [admin, setAdmin] = useState(false);
+  const [adminPage, setAdminPage] = useState<AdminPage>('overview');
   const closeDrawer = () => {
     document.getElementById(`rail-${panel}`)?.focus();
     setPanel(undefined);
@@ -101,8 +106,8 @@ export function App({ controller }: { controller: Controller }) {
   const schema = useSyncExternalStore(onSchema, schemaNow, schemaNow);
   // Stable: the editor is made again, and its text lost, when this changes.
   const ask = useCallback(
-    (statement: string) => {
-      const pressed = press(controller, statement, read);
+    (statement: string, prefix?: Prefix) => {
+      const pressed = press(controller, statement, read, prefix);
       setLast({ said: pressed.problem ?? '', rows: rowsNow() });
       if (pressed.asked) setAsked(pressed.asked);
     },
@@ -162,8 +167,15 @@ export function App({ controller }: { controller: Controller }) {
   useLayoutEffect(() => {
     if (newest <= seen.current) return;
     seen.current = newest;
+    // A drawing's layout does not go on beside a new run.
+    stopLayout();
     if (feed.current) bring(feed.current, at);
   }, [newest, at]);
+  /** The newest result, once its run has ended: what it stopped is drawn then. */
+  const over = shown.entries[at]?.end ? newest : 0;
+  useEffect(() => {
+    if (over) resumeDrawings();
+  }, [over]);
   const answer = (statement: string | undefined) => {
     setAsked(undefined);
     if (statement !== undefined) asked?.run();
@@ -172,7 +184,7 @@ export function App({ controller }: { controller: Controller }) {
     <div className="shell">
       <nav className="rail" aria-label="Main">
         <div className="rail-top">
-          <span className="brand">{PRODUCT}</span>
+          <img className="brand" src={MARK} alt={PRODUCT} width="28" height="28" />
           {PANELS.map(({ title, icon }) => (
             <button
               key={title}
@@ -182,28 +194,50 @@ export function App({ controller }: { controller: Controller }) {
               aria-controls={title === panel ? 'drawer' : undefined}
               // Neither the second click of a pair nor a held key shuts what was just opened.
               onClick={({ detail }) => {
-                if (detail <= 1) setPanel(title === panel ? undefined : title);
+                if (detail > 1) return;
+                setAdmin(false);
+                setPanel(title === panel ? undefined : title);
               }}
               onKeyDown={(event) => {
                 if (event.repeat && event.key === 'Enter') event.preventDefault();
               }}
             >
-              <svg viewBox="0 0 16 16" aria-hidden="true">
-                <path d={icon} />
-              </svg>
+              <Icon name={icon} />
               {title}
             </button>
           ))}
         </div>
-        <ThemeButton />
+        <div className="rail-foot">
+          <button
+            type="button"
+            aria-current={admin ? 'page' : undefined}
+            onClick={() => {
+              // Its navigation takes the drawer's place.
+              setPanel(undefined);
+              setAdmin(true);
+            }}
+          >
+            <Icon name="admin" />
+            Admin
+          </button>
+          <ThemeButton />
+        </div>
       </nav>
       {open && (
         <Drawer title={open.title} onClose={closeDrawer}>
           <open.Panel {...fromDrawer} />
         </Drawer>
       )}
-      <main ref={main} onFocus={uncover} onMouseDownCapture={rest} onClickCapture={rest}>
-        {shown.stale && <Stale />}
+      <main
+        ref={main}
+        className={admin ? 'away' : undefined}
+        inert={admin}
+        onFocus={uncover}
+        onMouseDownCapture={rest}
+        onClickCapture={rest}
+      >
+        {/* Said once: by the admin page while that is what is seen. */}
+        {shown.stale && !admin && <Stale />}
         <section className="top" aria-label="Editor">
           <Editor
             onReady={mark}
@@ -228,18 +262,20 @@ export function App({ controller }: { controller: Controller }) {
           </p>
         </section>
         <section ref={feed} className="feed" aria-label="Results">
+          {/* The band is inside, so that there is none while nothing is said. */}
           <p className="removed" role="status">
-            {shown.removed}
+            {shown.removed && <span>{shown.removed}</span>}
           </p>
           {shown.entries.length === 0 && (
             <div className="empty">
               <h1>No results yet</h1>
-              <p>Write a statement above and press Run. Or start from one of these:</p>
+              <p>Write a statement and run it, or start from one of these.</p>
               <ul>
-                {STARTS.map((statement) => (
+                {STARTS.map(({ title, statement }) => (
                   <li key={statement}>
                     <button
                       type="button"
+                      className="start"
                       // As "Put in editor" does: the second of a pair is not another step to undo.
                       onMouseDown={(event) => {
                         if (event.detail > 1) event.preventDefault();
@@ -248,7 +284,10 @@ export function App({ controller }: { controller: Controller }) {
                         if (detail <= 1) put(statement);
                       }}
                     >
-                      {statement}
+                      <b>{title}</b>
+                      <span className="example">
+                        <DbColoured text={statement} />
+                      </span>
                     </button>
                   </li>
                 ))}
@@ -269,6 +308,7 @@ export function App({ controller }: { controller: Controller }) {
           ))}
         </section>
       </main>
+      {admin && <Admin page={adminPage} onPage={setAdminPage} stale={shown.stale} />}
       {/* Outside the cards: a dialog opened from one stays when that result is let go. */}
       <DownloadDialog />
       <ConfirmProfile asked={asked} answer={answer} />

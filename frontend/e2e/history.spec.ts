@@ -4,9 +4,7 @@ import { test } from './app-page.ts';
 import { copied, editor, lines, paste, readable } from './editor-page.ts';
 
 const NONE = 'Nothing listed. Statements you run from now on are listed here.';
-const HINT = 'Choose a statement to put it in the editor. It is not run.';
-const KEPT =
-  'Kept until this page is reloaded or closed. Parameter values and results are not kept.';
+const KEPT = 'Kept until this page is reloaded or closed. Parameter values are not kept.';
 const DROPPED =
   'The oldest statements have been removed: history holds at most 200 statements and 1 MiB of text.';
 const UNLISTED = 'A statement larger than 1 MiB was not listed.';
@@ -44,7 +42,7 @@ test('lists what was run while it was shut, the newest first', async ({ page, ap
   await page.clock.setFixedTime(new Date(2026, 0, 2, 14, 32));
   await run(page, 'RETURN', 'Failed');
   await opener(page).click();
-  await expect(drawer(page).locator('p')).toHaveText([HINT, KEPT]);
+  await expect(drawer(page).locator('p')).toHaveText([KEPT]);
   await expect(listed(page)).toHaveText(['Failed 14:32 RETURN', 'Complete 00:05 RETURN 1']);
   // Close, then the entries from the newest.
   await page.keyboard.press('Tab');
@@ -144,6 +142,109 @@ test('puts a chosen statement in the editor, and runs nothing', async ({ page, a
   await expect(page.getByRole('article')).toHaveCount(2);
 });
 
+/** The cursor at the very end of the text, where Down may come forward. */
+const up = (page: Page) => page.keyboard.press('ArrowUp');
+const down = (page: Page) => page.keyboard.press('ArrowDown');
+
+test('the arrows go through what was run, give the draft back and send nothing', async ({
+  page,
+  app,
+}) => {
+  await run(page, 'RETURN 1');
+  await run(page, 'RETURN 2\nAS two');
+  await write(page, 'draft');
+  const said = page.locator('.cm-announced');
+
+  await up(page);
+  await expect.poll(() => lines(page)).toBe('RETURN 2\nAS two');
+  await expect(said).toContainText('2 of 2');
+  await up(page);
+  await expect.poll(() => lines(page)).toBe('RETURN 1');
+  await down(page);
+  await expect.poll(() => lines(page)).toBe('RETURN 2\nAS two');
+  await down(page);
+  await expect.poll(() => lines(page)).toBe('draft');
+  // The cursor is back where it was.
+  await page.keyboard.type('!');
+  await expect.poll(() => lines(page)).toBe('draft!');
+
+  await up(page);
+  await expect.poll(() => lines(page)).toBe('RETURN 2\nAS two');
+  await up(page);
+  await expect.poll(() => lines(page)).toBe('RETURN 1');
+  // One undo gives back the draft, however far the walk went, and ends it.
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect.poll(() => lines(page)).toBe('draft!');
+  await down(page);
+  await expect.poll(() => lines(page)).toBe('draft!');
+
+  // With Shift the arrow selects, as ever.
+  await page.keyboard.press('Shift+ArrowUp');
+  await page.keyboard.type('x');
+  await expect.poll(() => lines(page)).toBe('x');
+
+  // A statement chosen in History starts the walk anew from the newest.
+  await up(page);
+  await opener(page).click();
+  await listed(page).last().click();
+  await expect.poll(() => lines(page)).toBe('RETURN 1');
+  await up(page);
+  await expect.poll(() => lines(page)).toBe('RETURN 2\nAS two');
+
+  // Tab still leaves.
+  await page.keyboard.press('Tab');
+  await expect(editor(page)).not.toBeFocused();
+  expect(app.sent).toHaveLength(2);
+});
+
+test('the arrows are the list of completions’ while it is open', async ({ page, app: _ }) => {
+  await run(page, 'RETURN 1');
+  await page.route('**/schema', (route) =>
+    route.fulfill({
+      contentType: 'application/json',
+      body: JSON.stringify({
+        format_version: 3,
+        labels: ['City', 'Person'],
+        relationship_types: [],
+        property_keys: [],
+      }),
+    }),
+  );
+  await page.getByRole('button', { name: 'Schema', exact: true }).click();
+  await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Write a query for City' })).toBeVisible();
+  await page.getByRole('button', { name: 'Close Schema' }).click();
+
+  await editor(page).click();
+  await page.keyboard.press('ControlOrMeta+a');
+  await page.keyboard.type('MATCH (n:');
+  const options = page.getByRole('listbox', { name: 'Completions' }).getByRole('option');
+  await expect(options).toHaveText(['City', 'Person']);
+  // The library takes no key for a moment after the list opens, and an arrow pressed in it moves
+  // the cursor and shuts the list. Only a time passed ends that, as in the completion's own spec.
+  await page.waitForTimeout(150);
+  await down(page);
+  await expect(options.nth(1)).toHaveAttribute('aria-selected', 'true');
+  await up(page);
+  await expect(options.first()).toHaveAttribute('aria-selected', 'true');
+  expect(await lines(page)).toBe('MATCH (n:');
+  await page.keyboard.press('Escape');
+  await expect(options).toHaveCount(0);
+  await up(page);
+  await expect.poll(() => lines(page)).toBe('RETURN 1');
+});
+
+test('the arrows leave a text that is being composed alone', async ({ page, app: _ }) => {
+  await run(page, 'RETURN 1');
+  await write(page, 'draft ');
+  const input = await page.context().newCDPSession(page);
+  await input.send('Input.imeSetComposition', { text: 'ka', selectionStart: 2, selectionEnd: 2 });
+  await up(page);
+  await expect.poll(() => lines(page)).toBe('draft ka');
+  await input.send('Input.insertText', { text: 'か' });
+  await expect.poll(() => lines(page)).toBe('draft か');
+});
+
 test('draws a hostile statement as text', async ({ page, app: _ }) => {
   await run(page, "RETURN '<img src=x onerror=alert(1)>\u202e'");
   await opener(page).click();
@@ -160,16 +261,16 @@ test('bounds what it draws of a long statement, and gives all of it', async ({ p
   const text = listed(page).locator('.history-statement');
   const more = listed(page).locator('.more');
   await expect(more).toHaveText(`… ${statement.length - 200} more characters`);
-  // No more than three lines of it, and what is said of the rest is under them, not cut off.
+  // One line, cut, and what is said of the rest is under it, not cut off.
   const box = await text.evaluate((element) => ({
     height: element.clientHeight,
-    whole: element.scrollHeight,
+    hidden: element.scrollWidth - element.clientWidth,
     line: Number.parseFloat(getComputedStyle(element).lineHeight),
     bottom: element.getBoundingClientRect().bottom,
   }));
-  expect(box.height).toBeLessThanOrEqual(3 * box.line + 1);
-  expect(box.whole).toBeGreaterThan(box.height);
-  // The line breaks take none of the three lines: the string is in sight, not a hundred lines down.
+  expect(box.height).toBeLessThanOrEqual(box.line + 1);
+  expect(box.hidden).toBeGreaterThan(0);
+  // The line breaks take no line of their own: the string is in sight, not a hundred lines down.
   const string = await text.locator('bdi').evaluate((element) => element.getClientRects()[0]?.top);
   expect(string).toBeLessThan(box.bottom - 1);
   await expect(more).toBeInViewport({ ratio: 1 });

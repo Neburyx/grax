@@ -1,7 +1,8 @@
 /** The controls of a statement's parameters: a button, and the rows it opens. */
-import { memo, useRef, useState, useSyncExternalStore } from 'react';
+import { memo, type ReactNode, useRef, useState, useSyncExternalStore } from 'react';
 import { PARAM_TYPES, type ParamType } from '../format/params.ts';
 import { add, change, get, getFault, type Row, remove, subscribe } from '../state/params.ts';
+import { Icon, IconButton } from './icon.tsx';
 
 /** The types whose values are written over as many lines as they take. */
 const OF_LINES: readonly ParamType[] = ['string', 'list', 'map'];
@@ -70,18 +71,25 @@ export const Value = memo(function Value({ row, at, invalid }: ValueProps) {
   const saidBy = said === undefined ? undefined : `params-said-${row.id}`;
   return (
     <>
-      {/* From two lines to six, and past that it scrolls. */}
-      <textarea
-        {...typed}
-        rows={Math.max(2, row.value.split('\n', 6).length)}
-        aria-describedby={saidBy}
-      />
-      {saidBy && <small id={saidBy}>{said}</small>}
+      {/* From one line to six, and past that it scrolls. */}
+      <textarea {...typed} rows={row.value.split('\n', 6).length} aria-describedby={saidBy} />
+      {/* Always its field's description; seen once there is a line break, when it matters. */}
+      {saidBy && (
+        <small id={saidBy} className={row.value.includes('\n') ? undefined : 'unseen'}>
+          {said}
+        </small>
+      )}
     </>
   );
 });
 
-export function Params() {
+interface Props {
+  /** What stands before the button, and after it, in the group at the right. */
+  before?: ReactNode;
+  children?: ReactNode;
+}
+
+export function Params({ before, children }: Props) {
   const rows = useSyncExternalStore(subscribe, get, get);
   const fault = useSyncExternalStore(subscribe, getFault, getFault);
   const [open, setOpen] = useState(false);
@@ -90,28 +98,37 @@ export function Params() {
   const adder = useRef<HTMLButtonElement>(null);
   return (
     <>
-      <button
-        type="button"
-        aria-expanded={open}
-        aria-controls={open ? 'params' : undefined}
-        // Neither the second click of a pair nor a held key shuts what was just opened.
-        onClick={({ detail }) => {
-          if (detail <= 1) setOpen(!open);
-        }}
-        onKeyDown={(event) => {
-          if (event.repeat && event.key === 'Enter') event.preventDefault();
-        }}
-      >
-        {/* The number says that there are some, also while they are shut. */}
-        Parameters{rows.length > 0 && ` ${rows.length}`}
-      </button>
+      {/* Together, so that in a narrow window they go to a next line as one. */}
+      <div className="tools-end">
+        {before}
+        <button
+          type="button"
+          className="btn plain"
+          aria-expanded={open}
+          aria-controls={open ? 'params' : undefined}
+          // Neither the second click of a pair nor a held key shuts what was just opened.
+          onClick={({ detail }) => {
+            if (detail <= 1) setOpen(!open);
+          }}
+          onKeyDown={(event) => {
+            if (event.repeat && event.key === 'Enter') event.preventDefault();
+          }}
+        >
+          <Icon name="params" />
+          {/* The number says that there are some, also while they are shut. */}
+          Parameters{rows.length > 0 && ` ${rows.length}`}
+        </button>
+        {children}
+      </div>
       {open && (
         <section id="params" className="params" aria-label="Statement parameters">
           {rows.length > 0 && (
             <table>
               <thead>
                 <tr>
-                  <th scope="col">Row</th>
+                  <th scope="col">
+                    <span className="unseen">Row</span>
+                  </th>
                   <th scope="col">Name</th>
                   <th scope="col">Type</th>
                   <th scope="col">Value</th>
@@ -121,9 +138,13 @@ export function Params() {
               <tbody>
                 {rows.map((row, n) => (
                   <tr key={row.id}>
-                    <th scope="row">{n + 1}</th>
+                    <th scope="row">
+                      <span className="unseen">{n + 1}</span>
+                    </th>
                     <td>
-                      <span aria-hidden="true">$</span>
+                      <span className="dollar" aria-hidden="true">
+                        $
+                      </span>
                       <input
                         {...TYPED}
                         type="text"
@@ -163,9 +184,10 @@ export function Params() {
                       />
                     </td>
                     <td>
-                      <button
-                        type="button"
-                        aria-label={`Remove parameter ${n + 1}`}
+                      <IconButton
+                        icon="trash"
+                        label={`Remove parameter ${n + 1}`}
+                        tip="Remove"
                         // The second click of a pair lands on the row that moved up.
                         onClick={({ currentTarget, detail }) => {
                           if (detail > 1) return;
@@ -178,19 +200,18 @@ export function Params() {
                         onKeyDown={(event) => {
                           if (event.repeat && event.key === 'Enter') event.preventDefault();
                         }}
-                      >
-                        Remove
-                      </button>
+                      />
                     </td>
                   </tr>
                 ))}
               </tbody>
             </table>
           )}
-          <div>
+          <div className="params-more">
             <button
               ref={adder}
               type="button"
+              className="btn plain"
               onClick={({ detail }) => {
                 if (detail <= 1) added.current = add();
               }}
@@ -198,6 +219,7 @@ export function Params() {
                 if (event.repeat && event.key === 'Enter') event.preventDefault();
               }}
             >
+              <Icon name="plus" />
               Add parameter
             </button>
             <p>Held in this page only, never stored.</p>

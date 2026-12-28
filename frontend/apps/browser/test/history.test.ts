@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // Loaded before anything is stubbed: the editor's library looks at the document as it loads.
 import '../src/format/text.ts';
-import { createController, type Entry } from '../src/state/controller.ts';
+import { createController, type Entry, press } from '../src/state/controller.ts';
 
 const MIB = 1_048_576;
 let history: typeof import('../src/state/history.ts');
@@ -127,6 +127,20 @@ describe('what is listed', () => {
     page.close(1);
     expect(page.get().entries).toStrictEqual([]);
     expect(history.get().entries).toStrictEqual([{ ...listed, mark: 'Outcome unknown' }]);
+  });
+
+  // Listed without the word, it would look as if the write had run, and running it again would.
+  it('lists an explained write with its EXPLAIN, as it was sent', async () => {
+    const start = () => ({
+      mode: 'auto',
+      done: new Promise(() => {}),
+      released: new Promise(() => {}),
+      stop: () => {},
+    });
+    const page = createController({ start: start as never }, (draw) => draw());
+    history.watch(page);
+    press(page, 'CREATE (:A)', () => ({}), 'EXPLAIN');
+    expect(statements()).toEqual(['EXPLAIN CREATE (:A)']);
   });
 
   it('takes the mark of each run as it ends, and keeps it once the result has gone', () => {
@@ -313,9 +327,7 @@ describe('the drawer', () => {
   }
 
   const NONE = 'Nothing listed. Statements you run from now on are listed here.';
-  const HINT = 'Choose a statement to put it in the editor. It is not run.';
-  const KEPT =
-    'Kept until this page is reloaded or closed. Parameter values and results are not kept.';
+  const KEPT = 'Kept until this page is reloaded or closed. Parameter values are not kept.';
   const DROPPED =
     'The oldest statements have been removed: history holds at most 200 statements and 1 MiB of text.';
   const UNLISTED = 'A statement larger than 1 MiB was not listed.';
@@ -339,7 +351,7 @@ describe('the drawer', () => {
     send('B');
     end(1, 'Failed');
     const { markup, text } = await draw();
-    expect(text).toBe(`${HINT}Running 14:32 BFailed 00:05 A${KEPT}`);
+    expect(text).toBe(`Running 14:32 BFailed 00:05 A${KEPT}`);
     expect(markup).toContain('<ul aria-label="Statements run on this page">');
     expect(markup).toContain(`dateTime="${new Date(2026, 0, 2, 14, 32).toISOString()}"`);
   });

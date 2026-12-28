@@ -107,8 +107,8 @@ test('the editor takes text and gives it back', async ({ page, app: _ }) => {
 test('the editor shows its focus and gives it up by Tab', async ({ page, app: _ }) => {
   const ring = () => style(page, '.cm-editor', 'outline-style');
   expect(await ring()).toBe('none');
-  // The rail comes first: its three drawers, then the theme's button.
-  for (const name of ['Schema', 'History', 'Saved']) {
+  // The rail comes first: its three drawers and Admin, then the theme's button.
+  for (const name of ['Schema', 'Saved', 'History', 'Admin']) {
     await page.keyboard.press('Tab');
     await expect(page.getByRole('button', { name, exact: true })).toBeFocused();
   }

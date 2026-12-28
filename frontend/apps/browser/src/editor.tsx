@@ -10,10 +10,20 @@ import { drawSelection, EditorView, keymap, lineNumbers, placeholder } from '@co
 import { DEFAULT_DEADLINE_MS } from '@grax/client';
 import { completion, controls, highlight, LIMIT, theme } from '@grax/language';
 import { type RefObject, useEffect, useRef } from 'react';
+import { recall } from './recall.ts';
 import { FULL } from './state/controller.ts';
+import type { Prefix } from './state/explain.ts';
+import { get as runs } from './state/history.ts';
 import { names } from './state/schema.ts';
+import { Icon } from './views/icon.tsx';
 import { Params } from './views/params.tsx';
 import { Save } from './views/save.tsx';
+
+/** The controls that send the text with a word before it, by what each is called. */
+const PLANS: [string, Prefix][] = [
+  ['Explain', 'EXPLAIN'],
+  ['Profile', 'PROFILE'],
+];
 
 /** What the rest of the page may do to the editor. */
 export interface EditorHandle {
@@ -61,11 +71,15 @@ function held() {
 /** The time limits offered, in seconds; the first is the usual one. */
 const LIMITS = [20, 60, 120, 300];
 
+/** `Mod-Enter` as this system writes it. */
+const SHORTCUT = /Mac|iPhone|iPad/.test(globalThis.navigator?.platform) ? '⌘↵' : 'Ctrl+↵';
+
 const extensions = [
   lineNumbers(),
   history(),
   // Above the keys: while it offers, `Enter` is its own.
   completion(names),
+  recall(runs),
   keys,
   highlight,
   controls,
@@ -80,8 +94,8 @@ interface Props {
   onReady: (ready: boolean) => void;
   /** Whether the text is over the length that is coloured. */
   onLong: (long: boolean) => void;
-  /** Asked for with the button or `Mod-Enter`, with the text as it then is. */
-  onRun: (statement: string) => void;
+  /** Asked for with a button or `Mod-Enter`, with the text as it then is. */
+  onRun: (statement: string, prefix?: Prefix) => void;
   /** Whether every place for a run is taken: then neither runs another. */
   busy: boolean;
   /** Whether nothing more is sent until the page is loaded again. */
@@ -114,8 +128,8 @@ export function Editor({
 }: Props) {
   const host = useRef<HTMLDivElement>(null);
   const editor = useRef<EditorView>(null);
-  const run = () => {
-    if (editor.current) onRun(editor.current.state.doc.toString());
+  const run = (prefix?: Prefix) => {
+    if (editor.current) onRun(editor.current.state.doc.toString(), prefix);
   };
   const text = () => editor.current?.state.doc.toString() ?? '';
   const edited = useRef<() => void>(undefined);
@@ -168,29 +182,42 @@ export function Editor({
   }, [onReady, onLong, onRun, handle]);
   return (
     <>
-      <div ref={host} />
-      {/* There before it says anything, so that what it comes to say is announced. */}
-      <p className="notice lock" role="status">
-        {readOnly ? 'Read-only: the server refuses any change.' : ''}
-      </p>
-      <div className="actions">
+      <div className="ed">
+        <div ref={host} />
+        {/* There before it says anything, so that what it comes to say is announced. */}
+        <p className="notice lock" role="status">
+          {readOnly && <Icon name="lock" />}
+          {readOnly ? 'Read-only: the server refuses any change.' : ''}
+        </p>
+      </div>
+      <div className="actions tools">
         {/* Never `disabled`, which would take the focus from a button that has it. */}
-        <button
-          type="button"
-          className="run"
-          aria-disabled={busy || stale}
-          // Of the two reasons it takes no press, the one that no waiting ends.
-          aria-describedby={stale ? 'stale' : busy ? 'busy' : undefined}
-          // The second click of a pair, and a held key, are not another wish to run.
-          onClick={({ detail }) => {
-            if (detail <= 1) run();
-          }}
-          onKeyDown={(event) => {
-            if (event.repeat && event.key === 'Enter') event.preventDefault();
-          }}
-        >
-          Run
-        </button>
+        {[['Run'] as const, ...PLANS].map(([name, prefix]) => (
+          <button
+            key={name}
+            type="button"
+            className={prefix ? undefined : 'btn run'}
+            aria-disabled={busy || stale}
+            // Of the two reasons it takes no press, the one that no waiting ends.
+            aria-describedby={stale ? 'stale' : busy ? 'busy' : undefined}
+            // The second click of a pair, and a held key, are not another wish to run.
+            onClick={({ detail }) => {
+              if (detail <= 1) run(prefix);
+            }}
+            onKeyDown={(event) => {
+              if (event.repeat && event.key === 'Enter') event.preventDefault();
+            }}
+          >
+            {!prefix && <Icon name="play" />}
+            {name}
+            {/* A hint for the eye: the button's name stays its word. */}
+            {!prefix && (
+              <span className="key" aria-hidden="true">
+                {SHORTCUT}
+              </span>
+            )}
+          </button>
+        ))}
         <button
           type="button"
           className="switch"
@@ -208,26 +235,32 @@ export function Editor({
           <i />
           Read-only
         </button>
-        {!readOnly && (
-          <>
-            <label htmlFor="limit">Time limit</label>
-            <select
-              id="limit"
-              aria-describedby="limit-said"
-              value={limitMs}
-              onChange={(event) => onLimit(Number(event.target.value))}
-            >
-              {LIMITS.map((seconds) => (
-                <option key={seconds} value={seconds * 1000}>
-                  {seconds} s{seconds * 1000 === DEFAULT_DEADLINE_MS && ' (normal)'}
-                </option>
-              ))}
-            </select>
-            <p id="limit-said">For the next run only. Up to 300 s.</p>
-          </>
-        )}
-        <Save text={text} edited={edited} />
-        <Params />
+        <Params
+          before={
+            !readOnly && (
+              <div className="limit">
+                <Icon name="clock" />
+                <label htmlFor="limit">Time limit</label>
+                <select
+                  id="limit"
+                  aria-describedby="limit-said"
+                  value={limitMs}
+                  onChange={(event) => onLimit(Number(event.target.value))}
+                >
+                  {LIMITS.map((seconds) => (
+                    <option key={seconds} value={seconds * 1000}>
+                      {seconds} s{seconds * 1000 === DEFAULT_DEADLINE_MS && ' (normal)'}
+                    </option>
+                  ))}
+                </select>
+                {/* Heard with the choice; seen only as the warning below, when it matters. */}
+                <p id="limit-said">For the next run only. Up to 300 s.</p>
+              </div>
+            )
+          }
+        >
+          <Save text={text} edited={edited} />
+        </Params>
         <p id="busy" role="status">
           {busy && !stale ? FULL : ''}
         </p>

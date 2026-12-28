@@ -67,14 +67,15 @@ const MARKS: Record<Mark, { tone: Tone; shape: ReactNode }> = {
   },
 };
 
-export function EndMark({ mark }: { mark: Mark }) {
+/** `label` is for what ends in the same shape and is called otherwise, as an index that is online. */
+export function EndMark({ mark, label = mark }: { mark: Mark; label?: string }) {
   const { tone, shape } = MARKS[mark];
   return (
     <span className={`end t-${tone}`}>
       <svg viewBox="0 0 30 14" aria-hidden="true">
         {shape}
       </svg>
-      {mark}
+      {label}
     </span>
   );
 }

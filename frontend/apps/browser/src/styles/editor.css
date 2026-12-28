@@ -1,0 +1,240 @@
+/* The editor, the buttons under it and what is said there. */
+/* There before it says anything, so that what it comes to say is announced. */
+.notice {
+  margin: 0;
+  color: var(--text-2);
+}
+
+.notice:not(:empty) {
+  padding: 4px 14px;
+  border-top: 1px solid var(--line);
+}
+
+select {
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--control);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+select:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+/* The line under the editor; the read-only sentence is part of what it closes. */
+.ed {
+  border-bottom: 1px solid var(--line);
+}
+
+.lock:not(:empty) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 14px;
+  border: 0;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.lock svg.i {
+  width: 14px;
+  height: 14px;
+}
+
+/* The buttons under the editor, and in the dialog. */
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+}
+
+.tools .key {
+  font: 500 11px var(--font);
+}
+
+@media (max-width: 1000px) {
+  .tools .key {
+    display: none;
+  }
+}
+
+/* The time limit, the parameters and Save, at the right. */
+.tools-end {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+/* The limit's picture, label and choice, read as one borderless control. */
+.actions .limit {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding-left: 10px;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+
+.actions .limit:hover {
+  background: var(--hover);
+}
+
+.notice.raised:not(:empty) {
+  padding: 0 14px 8px;
+  border: 0;
+  background: none;
+  color: var(--tone);
+}
+
+.limit select {
+  field-sizing: content;
+  appearance: none;
+  height: 30px;
+  margin-left: -6px;
+  padding: 0 10px 0 4px;
+  border-color: transparent;
+  background: transparent;
+  cursor: pointer;
+}
+
+/* The choices, which would else be drawn over nothing. */
+.limit option {
+  background: var(--surface);
+  color: var(--text);
+}
+
+/* Not those of a dialog that is mounted among them. */
+.actions p:not(:where(dialog *)) {
+  margin: 0;
+  color: var(--text-2);
+}
+
+/* Not seen, and still read. */
+.actions .limit p,
+.unseen {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+#busy {
+  flex-basis: 100%;
+  font-size: 12px;
+}
+
+#busy:empty {
+  position: absolute;
+}
+
+/* A switch says it is on by where its knob is, the colour and the weight repeating it. */
+button.switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px;
+  border-color: transparent;
+}
+
+button.switch:hover {
+  background: var(--hover);
+}
+
+.switch i {
+  position: relative;
+  width: 30px;
+  height: 18px;
+  border: 1px solid var(--control);
+  border-radius: 9px;
+}
+
+.switch i::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--control);
+}
+
+button.switch[aria-checked="true"] {
+  font-weight: 600;
+}
+
+.switch[aria-checked="true"] i {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.switch[aria-checked="true"] i::after {
+  left: 14px;
+  background: var(--on-accent);
+}
+
+/* The dialog that names a statement: the field, then the sentence, then the buttons. */
+dialog:has(> .saved-name) {
+  width: calc(100% - 32px);
+  max-width: 460px;
+  padding: 20px;
+  border: 0;
+  box-shadow: var(--shadow);
+}
+
+dialog[open]:has(> .saved-name) {
+  display: flex;
+  flex-direction: column;
+}
+
+dialog:has(> .saved-name)::backdrop {
+  background: var(--scrim);
+}
+
+dialog:has(> .saved-name) h2 {
+  margin-bottom: 8px;
+  font-size: 16px;
+}
+
+dialog:has(> .saved-name) > .saved-name {
+  margin: 0;
+}
+
+dialog:has(> .saved-name) .saved-name input {
+  width: 300px;
+  max-width: 100%;
+}
+
+dialog:has(> .saved-name) > h2 + div {
+  order: 1;
+  color: var(--text-2);
+}
+
+dialog:has(> .saved-name) > h2 + div > p:only-child {
+  margin: 10px 0 0;
+}
+
+dialog:has(> .saved-name) > .saved-refused {
+  order: 2;
+}
+
+dialog:has(> .saved-name) > .actions {
+  order: 3;
+  gap: 8px;
+  margin-top: 16px;
+}

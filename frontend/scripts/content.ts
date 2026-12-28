@@ -162,15 +162,72 @@ function sourceSet(node: Node): unknown {
 
 const executable = (value: string) => /^javascript:/i.test(asRead(value));
 
-/** The two ways `Function` may be named: neither can call it. */
+const plainMember = (value: unknown, name?: string) => {
+  const node = bare(value);
+  return node?.type === 'MemberExpression' &&
+    !node.computed &&
+    (name === undefined || propertyName(node.property, false) === name)
+    ? node
+    : undefined;
+};
+
+/**
+ * The ways `Function` may be named, none of which can call it: after `instanceof`, before
+ * `.prototype.toString`, and before `.prototype.` and a written name other than `constructor`,
+ * which would lead back to it. The `events` package calls through `Function.prototype.apply`.
+ */
 function inertFunction(node: Node): unknown[] {
   if (node.type === 'BinaryExpression' && node.operator === 'instanceof') return [node.right];
   if (node.type !== 'MemberExpression') return [];
-  const of = bare(node.object);
-  if (propertyName(node.property, node.computed) !== 'toString') return [];
-  return of?.type === 'MemberExpression' && propertyName(of.property, of.computed) === 'prototype'
-    ? [of.object]
-    : [];
+  const name = propertyName(node.property, node.computed);
+  const prototype = bare(node.object);
+  if (prototype?.type !== 'MemberExpression') return [];
+  if (propertyName(prototype.property, prototype.computed) !== 'prototype') return [];
+  if (name === 'toString') return [prototype.object];
+  const own = bare(prototype.object);
+  const written = plainMember(node) && plainMember(prototype) && name !== 'constructor';
+  return written && own?.type === 'Identifier' && own.name === 'Function' ? [own] : [];
+}
+
+const SCRIPT_TYPE = /(java|ecma)script/i;
+
+/**
+ * Whether these are the parts of the one script in a blob that is known and let be: `createWorker`
+ * of the layout package, which its synchronous entry brings in and nothing calls. It wraps a
+ * function's text in `(` and `).call(this);`. The policy refuses such a worker if one is started.
+ */
+function knownBuilder(value: unknown): boolean {
+  const array = bare(value);
+  const elements = array?.type === 'ArrayExpression' ? (array.elements as Node[]) : [];
+  // By length: a hole is an element that is nothing.
+  const [only] = elements;
+  if (elements.length !== 1 || !only) return false;
+  const sum = bare(only);
+  if (sum?.type !== 'BinaryExpression' || literalText(sum.right) !== ').call(this);') return false;
+  const left = bare(sum.left);
+  return (
+    left?.type === 'BinaryExpression' &&
+    literalText(left.left) === '(' &&
+    bare(left.right)?.type === 'Identifier'
+  );
+}
+
+/**
+ * A blob that says it holds a script: the source of a worker that no file holds. It sees only a type
+ * written there as text: not a blob with no type, nor one whose type or options are held in a name.
+ */
+function scriptBlob(node: Node): boolean {
+  if (node.type !== 'NewExpression' || calledName(node.callee) !== 'Blob') return false;
+  const [parts, options] = node.arguments as Node[];
+  const object = bare(options);
+  if (object?.type !== 'ObjectExpression') return false;
+  const typed = (object.properties as Node[]).some(
+    (property) =>
+      property.type === 'Property' &&
+      propertyName(property.key, property.computed) === 'type' &&
+      SCRIPT_TYPE.test(literalText(property.value) ?? ''),
+  );
+  return typed && !knownBuilder(parts);
 }
 
 /**
@@ -213,6 +270,7 @@ function nodeProblems(node: Node, inert: Set<unknown>, own: Set<unknown>): strin
   if (name === 'Function' && !inert.has(node)) return ['use of Function'];
   if (member === 'Function' && node.computed) return ['use of Function'];
   if (TELEMETRY.has(name ?? member ?? '')) return [`telemetry call ${name ?? member}`];
+  if (scriptBlob(node)) return ['a script in a blob'];
   if (node.type === 'CallExpression' || node.type === 'NewExpression') {
     const callee = calledName(node.callee);
     const [first, second] = node.arguments as Node[];

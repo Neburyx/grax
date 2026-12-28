@@ -1,6 +1,7 @@
 import { useRef, useSyncExternalStore } from 'react';
 import { flushSync } from 'react-dom';
 import type { Controller, Entry } from '../state/controller.ts';
+import { IconButton } from './icon.tsx';
 
 type Place = [element: Element, top: number, left: number];
 
@@ -33,16 +34,17 @@ export function CardPin({ entry, controller }: { entry: Entry; controller: Contr
     }
     // For Safari, which does not focus a button that is clicked.
     button.focus();
-    // A refusal is under the buttons, where it may be out of sight.
+    // A refusal is on a line of its own, where it may be out of sight.
     const refused = line.current?.textContent ? line.current : button;
     refused.scrollIntoView({ block: 'nearest' });
   };
   return (
     <>
-      <button
-        type="button"
+      <IconButton
+        icon="pin"
         className={pinned ? 'unpin' : undefined}
-        aria-label={`${pinned ? 'Unpin' : 'Pin'} result ${id}`}
+        label={`${pinned ? 'Unpin' : 'Pin'} result ${id}`}
+        tip={pinned ? 'Unpin' : 'Pin to top'}
         // The second click of a pair would land on a card that has moved there.
         onMouseDown={(event) => {
           if (event.detail > 1) event.preventDefault();
@@ -54,9 +56,7 @@ export function CardPin({ entry, controller }: { entry: Entry; controller: Contr
         onKeyDown={(event) => {
           if (event.repeat && event.key === 'Enter') event.preventDefault();
         }}
-      >
-        {pinned ? 'Unpin' : 'Pin'}
-      </button>
+      />
       {/* There before it says anything, so that what it comes to say is announced. */}
       <span ref={line} className="pin-refused" role="status">
         {said}

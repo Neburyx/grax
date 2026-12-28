@@ -21,7 +21,9 @@ export default defineConfig({
     emptyOutDir: false,
     modulePreload: { polyfill: false },
     assetsInlineLimit: 0,
-    // The second page is the control for the editor's styles.
-    rolldownOptions: { input: [at('test-page/index.html'), at('test-page/plain.html')] },
+    // The second page is the control for the editor's styles, the third the drawing engine's.
+    rolldownOptions: {
+      input: ['index', 'plain', 'graph'].map((page) => at(`test-page/${page}.html`)),
+    },
   },
 });

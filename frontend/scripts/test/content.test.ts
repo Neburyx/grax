@@ -121,6 +121,21 @@ describe('scripts', () => {
     'window["Function"]("return 1")',
     'Function.prototype.constructor("return 1")',
     'x instanceof Function.call(null, "return 1")',
+    'Function("return 1")',
+    'Function.prototype("return 1")',
+    'new Function.prototype()',
+    'new Function.prototype.constructor("return 1")',
+    'Function.prototype["constructor"]("return 1")',
+    'Function.prototype[name]("return 1")',
+    'const p = Function.prototype',
+    'go(Function.prototype)',
+    'go(Function)',
+    'Function.prototype.apply.call(Function, null, ["return 1"])',
+    'new Blob([code], { type: "text/javascript" })',
+    'new Blob(["(" + code + ").call(self);"], { type: "text/javascript" })',
+    'new Blob(["(" + code + ").call(this);", more], { type: "text/javascript" })',
+    'new window.Blob([`go()`], { type: `application/ecmascript` })',
+    'new Blob(["(" + code + ").call(this);", ,], { type: "text/javascript" })',
     'location.assign("javascript:alert(1)")',
     'const u = " JavaScript:go()"',
   ])('refuses %s', async (source) => {
@@ -135,6 +150,10 @@ describe('scripts', () => {
       const base = "http://" + host; if (u.startsWith("data:") || u.startsWith("blob:")) go();
       const label = "data: none"; setTimeout(go, 1); fn instanceof Function;
       Function.prototype.toString.call(fn); el.setAttribute("open", ""); el.onclick = go;
+      Function.prototype.apply.call(target, receiver, args);
+      new Blob(["(" + code + ").call(this);"], { type: "text/javascript" });
+      new Blob([\`(\` + code + \`).call(this);\`], { type: \`text/javascript\` });
+      new Blob([svg], { type: "image/svg+xml" });
       new URL("/query", location.href); img.srcset = "/a.png 1x, /b.png 2x"; x = "// comment"; re = "\\\\w+"; path = "//a//b";
       if (location.protocol === "file:") go(); x = "// more"; y = "say javascript: no";`;
     expect(await contentProblems('a.js', source)).toEqual([]);

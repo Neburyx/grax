@@ -73,6 +73,7 @@ test('every control is reached by Tab, is named, and shows where the focus is', 
   await checked(page, 'empty');
   await run(page, PLAN);
   await expect(heading(page)).toHaveText('Complete');
+  await newest(page).getByRole('tab', { name: 'JSON' }).click();
   await run(page, `RETURN ${COLUMNS}`);
   await expect(heading(page)).toHaveText('Complete');
   await run(page, 'MATCH (');
@@ -83,40 +84,46 @@ test('every control is reached by Tab, is named, and shows where the focus is', 
     await page.emulateMedia({ colorScheme });
     const theme = `Use ${colorScheme === 'dark' ? 'light' : 'dark'} theme`;
     const stops = await walk(page);
+    // A statement of one line that is cut: the button that opens it, by its name's beginning.
+    const cut = 'Show the whole statement: Statement of r';
     expect(stops, colorScheme).toEqual([
       'Statement',
       'Run',
+      'Explain',
+      'Profile',
       'Read-only',
       'Time limit',
-      'Save statement',
       'Parameters',
+      'Save statement',
       'Put in editor: result 3',
-      'Close result 3',
       'Pin result 3',
-      'Statement of result 2',
+      'Close result 3',
+      cut,
+      'Download result 2',
+      'Put in editor: result 2',
+      'Pin result 2',
+      'Fold result 2',
+      'Close result 2',
       'Table',
       'Previous columns of result 2',
       'Next columns of result 2',
       '1',
-      'Fold result 2',
-      'Put in editor: result 2',
-      'Close result 2',
-      'Download result 2',
-      'Pin result 2',
-      'Statement of result 1',
+      cut,
+      'Put in editor: result 1',
+      'Pin result 1',
+      'Fold result 1',
+      'Close result 1',
+      'JSON',
       'Result 1 as JSON',
       'Whole line 2',
-      'Fold result 1',
-      'Put in editor: result 1',
-      'Close result 1',
-      'Pin result 1',
       'Schema',
-      'History',
       'Saved',
+      'History',
+      'Admin',
       theme,
     ]);
   }
-  await picture(page, 'statement', page.getByRole('group', { name: 'Statement of result 2' }));
+  await picture(page, 'statement', button(page, 'Show the whole statement: Statement of result 2'));
 });
 
 test('the keys work what Tab reaches, and a dialog gives the focus back', async ({
@@ -129,6 +136,7 @@ test('the keys work what Tab reaches, and a dialog gives the focus back', async 
   // The plan's cut line, whole and back.
   await run(page, PLAN);
   await expect(heading(page)).toHaveText('Complete');
+  await newest(page).getByRole('tab', { name: 'JSON' }).click();
   const whole = page.getByRole('button', { name: /^Whole line/ }).first();
   await whole.press('Enter');
   await expect(button(page, 'Close details')).toBeFocused();
@@ -156,15 +164,15 @@ test('the keys work what Tab reaches, and a dialog gives the focus back', async 
     await readable(page, [
       ['.pager button[aria-disabled="true"]', '--text-2'],
       ['.pager button[aria-disabled="false"]', '--text'],
-      ['.details .count', '--text-2'],
-      ['.tabs button[aria-selected="true"]', '--text'],
-      ['.tabs button[aria-selected="false"]', '--text'],
+      ['.details .count', '--text'],
+      ['.tabs button[aria-selected="true"]', '--accent-text'],
+      ['.tabs button[aria-selected="false"]', '--text-2'],
       ['#limit-said', '--text-2'],
       ['label[for="limit"]', '--text'],
       ['select', '--text'],
       ['.switch', '--text'],
       ['.rail button', '--text-2'],
-      ['.card pre .statement', '--text-2'],
+      ['.card pre .statement', '--text'],
       ['.card pre .more', '--text-2'],
     ]);
   }
@@ -183,7 +191,7 @@ test('the keys work what Tab reaches, and a dialog gives the focus back', async 
     await readable(page, [
       ['.switch', '--text'],
       ['.lock', '--accent-text'],
-      ['.card .tag', '--accent-text'],
+      ['.card .rotag', '--accent-text'],
     ]);
   }
   await checked(page, 'read-only');
@@ -324,17 +332,28 @@ test('a statement is a Tab stop only while it has more than it shows', async ({
   network: _,
 }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
-  await run(page, `RETURN '${'x'.repeat(185)}' AS v`);
+  await run(page, `RETURN '${'x'.repeat(100)}' AS v`);
   await expect(heading(page)).toHaveText('Complete');
-  const statement = page.getByRole('group', { name: 'Statement of result 1' });
-  const taller = () => statement.evaluate((box) => box.scrollHeight > box.clientHeight);
-  expect(await taller()).toBe(false);
-  await expect(statement).not.toHaveAttribute('tabindex');
-  // Far narrower than the text needs, so that no difference of fonts keeps it in three lines.
+  const statement = (n: number) => page.getByRole('group', { name: `Statement of result ${n}` });
+  const press = (words: string, n: number) => button(page, `${words}: Statement of result ${n}`);
+  // All of it is in its one line: nothing to open, and no stop.
+  await expect(press('Show the whole statement', 1)).toHaveCount(0);
+  await expect(statement(1)).not.toHaveAttribute('tabindex');
+  // Far narrower than the text needs, so that no difference of fonts keeps it on its line.
   await page.setViewportSize({ width: 500, height: 900 });
-  await expect.poll(taller).toBe(true);
-  await expect(statement).toHaveAttribute('tabindex', '0');
+  await press('Show the whole statement', 1).press('Enter');
+  await expect(press('Show one line', 1)).toHaveAttribute('aria-expanded', 'true');
+  // Opened, it is all in sight.
+  await expect(statement(1)).not.toHaveAttribute('tabindex');
+  await press('Show one line', 1).press('Enter');
   await page.setViewportSize({ width: 1440, height: 900 });
-  await expect.poll(taller).toBe(false);
-  await expect(statement).not.toHaveAttribute('tabindex');
+  await expect(press('Show the whole statement', 1)).toHaveCount(0);
+  // Of more lines than an opened statement shows: it scrolls, and takes a stop while it does.
+  await run(page, `RETURN [\n${'1,\n'.repeat(30)}1] AS v`);
+  await expect(heading(page)).toHaveText('Complete');
+  await expect(statement(2)).not.toHaveAttribute('tabindex');
+  await press('Show the whole statement', 2).press('Enter');
+  await expect(statement(2)).toHaveAttribute('tabindex', '0');
+  await press('Show one line', 2).press('Enter');
+  await expect(statement(2)).not.toHaveAttribute('tabindex');
 });

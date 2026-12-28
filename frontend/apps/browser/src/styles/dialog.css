@@ -1,0 +1,62 @@
+/* Dialogs, and what is said once the page is stale. */
+/* Its border shows only where colours are forced, and shadows are not drawn. */
+dialog {
+  width: 460px;
+  max-width: calc(100% - 32px);
+  padding: 20px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  color: var(--text);
+}
+
+:root[data-theme="dark"] dialog {
+  border-color: var(--line);
+}
+
+dialog::backdrop {
+  background: var(--scrim);
+}
+
+dialog h2 {
+  margin: 0 0 8px;
+  font-size: 16px;
+}
+
+dialog p {
+  max-width: 60ch;
+  margin: 0 0 10px;
+}
+
+/* The buttons, at the right, the one that does it last. */
+dialog .actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+  padding: 0;
+}
+
+.stale {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--warn-line);
+  border-left: 4px solid var(--warn-line);
+  background: var(--warn-bg);
+}
+
+.stale p {
+  flex: 1 1 16rem;
+  max-width: 78ch;
+  margin: 0;
+}
+
+.stale strong {
+  display: block;
+  color: var(--warn);
+}

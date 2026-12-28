@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>Neburyx</title>
+  <rect width="64" height="64" rx="15" fill="#5264A7" />
+  <path
+    d="M17 46V19M17 29C17 22 21 19 27 19C32 19 35 22 38 27L47 43"
+    fill="none"
+    stroke="#FFFFFF"
+    stroke-width="5.8"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <circle cx="47.5" cy="44" r="6.6" fill="#E8962B" />
+</svg>

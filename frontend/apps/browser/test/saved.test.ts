@@ -7,6 +7,7 @@ import { get as history, watch } from '../src/state/history.ts';
 import { clear, get, MAX_BYTES, MAX_ENTRIES, remove, save, subscribe } from '../src/state/saved.ts';
 import { current } from '../src/state/theme.ts';
 import { ClearData } from '../src/views/clear-data.tsx';
+import { IconButton } from '../src/views/icon.tsx';
 import { keep, opening, Save } from '../src/views/save.tsx';
 import { listed, SavedPanel } from '../src/views/saved-panel.tsx';
 
@@ -281,7 +282,7 @@ function draw(component: () => ReactNode) {
     if (Array.isArray(node)) node.forEach(walk);
     else if (isValidElement<Press & { children?: ReactNode }>(node)) {
       parts.push(node.type);
-      if (node.type === 'button') buttons.push(node.props);
+      if (node.type === 'button' || node.type === IconButton) buttons.push(node.props);
       walk(node.props.children);
     }
   };
@@ -300,7 +301,7 @@ const stops = (button: Press, repeat: boolean) => {
 describe('the Save button', () => {
   it('is named for what it saves, and says nothing until pressed', () => {
     const { markup } = draw(() => Save({ text: () => '', edited: { current: undefined } }));
-    expect(markup).toContain('<button type="button" aria-label="Save statement">Save</button>');
+    expect(markup).toMatch(/<button[^>]*aria-label="Save statement"><svg.*?<\/svg>Save<\/button>/);
     expect(markup).toContain('<p class="save-said" role="status"></p>');
   });
 
@@ -402,7 +403,7 @@ describe('the Saved drawer', () => {
     save('new', 'RETURN 2');
     const { markup, text } = panel();
     expect(text).toContain(
-      'new RETURN 2Deleteold RETURN 1Delete2 of 200. Kept on this device, for this address',
+      'new RETURN 2old RETURN 12 of 200. Kept on this device, for this address',
     );
     expect(text).not.toContain(NONE);
     expect(markup).toContain('<ul aria-label="Saved statements">');

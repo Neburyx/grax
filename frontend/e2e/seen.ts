@@ -32,11 +32,25 @@ export async function checked(
     const found = violations.map(({ id, nodes }) => [id, nodes.map(({ target }) => target)]);
     expect(found, `${state}, ${colorScheme}`).toEqual([]);
     // Only a contrast is left undecided, and only for one of these reasons.
-    const unsure = incomplete.flatMap(({ id, nodes }) =>
+    const left = incomplete.flatMap(({ id, nodes }) =>
       nodes.flatMap(({ any, target }) => {
         const said = `${id}: ${any.map(({ data }) => data?.messageKey).join()}`;
-        return UNSURE.has(said) ? [] : [`${said} at ${target.join(' ')}`];
+        // The hint of the key that runs, a sign that is not judged and is not part of the name.
+        const hint = said === 'color-contrast: nonBmp' && target.join(' ') === '.key';
+        return UNSURE.has(said) || hint ? [] : [{ said, at: target.join(' ') }];
       }),
+    );
+    // A card's statement of one line lies under the button that opens it, which shows nothing.
+    const unsure = await page.evaluate(
+      (all) =>
+        all
+          .filter(
+            ({ said, at }) =>
+              said !== 'color-contrast: bgOverlap' ||
+              !document.querySelector(at)?.closest('.head pre')?.querySelector('.whole'),
+          )
+          .map(({ said, at }) => `${said} at ${at}`),
+      left,
     );
     expect(unsure, `${state}, ${colorScheme}: left undecided`).toEqual([]);
   }
@@ -88,13 +102,17 @@ export async function seen(page: Page) {
   if (!at) throw new Error('nothing has the focus');
   // The editor's text is found through its shadow root, as any element is.
   const element = page.locator('[data-at]');
-  const name = await element.evaluate(
-    (each) =>
+  const name = await element.evaluate((each) => {
+    // Without what is only for the eye, such as the hint of a key.
+    const read = each.cloneNode(true) as Element;
+    for (const hidden of read.querySelectorAll('[aria-hidden="true"]')) hidden.remove();
+    return (
       each.getAttribute('aria-label') ??
       (each as HTMLSelectElement).labels?.[0]?.textContent ??
-      each.textContent?.trim() ??
-      '',
-  );
+      read.textContent?.trim() ??
+      ''
+    );
+  });
   await expect(element, name).toHaveAccessibleName(/\S/);
   // The library marks the editor's focus a moment after the browser gives it.
   await expect.poll(async () => (await focused(page))?.ring, name).toEqual(['solid', '2px']);

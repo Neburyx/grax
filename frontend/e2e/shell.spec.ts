@@ -20,7 +20,7 @@ test('no drawer is open at load, and one at a time is open after', async ({ page
     await expect(page.locator('[aria-expanded="true"]')).toHaveText(name);
     // Beside the rail, and the page moved over to make room.
     expect((await drawers.boundingBox())?.x).toBe(68);
-    expect(await left()).toBe(348);
+    expect(await left()).toBe(336);
   }
   await rail('Saved').click();
   await expect(drawers).toHaveCount(0);

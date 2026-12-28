@@ -86,6 +86,7 @@ A label has one colour in the whole page: the Schema list, the drawing and the p
 table. A label gets its colour when the page first meets it, as a rule in the order the database
 lists the labels; a result drawn before that list has arrived gives its own order, and then a reload
 may colour its labels differently. Colours repeat when there are more than six.
+
 - `packages/wire` (`@grax/wire`): the wire format. It imports nothing else and makes no requests.
 - `packages/client` (`@grax/client`): the only package that makes requests.
 
@@ -94,7 +95,7 @@ keeps at most 10,000 rows and 50 MiB of header and row records, and says that it
 result that came in one document it keeps at most 10,000 rows and says how many it dropped. A cut
 breaks off the request and asks the server, once, to cancel the statement; the server need not. It says of each
 run whether the statement is complete, cut, committed, stopped, past its deadline, failed, or
-*unknown*: it may or may not have taken effect.
+_unknown_: it may or may not have taken effect.
 A run has two promises: `done` says how it ended, and `released` that nothing of it is outstanding
 any more. `close()` settles `done` at once; `released` waits until the request is gone, or the client
 is closed.
@@ -103,14 +104,14 @@ At most three runs of a tab are not released, over all its clients: `start` refu
 `released` does.
 `released` also says when that cancel request was answered in another wire version.
 A run's `stop()` asks the server to cancel the statement and waits up to 2 s for its answer to say how
-it ended; after that the run is `stopped`, or *unknown* if it could write. The page's Stop button calls
+it ended; after that the run is `stopped`, or _unknown_ if it could write. The page's Stop button calls
 it. Neither server lets the page be framed.
 Every run sends the server a deadline. A read is sent 300,000 ms, and `start` takes none for it. A
 run that may write sends `deadlineMs`, a whole number of milliseconds from 20,000 to 300,000, or
 20,000 if none is given; `start` refuses any other value. The server may cut either shorter. If no
 whole answer has come 5 s after the deadline sent, the run ends with the failure `overdue`: the page's
 side has given up and sends no cancel. A read so ended has `failed`; a run that may write is
-*unknown*, since the statement may have run. An end that came before stands, and a cancel that Stop
+_unknown_, since the statement may have run. An end that came before stands, and a cancel that Stop
 had sent keeps its own second.
 The page's `Deadline (ms)` field sets `deadlineMs`; left empty, none is given.
 Its Run button runs one statement at a time; `Start alongside` starts another beside it and says only

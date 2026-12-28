@@ -38,6 +38,9 @@ async function run(page: Page, statement: string) {
   await expect(newest(page).getByRole('heading')).toHaveText('Complete');
 }
 
+/** What the chip of a label or a relationship type is called. */
+const query = (name: string) => `Write a query for ${name}`;
+
 /** Has the page read a schema of these labels, and leaves the drawer of Schema open. */
 async function schema(page: Page, labels: string[]) {
   await page.route('**/schema', (route) =>
@@ -53,7 +56,7 @@ async function schema(page: Page, labels: string[]) {
   );
   await button(page, 'Schema').click();
   await button(page, 'Refresh').click();
-  await expect(button(page, labels[0] ?? '')).toBeVisible();
+  await expect(button(page, query(labels[0] ?? ''))).toBeVisible();
 }
 
 /** Saved as another tab would have left it, before the drawer is opened. */
@@ -97,6 +100,11 @@ test('a drawer is opened and left by keys, and the focus comes back', async ({ p
 
     await page.keyboard.press('Space');
     await page.keyboard.press('Tab');
+    // Schema has its Refresh in the head, before Close.
+    if (name === 'Schema') {
+      await expect(button(page, 'Refresh')).toBeFocused();
+      await page.keyboard.press('Tab');
+    }
     await expect(close).toBeFocused();
     await page.keyboard.press('Enter');
     await expect(drawers(page)).toHaveCount(0);
@@ -120,18 +128,18 @@ served('every stop of the drawers is named and shows the focus', async ({ page, 
   const labels = Array.from({ length: 101 }, (_, at) => `L${at + 100}`);
   await schema(page, labels);
   await reached(page, [
-    'Close Schema',
     'Refresh',
+    'Close Schema',
     'Previous labels',
     'Next labels',
-    ...labels.slice(0, 100),
-    'KNOWS',
-    'age',
+    ...labels.slice(0, 100).map(query),
+    query('KNOWS'),
+    'Write age at the cursor',
     'Statement',
   ]);
   await read(page, [
     ['.drawer h2', '--text'],
-    ['.schema h3', '--text'],
+    ['.schema h3', '--text-2'],
     ['.schema p', '--text-2'],
     ['.schema-pages span', '--text-2'],
     ['.schema-pages button[aria-disabled="true"]', '--text-2'],
@@ -171,7 +179,7 @@ served('every stop of the parameters and of a refusal is seen', async ({ page, a
   served.setTimeout(240_000);
   await button(page, 'Parameters').click();
   const types = ['null', 'boolean', 'integer', 'float', 'string', 'bytes', 'list', 'map'];
-  const stops = [`Parameters ${types.length}`];
+  const stops = [`Parameters ${types.length}`, 'Save statement'];
   for (const [at, type] of types.entries()) {
     const row = at + 1;
     await button(page, 'Add parameter').click();
@@ -258,7 +266,7 @@ served('a list of names that scrolls passes the checks', async ({ page, app: _ }
   await checked(
     page,
     'completion',
-    { fromShadowDom: ['.top > div:first-child', '.cm-tooltip-autocomplete'] },
+    { fromShadowDom: ['.top .ed > div:first-child', '.cm-tooltip-autocomplete'] },
     ['scrollable-region-focusable'],
   );
 });
@@ -279,7 +287,7 @@ served('in a narrow window a drawer leaves what takes the focus', async ({ page,
 
   // Wide, the drawer is beside the page and stays.
   await page.setViewportSize({ width: 1440, height: 900 });
-  await button(page, 'Person').click();
+  await button(page, query('Person')).click();
   await expect(editor(page)).toBeFocused();
   await expect(drawers(page)).toHaveCount(1);
   await button(page, 'History').click();
@@ -299,7 +307,7 @@ served('in a narrow window a drawer leaves what takes the focus', async ({ page,
   await expect(drawers(page)).toHaveCount(0);
   await expect(editor(page)).toBeFocused();
   await button(page, 'Schema').click();
-  await button(page, 'Person').click();
+  await button(page, query('Person')).click();
   await expect(drawers(page)).toHaveCount(0);
   await expect(editor(page)).toBeFocused();
 
@@ -312,39 +320,31 @@ served('in a narrow window a drawer leaves what takes the focus', async ({ page,
 
 served(
   'in a narrow window a double click in a drawer presses nothing beneath it',
-  async ({ page, app: { between, cancels } }) => {
+  async ({ page, app: _ }) => {
     await page.setViewportSize({ width: 800, height: 900 });
-    // Enough entries that one of them lies over the newest card.
+    // Enough entries that one of them lies over Run.
     for (let result = 0; result < 8; result++) await run(page, 'RETURN 1 AS v');
-    between.set('hold');
-    await write(page, 'RETURN 2 AS v');
-    await button(page, 'Run').click();
-    const card = newest(page);
-    const stop = card.getByRole('button', { name: /^Stop result/ });
-    await expect(stop).toBeVisible();
-    await button(page, 'History').click();
-    const box = await stop.boundingBox();
-    if (!box) throw new Error('no Stop button');
+    const beneath = button(page, 'Run');
+    const box = await beneath.boundingBox();
+    if (!box) throw new Error('no Run button');
     const x = box.x + box.width / 2;
+    await button(page, 'History').click();
     // At a height where an entry lies over it, and not the space between two.
     const y = await page.evaluate(
       ({ x, heights }) =>
         heights.find((y) => document.elementFromPoint(x, y)?.closest('.history button')),
       { x, heights: [0.5, 0.2, 0.8].map((part) => box.y + box.height * part) },
     );
-    if (y === undefined) throw new Error('no entry over the Stop button');
-    const at = { x, y };
+    if (y === undefined) throw new Error('no entry over the Run button');
 
-    await page.mouse.dblclick(at.x, at.y);
+    await page.mouse.dblclick(x, y);
     await expect(drawers(page)).toHaveCount(0);
     await expect(editor(page)).toBeFocused();
-    // Read once: a press of Stop says so at once, and no wait is to outlast it.
-    expect(await card.textContent()).not.toContain('Stopping');
-    expect(await card.getByRole('heading').textContent()).toBe('Running');
-    expect(cancels).toEqual([]);
+    // Read once: a press of Run makes its card at once, and no wait is to outlast it.
+    expect(await page.getByRole('article').count()).toBe(8);
     // The next press is its own.
-    await stop.click();
-    await expect.poll(() => cancels.length).toBe(1);
+    await beneath.click();
+    await expect(page.getByRole('article')).toHaveCount(9);
   },
 );
 

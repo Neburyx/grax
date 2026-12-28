@@ -1,4 +1,10 @@
 /* The rules of saved statements: the drawer, and the name asked for when one is saved. */
+dialog .clear-data-note,
+dialog .clear-data-note + p {
+  color: var(--text-2);
+  font-size: 12px;
+}
+
 /* Not those of the dialog that is opened from the drawer. */
 .saved [role="status"] p:not(dialog *) {
   margin: 0;
@@ -81,12 +87,6 @@
 .clear-data > [role="status"] {
   margin: 0;
   padding: 0 14px;
-  color: var(--text-2);
-  font-size: 12px;
-}
-
-dialog .clear-data-note,
-dialog .clear-data-note + p {
   color: var(--text-2);
   font-size: 12px;
 }

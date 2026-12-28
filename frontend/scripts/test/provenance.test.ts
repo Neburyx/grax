@@ -1,11 +1,11 @@
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
-  existsSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';

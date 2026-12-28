@@ -2,7 +2,7 @@ import { history, undo } from '@codemirror/commands';
 import { EditorSelection, EditorState } from '@codemirror/state';
 import { type createClient, RunRefused, type RunResult } from '@grax/client';
 import { type Cell, WireError } from '@grax/wire';
-import { createElement } from 'react';
+import { createElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { App, bring, newestOf } from '../src/app.tsx';
@@ -22,7 +22,9 @@ vi.mock('../src/state/schema.ts', async (original) => ({
 vi.mock('../src/views/theme-button.tsx', () => ({ ThemeButton: () => null }));
 
 // Each stands for itself where its place is, and says what it was given.
-vi.mock('../src/views/params.tsx', () => ({ Params: () => '[params]' }));
+vi.mock('../src/views/params.tsx', () => ({
+  Params: ({ children }: { children?: ReactNode }) => ['[params]', children],
+}));
 vi.mock('../src/views/save.tsx', () => ({
   Save: ({ text }: { text: () => string }) => `[save ${JSON.stringify(text())}]`,
 }));
@@ -873,20 +875,24 @@ describe('the places left for later controls', () => {
 
   it('are after Run, Explain and Profile, which take no press when Run takes none', () => {
     for (const busy of [false, true]) {
-      const buttons = [...actions(busy).matchAll(/<button[^>]*>([^<]*)<\/button>/g)];
-      expect(buttons.map(([, name]) => name)).toEqual(['Run', 'Explain', 'Profile']);
-      for (const [button] of buttons) {
+      const all = [...actions(busy).matchAll(/<button[^>]*>.*?<\/button>/g)].map(([tag]) => tag);
+      const buttons = all.filter((button) => !button.includes('role="switch"'));
+      // Without the picture and the hint of the shortcut, which are no part of the name.
+      const name = (button: string) =>
+        button.replace(/<(svg|span)\b.*?<\/\1>/g, '').replace(/<[^>]*>/g, '');
+      expect(buttons.map(name)).toEqual(['Run', 'Explain', 'Profile']);
+      for (const button of buttons) {
         expect(button).toContain(`aria-disabled="${busy}"`);
         expect(button.includes('aria-describedby="busy"')).toBe(busy);
         // One main action.
-        expect(button.includes('class="run"')).toBe(button.endsWith('>Run</button>'));
+        expect(button.includes('class="btn run"')).toBe(name(button) === 'Run');
       }
     }
   });
 
   it('are in the actions of the editor, for the parameters and for saving', () => {
     const drawn = actions(false);
-    expect(drawn).toContain('[save &quot;&quot;][params]<p id="busy"');
+    expect(drawn).toContain('[params][save &quot;&quot;]<p id="busy"');
   });
 
   it('are on an ended card, before the offer of Read-only, and not on a running one', () => {
@@ -906,7 +912,7 @@ describe('the places left for later controls', () => {
     const running = { id: 7, statement: 'a' };
     const end = { mark: 'Saved' as const, said: [], suggest: true as const };
     expect(card({ ...running, end })).toMatch(
-      /\[download 7\]\[pin 7 object\]<button[^>]*>Turn on Read-only</,
+      /\[download 7\].*\[pin 7 object\].*>Turn on Read-only</,
     );
     expect(card(running)).not.toMatch(/download|pin 7/);
   });

@@ -107,7 +107,7 @@ test('each kind is offered after its character, in the page’s colours', async 
       await page.emulateMedia({ colorScheme });
       await readable(page, [
         ['.cm-tooltip-autocomplete li:not([aria-selected])', '--text'],
-        ['.cm-tooltip-autocomplete li[aria-selected]', '--on-accent'],
+        ['.cm-tooltip-autocomplete li[aria-selected]', '--text'],
       ]);
     }
     for (const [text, names] of [

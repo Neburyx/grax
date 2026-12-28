@@ -65,6 +65,7 @@ use crate::eval::{
 use crate::explain::render_plan_with_caps;
 use crate::label_bitmap::LabelBitmaps;
 use crate::logical::AggregateItem;
+use crate::node_grouping::checked_labels;
 use crate::optimize::{
     can_equal, list_source, match_pushed_in, Items, ListSource, SeekAtom, SeekSource, ValueSource,
 };
@@ -3252,7 +3253,13 @@ where
                     Some(total) => self.compile_stored_count(group, total, items)?,
                     None => {
                         let child = self.compile_plan(input)?;
-                        self.compile_aggregate(group, child, items, *by_node)?
+                        let labels = by_node.map(|slot| checked_labels(input, slot));
+                        let unique = match &labels {
+                            Some(labels) => self.unique_key(labels, items)?,
+                            None => None,
+                        };
+                        let by_node = by_node.map(|slot| (slot, unique));
+                        self.compile_aggregate(group, child, items, by_node)?
                     }
                 };
                 Ok(self.maybe_distinct(group, op, *distinct, slots))
@@ -4655,7 +4662,7 @@ where
         group: usize,
         child: BoxedOp<'t, P>,
         items: &[AggregateItem],
-        by_node: Option<Slot>,
+        by_node: Option<(Slot, Option<usize>)>,
     ) -> Result<(BoxedOp<'t, P>, Vec<usize>), ExecError> {
         let mut groups: Vec<GroupColumn<'t>> = Vec::new();
         let mut aggs: Vec<AggColumn<'t>> = Vec::new();
@@ -4687,14 +4694,56 @@ where
         }
         let id = self.fresh_id_for(group);
         let mut aggregate = Aggregate::new(id, child, groups, aggs, self.db);
-        if let Some(slot) = by_node {
+        if let Some((slot, unique)) = by_node {
             aggregate = aggregate.grouping_by_node(slot.0);
+            if let Some(key) = unique {
+                aggregate = aggregate.with_unique_key(key);
+            }
             if let Some((_, told)) = &self.keys_each_row {
                 aggregate = aggregate.telling_when_by_key(Rc::clone(told));
             }
         }
         let op: BoxedOp<'t, P> = self.maybe_timed(id, Box::new(aggregate));
         Ok((op, out_slots))
+    }
+
+    /// The grouping key, counted among `items`' keys, that no two nodes with one of `labels`
+    /// share a value of: a property with an `Online` index on such a label that holds as many
+    /// entries as different values. Equal values have one index key, so no value is then held
+    /// twice. The counts are read from the snapshot that gives the rows and the keys, and are
+    /// trusted as a seek trusts the index's entries.
+    fn unique_key(
+        &self,
+        labels: &[LabelId],
+        items: &[AggregateItem],
+    ) -> Result<Option<usize>, ExecError> {
+        if !self.view.reads_one_snapshot() {
+            return Ok(None);
+        }
+        let indexes = grax_index::PropIndex::new(self.view);
+        for (at, item) in items.iter().filter(|item| !item.is_aggregate).enumerate() {
+            let ExprKind::PropertyAccess(_, name) = &item.expr.kind else {
+                continue;
+            };
+            let Some(prop) = self.catalog.propkey_id(name)? else {
+                continue;
+            };
+            for &label in labels {
+                let key = IndexKey { label, prop };
+                let Some(index) = grax_index::Index::selected_index(&indexes, key) else {
+                    continue;
+                };
+                let (id, generation) = (index.index_id.get(), index.generation.get());
+                if self.view.index_entry_count(id, generation)?
+                    == self.view.index_distinct_count(id, generation)?
+                {
+                    #[cfg(test)]
+                    crate::node_grouping::tests::PROVEN.set(Some(at));
+                    return Ok(Some(at));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Where an aggregation writes `item`: a fresh slot, or the next segment's for a `WITH`.

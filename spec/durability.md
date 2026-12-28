@@ -681,8 +681,10 @@ the write lane.
     one entry count for each indexed value of a generation; an index write reads that count and
     searches no range. A count that is lost leaves the index's total of different values wrong once
     another entry of its value is added, and a later ordinary removal of that value is refused as
-    `Corrupt`; dropping and creating the index again rebuilds the counts. Version 5 otherwise keeps
-    what version 4 holds.
+    `Corrupt`; dropping and creating the index again rebuilds the counts. Until then the total of
+    different values can also equal the number of entries by mistake, and a statement that groups
+    by that property can show one value in several groups. Version 5 otherwise keeps what version 4
+    holds.
     **A store created before schema version 5 cannot be opened and no migration exists: create a new
     store and load the data again.** Version 4 keeps the version 2 layout (no `in_pair` or
     `node_total_degree` table) and, as version 3 introduced, records which storage engine created

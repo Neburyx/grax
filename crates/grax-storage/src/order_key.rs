@@ -553,6 +553,57 @@ mod phase5_tests {
 
     // ---- string encoding: escaping, terminator, prefix bounds ---------------------------------
 
+    /// A unique index is taken to mean that no two of its nodes hold values that group together,
+    /// and no two values with one key that would not.
+    #[test]
+    fn two_values_have_one_key_exactly_where_they_group_together() {
+        const P53: i64 = 1 << 53;
+        let mut values: Vec<Value> = [false, true].map(Value::Bool).into();
+        values.extend([i64::MIN, -1, 0, 1, P53, P53 + 1, i64::MAX - 1, i64::MAX].map(int));
+        values.extend(
+            [
+                f64::NEG_INFINITY,
+                -9_223_372_036_854_775_808.0,
+                -1.0,
+                -0.0,
+                0.0,
+                f64::MIN_POSITIVE,
+                f64::from_bits(1),
+                1.0,
+                1.5,
+                P53 as f64,
+                (P53 + 2) as f64,
+                9_223_372_036_854_775_808.0,
+                f64::INFINITY,
+                f64::NAN,
+                -f64::NAN,
+                f64::from_bits(0x7ff0_0000_0000_0001),
+            ]
+            .map(float),
+        );
+        let text = [
+            "", "0", "1", "true", "a", "a\0", "a\0\0", "A", "\u{e9}", "e\u{301}",
+        ];
+        values.extend(text.map(|s| Value::Str(s.to_string())));
+        for a in &values {
+            for b in &values {
+                assert_eq!(
+                    encode(a).unwrap() == encode(b).unwrap(),
+                    grax_core::cmp::group_eq(a, b),
+                    "{a:?} {b:?}"
+                );
+            }
+        }
+        // The other kinds have no key, and an online index takes no node that holds one.
+        let others = [
+            Value::Null,
+            Value::Bytes(vec![1]),
+            Value::List(vec![int(1)]),
+            Value::Map(Default::default()),
+        ];
+        assert!(others.iter().all(|value| encode(value).is_err()));
+    }
+
     #[test]
     fn ab_is_less_than_abc() {
         assert!(

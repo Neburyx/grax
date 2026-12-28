@@ -9,6 +9,27 @@ use std::cell::{Cell, RefCell};
 type Hook = Box<dyn FnMut()>;
 
 thread_local! {
+    /// The partial groups opened directly and those looked for by key.
+    static OPENED: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+}
+
+/// How many partial groups opened a group directly, and how many looked for theirs by key, on the
+/// calling thread since the last call.
+pub fn take_group_openings() -> (u32, u32) {
+    OPENED.replace((0, 0))
+}
+
+pub(crate) fn count_group_opening(direct: bool) {
+    OPENED.with(|opened| {
+        let (opened_directly, looked_for) = opened.get();
+        opened.set((
+            opened_directly + u32::from(direct),
+            looked_for + u32::from(!direct),
+        ));
+    });
+}
+
+thread_local! {
     /// The installed mutation hook.
     static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
     /// Bumped by every [`set_on_mutation`], so [`on_mutation`] can tell its hook was replaced.

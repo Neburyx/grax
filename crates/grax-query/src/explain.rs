@@ -30,6 +30,7 @@ use grax_traverse::Caps;
 
 use crate::bind::{BoundLabel, BoundPropKey};
 use crate::capability::{UNWIND_LIMITS_ID, UNWIND_PLAN_SHAPE_ID, UNWIND_SUBSET_ID};
+use crate::node_grouping::checked_labels;
 use crate::physical::{default_caps_for, PhysicalOp, PhysicalPlan, PhysicalVarTarget};
 use crate::querylog::{log_query, QueryLogCtx};
 use crate::statement::StatementModifier;
@@ -540,8 +541,12 @@ fn render_physical_plan(plan: &PhysicalPlan, next_id: &mut usize, caps: Caps) ->
         } => {
             let id = next(next_id);
             let mut args = vec![arg("distinct", distinct), arg("items", items)];
-            if by_node.is_some() {
+            if let Some(slot) = by_node {
                 args.push(public_arg("grouped_by", "node"));
+                // Whether a key is unique is found out when the statement runs.
+                if !checked_labels(input, *slot).is_empty() {
+                    args.push(public_arg("unique_key", "checked_at_run"));
+                }
             }
             PlanNode {
                 id,

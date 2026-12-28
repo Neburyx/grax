@@ -32,8 +32,6 @@ const MOST_NEW_PERCENT: u64 = 95;
 const FEWEST_AHEAD: usize = 1 << 16;
 /// What one node's keys are taken to be charged, to size a piece by.
 const KEYS_GUESS: usize = 64;
-/// The room beyond a group's two copies of its key that one merge step may take.
-const SPARE: usize = 1024;
 
 /// The nodes to read ahead where the table has `room`, which grows as groups leave it: as many
 /// as it is likely to hold.
@@ -284,6 +282,18 @@ impl Accumulator {
         db: DatabaseId,
         reservation: &mut Reservation,
     ) -> Result<bool, TraverseError> {
+        self.take_in(other, earlier, db, reservation, false)
+    }
+
+    /// [`Accumulator::merge`]; with `paid`, `reservation` holds `other`'s values already.
+    fn take_in(
+        &mut self,
+        other: Accumulator,
+        earlier: bool,
+        db: DatabaseId,
+        reservation: &mut Reservation,
+        paid: bool,
+    ) -> Result<bool, TraverseError> {
         match (&mut self.state, other.state) {
             (State::Count(n), State::Count(more)) => {
                 *n = n
@@ -335,15 +345,19 @@ impl Accumulator {
                     }
                 };
                 if takes {
-                    reservation.try_grow(cell_bytes(&theirs, 0)?)?;
+                    if !paid {
+                        reservation.try_grow(cell_bytes(&theirs, 0)?)?;
+                    }
                     if let Some(old) = best.replace(theirs) {
                         reservation.shrink(cell_bytes(&old, 0)?);
                     }
+                } else if paid {
+                    reservation.shrink(cell_bytes(&theirs, 0)?);
                 }
                 return Ok(takes);
             }
             (State::Collect(items), State::Collect(more)) => {
-                for item in &more {
+                for item in more.iter().filter(|_| !paid) {
                     reservation.try_grow(cell_bytes(item, 0)? + size_of::<EvalCell>())?;
                 }
                 items.extend(more);
@@ -432,41 +446,48 @@ impl<P: ProfileSink> Aggregate<'_, P> {
                 return Ok(());
             };
             let mut cells: Vec<EvalCell> = keys.next().unwrap_or_default();
-            let mut read_ahead = !cells.is_empty();
-            if !read_ahead {
-                cells = self.keys_of(slot, partial.node, frame)?;
-            }
-            let own = keys_bytes(&cells)?;
-            // Keys read ahead must not take the room the groups need, a group holding its key
-            // twice: they are let go, and no more are read, while that much is still free.
-            let free = ctx.governor.cap().saturating_sub(ctx.governor.in_use());
-            let needed = held
-                .saturating_add(own.saturating_mul(2))
-                .saturating_add(SPARE);
-            if held > 0 && free < needed {
-                charge.shrink(held);
-                (keys, held, ahead) = (Vec::new().into_iter(), 0, false);
-                read_ahead = false;
+            let read_ahead = !cells.is_empty();
+            let mut values = 0;
+            for acc in &partial.accs {
+                values += acc.held_bytes()?;
             }
             let mut bytes = entry_bytes(partial.accs.len()) - merge_bytes(partial.accs.len());
-            for acc in &partial.accs {
-                bytes += acc.held_bytes()?;
-            }
             if read_ahead {
+                let own = keys_bytes(&cells)?;
                 bytes += own;
                 held -= own;
             }
             charge.shrink(bytes);
-            let alone = unique_key
-                .and_then(|key| cells.get(key))
-                .is_some_and(|cell| !matches!(cell, EvalCell::Value(Value::Null)));
-            #[cfg(any(test, feature = "control-test"))]
-            crate::control_test::count_group_opening(alone);
-            let group = if alone {
-                self.push(cells, 0, table, reservation)?
-            } else {
-                self.open(cells, index, table, reservation)?
+            // A group refused while keys are held takes their room and is tried again.
+            let group = loop {
+                if cells.is_empty() {
+                    cells = self.keys_of(slot, partial.node, frame)?;
+                }
+                let alone = unique_key
+                    .and_then(|key| cells.get(key))
+                    .is_some_and(|cell| !matches!(cell, EvalCell::Value(Value::Null)));
+                #[cfg(test)]
+                tests::at_open(ctx.governor);
+                let cells = std::mem::take(&mut cells);
+                let opened = if alone {
+                    self.push(cells, 0, table, reservation)
+                } else {
+                    self.open(cells, index, table, reservation)
+                };
+                match opened {
+                    Err(TraverseError::Resource(_)) if held > 0 => {
+                        charge.shrink(held);
+                        (keys, held, ahead) = (Vec::new().into_iter(), 0, false);
+                    }
+                    opened => {
+                        #[cfg(any(test, feature = "control-test"))]
+                        crate::control_test::count_group_opening(alone);
+                        break opened?;
+                    }
+                }
             };
+            // What the partial's values are charged goes with them: merging takes no more room.
+            charge.hand_over(reservation, values);
             if since.len() <= group {
                 since.resize_with(group + 1, || vec![u64::MAX; partial.since.len()]);
             }
@@ -474,7 +495,7 @@ impl<P: ProfileSink> Aggregate<'_, P> {
                 let row = partial.since.get(i).copied().unwrap_or_default();
                 let held = since[group].get(i).copied().unwrap_or_default();
                 let acc = &mut table[group].accs[i];
-                if acc.merge(other, row < held, self.db, reservation)? {
+                if acc.take_in(other, row < held, self.db, reservation, true)? {
                     since[group][i] = row;
                 }
             }
@@ -502,7 +523,9 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
-    use grax_core::{CancellationToken, DatabaseId, MemoryGovernor, MemoryOwner, NodeId, Value};
+    use grax_core::{
+        CancellationToken, DatabaseId, MemoryGovernor, MemoryOwner, NodeId, Reservation, Value,
+    };
 
     use super::{Aggregate, SAMPLE_ROWS};
     use crate::aggregate::{AggColumn, AggKind, Folded, GroupColumn, Parts};
@@ -516,6 +539,21 @@ mod tests {
     thread_local! {
         /// The nodes this thread's folds read ahead together, in place of what room allows.
         pub(super) static PIECE: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    thread_local! {
+        /// The bytes to be left free when this thread next opens a group.
+        static LEFT_AT_OPEN: Cell<Option<usize>> = const { Cell::new(None) };
+        static TAKEN: RefCell<Option<Reservation>> = const { RefCell::new(None) };
+    }
+
+    /// Another statement taking room just before a group is opened.
+    pub(super) fn at_open(governor: &MemoryGovernor) {
+        if let Some(left) = LEFT_AT_OPEN.take() {
+            let take = governor.cap() - governor.in_use() - left;
+            let taken = governor.try_reserve(MemoryOwner::Query, take).unwrap();
+            TAKEN.set(Some(taken));
+        }
     }
 
     /// `run` with keys read ahead `nodes` at a time.
@@ -582,8 +620,12 @@ mod tests {
         /// Two keys in place of one: the node's number, `null` from node 30 on, and its number
         /// modulo 3. With `true`, the first is said to be unique.
         two_keys: Option<bool>,
-        /// Nodes from this id on have a long key of their own; those below share one.
-        long_keys_from: Option<u64>,
+        /// Nodes from this id on have a key of their own, this long; those below share one.
+        long_keys: Option<(u64, usize)>,
+        /// The long keys are lists of integers, not strings.
+        listed: bool,
+        /// What is charged when the first group comes out.
+        charged: Rc<Cell<usize>>,
         /// The nodes whose first key was read, in that order.
         read: Rc<RefCell<Vec<u64>>>,
     }
@@ -650,7 +692,7 @@ mod tests {
     ) -> Result<Vec<String>, TraverseError> {
         let cancel = watch.cancel.clone();
         let read = Rc::clone(&watch.read);
-        let long_from = watch.long_keys_from;
+        let (long, listed) = (watch.long_keys, watch.listed);
         let key = GroupColumn {
             key: Box::new(move |frame: &Frame| {
                 if let Some(cancel) = &cancel {
@@ -660,11 +702,17 @@ mod tests {
                     read.borrow_mut().push(id.0);
                 }
                 Ok(match frame.get(0) {
-                    EvalCell::NodeRef(id) if long_from.is_some_and(|from| id.0 >= from) => {
-                        EvalCell::Value(Value::Str(format!("{:010000}", id.0)))
-                    }
-                    EvalCell::NodeRef(_) if long_from.is_some() => EvalCell::Value(Value::Int(0)),
-                    EvalCell::NodeRef(id) => EvalCell::Value(Value::Int((id.0 % 5) as i64)),
+                    EvalCell::NodeRef(id) => match long {
+                        Some((from, len)) if id.0 >= from && listed => {
+                            let items = vec![Value::Int(id.0 as i64); len];
+                            EvalCell::Value(Value::List(items))
+                        }
+                        Some((from, len)) if id.0 >= from => {
+                            EvalCell::Value(Value::Str(format!("{:0len$}", id.0)))
+                        }
+                        Some(_) => EvalCell::Value(Value::Int(0)),
+                        None => EvalCell::Value(Value::Int((id.0 % 5) as i64)),
+                    },
                     _ => EvalCell::Value(Value::Null),
                 })
             }),
@@ -733,17 +781,23 @@ mod tests {
         let mut out = Vec::new();
         let result = loop {
             match op.next(&mut frame, &ctx) {
-                Ok(true) => out.push(format!(
-                    "{:?}",
-                    (2..2 + width + kinds.len())
-                        .map(|slot| frame.get(slot))
-                        .collect::<Vec<_>>()
-                )),
+                Ok(true) => {
+                    if out.is_empty() {
+                        watch.charged.set(governor.in_use());
+                    }
+                    out.push(format!(
+                        "{:?}",
+                        (2..2 + width + kinds.len())
+                            .map(|slot| frame.get(slot))
+                            .collect::<Vec<_>>()
+                    ));
+                }
                 Ok(false) => break Ok(out),
                 Err(error) => break Err(error),
             }
         };
         drop(op);
+        TAKEN.take();
         assert_eq!(governor.in_use(), 0);
         result
     }
@@ -844,36 +898,91 @@ mod tests {
         assert_eq!(*read.borrow(), [6, 7, 8, 9, 2, 3, 4, 5, 0, 1]);
     }
 
+    /// Nodes `from` 1000 on, then those below it, each met twice.
+    fn long_then_short(long: u64, short: u64) -> Vec<Row> {
+        let nodes = (1000..1000 + long).chain(0..short);
+        nodes
+            .clone()
+            .chain(nodes)
+            .map(|n| (Some(n), EvalCell::Value(Value::Int(1))))
+            .collect()
+    }
+
+    /// `rows` summed by node with long keys, at `cap`, reading ahead `ahead` nodes at a time.
+    fn long_keys(
+        rows: &[Row],
+        (len, listed): (usize, bool),
+        cap: usize,
+        ahead: usize,
+        read: &Rc<RefCell<Vec<u64>>>,
+    ) -> Result<Vec<String>, TraverseError> {
+        let watch = Watch {
+            long_keys: Some((1000, len)),
+            listed,
+            read: Rc::clone(read),
+            ..Watch::default()
+        };
+        in_pieces(ahead, || {
+            run(rows, &[AggKind::Sum], Some(SAMPLE_ROWS), cap, watch)
+        })
+    }
+
     #[test]
     fn reading_keys_ahead_refuses_no_statement_that_fits_without() {
-        // Ten nodes seen first need a large group each; the two hundred after them, read ahead
-        // before them by id, share one.
-        let rows: Vec<Row> = (1000..1010)
-            .chain(0..200)
-            .chain(1000..1010)
-            .chain(0..200)
-            .map(|n| (Some(n), EvalCell::Value(Value::Int(1))))
-            .collect();
-        let mut fitted = 0;
-        for cap in (100_000..600_000).step_by(1499) {
-            let run = |nodes| {
-                in_pieces(nodes, || {
-                    let watch = Watch {
-                        long_keys_from: Some(1000),
-                        ..Watch::default()
-                    };
-                    run(&rows, &[AggKind::Sum], Some(SAMPLE_ROWS), cap, watch)
-                })
-            };
-            let Ok(without) = run(0) else {
-                continue;
-            };
-            fitted += 1;
-            for nodes in [8, 1000] {
-                assert_eq!(run(nodes).unwrap(), without, "cap {cap}, {nodes}");
+        // The nodes seen first need a large group each, a list taking more as a key than as a
+        // value; those after them, read ahead before them by id, share one.
+        let read = Rc::default();
+        for (long, short, key) in [(10, 200, (10_000, false)), (1, 600, (5_000, true))] {
+            let rows = long_then_short(long, short);
+            let mut fitted = 0;
+            for cap in (60_000..600_000).step_by(1499) {
+                let Ok(without) = long_keys(&rows, key, cap, 0, &read) else {
+                    continue;
+                };
+                fitted += 1;
+                for ahead in [8, 1000] {
+                    let found = long_keys(&rows, key, cap, ahead, &read);
+                    assert_eq!(found.unwrap(), without, "cap {cap}, {ahead}, {key:?}");
+                }
             }
+            assert!(fitted > 0);
         }
-        assert!(fitted > 0);
+    }
+
+    #[test]
+    fn room_taken_by_another_is_made_up_from_the_keys_read_ahead() {
+        let rows = long_then_short(1, 200);
+        let read = Rc::default();
+        let expected = long_keys(&rows, (2_000, false), 1 << 20, 0, &read).unwrap();
+        LEFT_AT_OPEN.set(Some(100));
+        let found = long_keys(&rows, (2_000, false), 1 << 20, 1000, &read);
+        assert_eq!(found.unwrap(), expected);
+    }
+
+    #[test]
+    fn a_large_key_that_fits_costs_no_second_read_of_the_others() {
+        let rows = long_then_short(1, 50);
+        let read = Rc::default();
+        long_keys(&rows, (60_000, false), 170_000, 1000, &read).unwrap();
+        assert_eq!(read.borrow().len(), 51);
+    }
+
+    #[test]
+    fn merged_groups_are_charged_what_folding_by_key_charges() {
+        let rows = rows();
+        let charged = |by_node: Option<u64>, kinds: &[AggKind], ahead| {
+            let watch = Watch::default();
+            let charged = Rc::clone(&watch.charged);
+            in_pieces(ahead, || {
+                run(&rows, kinds, by_node, 1 << 24, watch).unwrap()
+            });
+            charged.get()
+        };
+        let kinds = ordered(&EVERY);
+        let by_key = charged(None, &kinds, 0);
+        for ahead in [0, 8, 41] {
+            assert_eq!(charged(Some(SAMPLE_ROWS), &kinds, ahead), by_key, "{ahead}");
+        }
     }
 
     #[test]

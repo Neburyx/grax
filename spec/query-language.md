@@ -156,6 +156,8 @@ primary     := integer | float | string | TRUE | FALSE | NULL | parameter | iden
              | ident '(' ( '*' | [ expr ( ',' expr )* ] ) ')'
              | '(' expr ')'
              | '[' [ expr ( ',' expr )* ] ']'
+             | case
+case        := CASE [ expr ] WHEN expr THEN expr ( WHEN expr THEN expr )* [ ELSE expr ] END
 ```
 
 The shape above is the Grax reading of the openCypher expression grammar; where it differs from the
@@ -207,26 +209,36 @@ Consequences stated as rules (each follows from the table):
   a literal other than `null`, a list literal and a variable-length relationship's variable. A name never
   used is carried by nothing.
 - **List literal** `[e1, e2, ...]`, possibly empty; a trailing comma is an error. [oC]
-- **Function call** `name(args)`; any identifier is a syntactically valid name and the argument list may be
+- **Function call** `name(args)`; any identifier but `case` (below) is a syntactically valid name and the argument list may be
   empty; names are not resolved at parse time. A single argument `*` is accepted for **any** function name (only `count(*)` is meaningful; the name is checked later); `*` may not be mixed with other arguments and may not appear elsewhere in an expression. [Grax decision (§9.10)]
 - **Property access on a call result** `foo().bar` is a property access whose base is the call. [oC]
 - **Arithmetic and string concatenation** `+` is both numeric addition and string concatenation; the
   grammar does not distinguish them. [oC]
 - **Predicates** `IS NULL`, `IS NOT NULL`, `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`. `IS` must be
   followed by `NULL` or `NOT NULL`; `STARTS` and `ENDS` must be followed by `WITH`. [oC]
+- **`CASE`** in the simple form `CASE x WHEN v THEN r ... END` and the searched form
+  `CASE WHEN p THEN r ... END`, with one `WHEN` or more, one value after each, and an optional
+  `ELSE r` before `END`; every part is an expression. [oC] `CASE`, `WHEN`, `THEN`, `ELSE` and `END`
+  are not keywords. Where an expression starts, `case` opens a `CASE` only when the next token is a
+  literal, a parameter, an identifier, `(`, `[` or `NOT`, and is otherwise a name (`case - 1`,
+  `case.x`, `case IN l`), so `case(1)` is not a function call; elsewhere (a label, a property key,
+  an alias) it is always a name; `WHEN` directly after `CASE` starts the searched form, and
+  `when`, `then`, `else` and `end` are names wherever an expression starts, so a variable named
+  `case` or `when` is written in parentheses where a `CASE` would otherwise read it as the word.
+  [Grax decision]
 - Constructs openCypher has and Grax v1 does not parse (each is rejected at the first token that cannot
   continue the rule above; for `count(DISTINCT x)` that token is `DISTINCT`): `XOR`, `^`, unary `+`, `=~`, map literals as
-  expressions, indexing and slicing `x[i]` `x[i..j]`, `CASE`, list comprehensions and pattern
+  expressions, indexing and slicing `x[i]` `x[i..j]`, list comprehensions and pattern
   comprehensions, quantifiers, pattern predicates, `count(DISTINCT x)`, namespaced function names,
   `EXISTS { }`. Each is rejected with the ordinary structural error (6.1), except `^` and `=~`, which are lexical *unexpected character* errors (at `^` and at `~`; the `=` of `=~` lexes as `Eq`). [Grax decision (§9.10)]
 
 ### 3.3 Abstract shape (what a golden checks)
 
-Node and field names in 3.3, 5.8 and 8 are descriptive; a conforming golden maps them one-to-one onto the implementation's names (binary operators `Eq Neq Lt Lte Gt Gte Add Sub Mul Div Mod And Or StartsWith EndsWith Contains`; unary `Neg`, `Not`; `IsNull{expr, negated}`; `InList{expr, list}`; `Literal` carries an Int, Float, Str, Bool or Null value). [Grax decision (§9.14)]
+Node and field names in 3.3, 5.8 and 8 are descriptive; a conforming golden maps them one-to-one onto the implementation's names (binary operators `Eq Neq Lt Lte Gt Gte Add Sub Mul Div Mod And Or StartsWith EndsWith Contains`; unary `Neg`, `Not`; `IsNull{expr, negated}`; `InList{expr, list}`; `Case{operand, branches, otherwise}`, where `operand` and `otherwise` are optional and `branches` is a list of `WHEN` and `THEN` pairs; `Literal` carries an Int, Float, Str, Bool or Null value). [Grax decision (§9.14)]
 
 The syntax tree for an expression has these node kinds: `Literal`, `Parameter`, `Variable`,
 `PropertyAccess(base, key)`, `LabelTest(base, labels)`, `ListLiteral(items)`, `FunctionCall(name, args)`,
-`Wildcard`, `Unary(op, operand)` with `op` in {negation, not}, `Binary(op, lhs, rhs)` with `op` in {add,
+`Wildcard`, `Case(operand, branches, otherwise)`, `Unary(op, operand)` with `op` in {negation, not}, `Binary(op, lhs, rhs)` with `op` in {add,
 subtract, multiply, divide, modulo, equal, not-equal, less, less-or-equal, greater, greater-or-equal,
 and, or, starts-with, ends-with, contains}, `IsNull(operand, negated)`, `InList(operand, list)`. Each node
 carries a span. The span rules:
@@ -238,7 +250,7 @@ carries a span. The span rules:
   operand to the end of the right operand. `IsNull`: from the start of the operand to the end of `NULL`.
   `PropertyAccess`: from the start of the base to the end of the key. `LabelTest`: from the start of the
   base to the end of the last label. `FunctionCall`: from the name to the closing `)`. `ListLiteral`:
-  from `[` to `]`. [Grax decision (§9.14)]
+  from `[` to `]`. `Case`: from `CASE` to `END`. [Grax decision (§9.14)]
 
 Maximum size: an expression nested more than **64** levels deep, or with a tree more than **96** high, is an
 error (6.3). [Grax decision (§9.15)]
@@ -473,6 +485,17 @@ All of this is [Grax decision (§9.14)] (openCypher defines no abstract syntax o
   Other operands, lists among them, and integer overflow yield `NULL`; in a write clause, a `WITH`
   item or a sort key of a `WITH` of a writing statement the statement fails instead
   (`value-semantics.md` §2).
+- `CASE` takes the `THEN` of the first `WHEN` that matches, else the `ELSE`, else `NULL`. In the
+  simple form a `WHEN` matches when its value equals the operand as `=` does: `NULL` matches
+  nothing, `NaN` does not match itself, an integer matches a float of the same value (`1` and
+  `1.0`), and `'1'` does not match `1`; the operand is evaluated once. In the searched form a
+  `WHEN` matches when it is `true`; `false` and `NULL` do not match. A `WHEN` of any other type
+  fails the statement in the places `value-semantics.md` §2 names (in a statement that writes: a
+  write clause, a `WITH` item, an `UNWIND` source, a sort key of a `WITH`) and elsewhere does not
+  match. `WHEN`s are evaluated in the order written until one matches, and no other `THEN` or
+  `ELSE` is evaluated, so an error of evaluation there does not occur. A part that is not
+  evaluated is still bound: an unknown variable there is refused, and a parameter there must be
+  supplied. The branches may give values of different types. [oC; Grax decision]
 - Returning a list that `collect` built copies it, so it needs about twice the list's size of the
   statement's memory budget.
 - The variable of a variable-length relationship is a list of relationships.
@@ -538,11 +561,12 @@ and the position.
 An expression is parsed through one entry point; each active entry is one level of nesting. The levels are
 entered by: the whole expression, each parenthesised sub-expression, each operand of a prefix `NOT` or `-`,
 the right operand of a binary operator, each function argument, each list element, each property-map value,
-and the argument expressions of `SKIP`, `LIMIT`, `WHERE`. The limit is 64 levels.
+the argument expressions of `SKIP`, `LIMIT`, `WHERE`, and each part of a `CASE` (its operand, each
+`WHEN` and `THEN`, and the `ELSE`). The limit is 64 levels.
 
 A chain does not nest, but it can make the expression tree tall, so the **height** of the tree is limited
-too, to 96. A literal, parameter or variable has height 1. An operator, postfix, function call or list is one
-higher than its tallest operand, and parentheses add nothing. So `1 + 1 + ...` may have 96 terms. A run of
+too, to 96. A literal, parameter or variable has height 1. An operator, postfix, function call, list or `CASE` is one
+higher than its tallest operand or part, and parentheses add nothing. So `1 + 1 + ...` may have 96 terms. A run of
 `AND`, or of `OR`, is held as a balanced tree: n operands add at most log2(n), rounded up, to the tallest.
 A chain of more than 95 operators other than `AND` and `OR` (e.g. `+`) is refused; use `IN` or a list
 parameter instead of long chains.
@@ -623,7 +647,7 @@ the stored integer's.
 (`lexer.rs:475-489`). Decision: keep.
 
 **9.10. Expression subset.** The parser also accepts a lone `*` argument for any function name, not only `count` (`parser.rs:580-600`; the abstract-syntax documentation says the binder rejects other names); openCypher's `count(*)` is a dedicated production. The constructs listed in 3.2 as not parsed (`XOR`, `^`, unary `+`, `=~`,
-map literals as expressions, indexing and slicing, `CASE`, comprehensions, quantifiers, pattern
+map literals as expressions, indexing and slicing, comprehensions, quantifiers, pattern
 predicates, `count(DISTINCT x)`, namespaced functions). Code accepts none of them (`ast.rs:1-18`,
 `parser.rs:298-420`, `parser.rs:580-604`). The code comment states the list-literal is the single addition
 beyond the original scope. Decision: keep as a v1 subset.

@@ -5,7 +5,7 @@
 //! to this same file rather than new ones, keeping one
 //! snapshot file per kind of golden.
 
-use grax_query::{lex, parse, parse_statement};
+use grax_query::{lex, parse, parse_statement, ParseError};
 
 #[test]
 fn lex_match_where_return_clause() {
@@ -1099,4 +1099,90 @@ fn err_stmt_set_trailing_comma_is_a_clean_error() {
     let err = parse_statement("MATCH (a) SET a.x = 1, RETURN a").unwrap_err();
     insta::assert_debug_snapshot!(err);
     insta::assert_snapshot!(err.to_string());
+}
+
+#[test]
+fn expr_case_both_forms() {
+    let e = parse("case n.a WHEN 1 THEN 'one' when 2 then CASE WHEN n.b THEN 3 END Else $p end.k")
+        .unwrap();
+    insta::assert_debug_snapshot!(e);
+}
+
+/// `case` opens a `CASE` only before what can start an expression and cannot follow one, or `(`
+/// or `[`; the other words are names wherever an expression starts.
+#[test]
+fn the_words_of_a_case_are_not_reserved() {
+    let cases = [
+        "CASE (-1) WHEN 1 THEN 2 END",
+        "CASE [1] WHEN x THEN 2 END",
+        "CASE 'a' WHEN x THEN 2 END",
+        "CASE NOT x WHEN true THEN 2 END",
+        "CASE end WHEN then THEN end ELSE else END",
+        "CASE (when) WHEN (case) THEN (case) END",
+        "CASE CASE WHEN x THEN y END WHEN 1 THEN 2 END",
+    ];
+    for src in cases {
+        assert!(
+            format!("{:?}", parse(src).unwrap()).contains("Case {"),
+            "{src}"
+        );
+    }
+    let names = [
+        "case",
+        "case - 1",
+        "case -1",
+        "case.x",
+        "case:L",
+        "case * 2",
+        "case IN l",
+        "case IS NULL",
+        "case CONTAINS 'a'",
+        "case STARTS WITH 'a'",
+        "coalesce(case, when, then, else, end)",
+        "n.case + n.when + n.then + n.else + n.end",
+    ];
+    for src in names {
+        assert!(
+            !format!("{:?}", parse(src).unwrap()).contains("Case {"),
+            "{src}"
+        );
+    }
+    parse_statement("MATCH (case:case)-[when:then]->(else:end) RETURN case.x AS end ORDER BY end")
+        .unwrap();
+    parse_statement("MATCH (case) RETURN case ORDER BY case DESC").unwrap();
+}
+
+#[test]
+fn err_broken_case_says_what_it_expects() {
+    // The source, what is expected, and the text the error stands on (empty at the end).
+    let table = [
+        ("CASE x END", "WHEN", "END"),
+        ("CASE x ELSE 1 END", "WHEN", "ELSE"),
+        ("case (1)", "WHEN", ""),
+        ("CASE WHEN x END", "THEN", "END"),
+        ("CASE WHEN x, y THEN 1 END", "THEN", ","),
+        ("CASE x WHEN 1, 2 THEN 1 END", "THEN", ","),
+        ("CASE WHEN x THEN 1", "WHEN, ELSE or END", ""),
+        ("CASE WHEN x THEN 1 ELSE 2", "END", ""),
+        ("CASE x ELSE 2 WHEN 1 THEN 1 END", "WHEN", "ELSE"),
+        ("CASE WHEN x THEN 1 ELSE 2 ELSE 3 END", "END", "ELSE"),
+        ("CASE WHEN x THEN 1 ELSE 2 WHEN y THEN 3 END", "END", "WHEN"),
+        ("CASE x WHEN > 5 THEN 1 END", "an expression", ">"),
+    ];
+    for (src, expected, at) in table {
+        let Err(ParseError::UnexpectedToken {
+            expected: said,
+            span,
+            ..
+        }) = parse(src)
+        else {
+            panic!("{src}: {:?}", parse(src));
+        };
+        assert_eq!(
+            (said.as_str(), &src[span.start..span.end]),
+            (expected, at),
+            "{src}"
+        );
+        assert!(!at.is_empty() || span.start == src.len(), "{src}: {span}");
+    }
 }

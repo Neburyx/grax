@@ -32,7 +32,7 @@ use grax_core::{LabelId, PropKeyId, Value};
 use grax_index::{EstimateBasis, Index, IndexKey, Predicate, SelectedIndex};
 use grax_storage::{order_key, Catalog, GraphStats, StorageError};
 
-use crate::ast::{balanced_chain, BinaryOp, Expr, ExprKind};
+use crate::ast::{balanced_chain, case_parts, BinaryOp, Expr, ExprKind};
 use crate::bind::{
     BoundLabel, BoundPropKey, BoundRelType, BoundValueAnchor, BoundValueAnchorSource, Slot,
 };
@@ -2587,6 +2587,11 @@ fn collect_names(expr: &Expr, ids_too: bool, out: &mut HashSet<String>) {
             collect_names(expr, ids_too, out);
             collect_names(list, ids_too, out);
         }
+        ExprKind::Case {
+            operand,
+            branches,
+            otherwise,
+        } => case_parts(operand, branches, otherwise).for_each(|e| collect_names(e, ids_too, out)),
     }
 }
 

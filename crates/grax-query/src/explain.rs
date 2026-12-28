@@ -177,6 +177,18 @@ fn canonical_pushed_where_arg(key: &str, expressions: &[Expr]) -> PlanArg {
                 erase_spans(expr);
                 erase_spans(list);
             }
+            ExprKind::Case {
+                operand,
+                branches,
+                otherwise,
+            } => {
+                operand.iter_mut().for_each(|e| erase_spans(e));
+                for (when, then) in branches {
+                    erase_spans(when);
+                    erase_spans(then);
+                }
+                otherwise.iter_mut().for_each(|e| erase_spans(e));
+            }
             ExprKind::Literal(_)
             | ExprKind::Parameter(_)
             | ExprKind::Variable(_)

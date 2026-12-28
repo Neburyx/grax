@@ -26,7 +26,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{balanced_chain, BinaryOp, Expr, ExprKind};
+use crate::ast::{balanced_chain, case_parts, BinaryOp, Expr, ExprKind};
 use crate::bind::{
     BoundCreateClause, BoundCreateIndexStatement, BoundDeleteClause, BoundDropIndexStatement,
     BoundLabel, BoundNode, BoundParsedStatement, BoundPatternGraph, BoundProjection, BoundPropKey,
@@ -1106,6 +1106,11 @@ pub(crate) fn first_aggregate(expr: &Expr) -> Option<Span> {
         ExprKind::Binary { lhs, rhs, .. } => first_aggregate(lhs).or_else(|| first_aggregate(rhs)),
         ExprKind::IsNull { expr, .. } => first_aggregate(expr),
         ExprKind::InList { expr, list } => first_aggregate(expr).or_else(|| first_aggregate(list)),
+        ExprKind::Case {
+            operand,
+            branches,
+            otherwise,
+        } => case_parts(operand, branches, otherwise).find_map(first_aggregate),
     }
 }
 

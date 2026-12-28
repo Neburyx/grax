@@ -192,6 +192,17 @@ cases! {
     label_chain: TooDeep, format!("MATCH (n) RETURN n{}", ":A.a".repeat(LONG));
     not_chain: TooDeep, format!("RETURN {}true", "NOT ".repeat(LONG));
     minus_chain: TooDeep, format!("RETURN {}1", "- ".repeat(LONG));
+    nested_cases: TooDeep, format!(
+        "RETURN {}1{}", "CASE WHEN true THEN ".repeat(LONG), " END".repeat(LONG)
+    );
+    nested_case_operands: TooDeep, format!(
+        "RETURN {}1{}", "CASE ".repeat(LONG), " WHEN 1 THEN 1 END".repeat(LONG)
+    );
+    deepest_cases: Runs, format!(
+        "RETURN {}1{}", "CASE WHEN true THEN ".repeat(63), " END".repeat(63)
+    );
+    a_case_over_the_tallest_expression: TooDeep,
+        format!("MATCH (n) RETURN CASE WHEN {} THEN 1 END", tallest());
     // Each parenthesis stays within the parser's recursion limit; the chains inside add up.
     chains_nested_in_parentheses: TooDeep, format!(
         "RETURN {}1{}",

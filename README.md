@@ -149,8 +149,8 @@ Defined in [`spec/query-language.md`](spec/query-language.md). Supported, per th
 | Writing | `CREATE`, `SET` (property, labels, `=` and `+=` maps), `REMOVE`, `DELETE`, `DETACH DELETE` (5.5) |
 | Indexes | `CREATE INDEX ON :Label(property)` and `DROP INDEX ON :Label(property)` (5.7) |
 | Plans | `EXPLAIN` and `PROFILE` prefixes (5.1) |
-| Expressions | Boolean, comparison, arithmetic, `IS [NOT] NULL`, `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, lists, parameters (`$name`), function calls (3) |
-| Not supported | `MERGE`, `CALL`, `OPTIONAL MATCH` (rejected as unsupported, 6.1.1); comments; backtick-quoted names (2.1, 2.3); among others, `UNION`, `CASE`, `RETURN *`, `count(DISTINCT x)`, `[:A\|B]`, `-->`, named paths, map literals as values, `x[0]` and a `;` ending the query text sent to the server or the library (3.2, 4, 9) |
+| Expressions | Boolean, comparison, arithmetic, `IS [NOT] NULL`, `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, lists, parameters (`$name`), function calls, `CASE` (3) |
+| Not supported | `MERGE`, `CALL`, `OPTIONAL MATCH` (rejected as unsupported, 6.1.1); comments; backtick-quoted names (2.1, 2.3); among others, `UNION`, `RETURN *`, `count(DISTINCT x)`, `[:A\|B]`, `-->`, named paths, map literals as values, `x[0]` and a `;` ending the query text sent to the server or the library (3.2, 4, 9) |
 
 A `MATCH` that looks a node up by a value taken from `UNWIND` or `WITH` needs an online index on that
 label and property; without one the statement is refused. The library and the REPL name the label and

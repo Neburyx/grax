@@ -122,7 +122,42 @@ pub fn eval<R: QueryReadProduct>(
             Ok(bool_cell(is_null != *negated))
         }
         ExprKind::InList { expr, list } => eval_in_list(expr, list, frame, ctx),
+        ExprKind::Case {
+            operand,
+            branches,
+            otherwise,
+        } => eval_case(
+            operand.as_deref(),
+            branches,
+            otherwise.as_deref(),
+            frame,
+            ctx,
+        ),
     }
+}
+
+/// `CASE`: the `WHEN`s in the order written until one matches, then its `THEN`; if none does, the
+/// `ELSE`, or null. Nothing else is evaluated. An operand is evaluated once, and a `WHEN` matches
+/// it as `=` does; with no operand each `WHEN` is a predicate.
+fn eval_case<R: QueryReadProduct>(
+    operand: Option<&Expr>,
+    branches: &[(Expr, Expr)],
+    otherwise: Option<&Expr>,
+    frame: &Frame,
+    ctx: &EvalCtx<'_, R>,
+) -> Result<EvalCell, TraverseError> {
+    let operand = operand.map(|e| eval(e, frame, ctx)).transpose()?;
+    for (when, then) in branches {
+        let value = eval(when, frame, ctx)?;
+        let matched = match &operand {
+            Some(operand) => pred_eq_cell(operand, &value),
+            None => boolean(&value, "CASE WHEN", ctx)?,
+        };
+        if matched == Trilean::True {
+            return eval(then, frame, ctx);
+        }
+    }
+    otherwise.map_or_else(|| Ok(null()), |e| eval(e, frame, ctx))
 }
 
 /// Evaluate `expr` in boolean (`WHERE`) context, collapsing to a [`Trilean`]: `Bool(true)`→`True`,

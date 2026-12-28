@@ -53,7 +53,7 @@ use grax_traverse::{
     UnwindSource, VarLengthExpand, VarTarget, WriteClause,
 };
 
-use crate::ast::{Expr, ExprKind};
+use crate::ast::{case_parts, Expr, ExprKind};
 use crate::bind::{
     BoundCreateClause, BoundCreateNode, BoundDeleteClause, BoundLabel, BoundPropKey, BoundRelType,
     BoundRemoveClause, BoundRemoveItem, BoundSetClause, BoundSetItem, BoundValueAnchorSource,
@@ -5994,6 +5994,11 @@ fn reads_name(expr: &Expr, name: &dyn Fn(&str) -> bool) -> bool {
         ExprKind::Unary { expr, .. } | ExprKind::IsNull { expr, .. } => reads(expr),
         ExprKind::Binary { lhs, rhs, .. } => reads(lhs) || reads(rhs),
         ExprKind::InList { expr, list } => reads(expr) || reads(list),
+        ExprKind::Case {
+            operand,
+            branches,
+            otherwise,
+        } => case_parts(operand, branches, otherwise).any(reads),
     }
 }
 
@@ -6011,6 +6016,11 @@ fn takes_from(expr: &Expr, name: &dyn Fn(&str) -> bool) -> bool {
         ExprKind::Unary { expr, .. } | ExprKind::IsNull { expr, .. } => takes(expr),
         ExprKind::Binary { lhs, rhs, .. } => takes(lhs) || takes(rhs),
         ExprKind::InList { expr, list } => takes(expr) || takes(list),
+        ExprKind::Case {
+            operand,
+            branches,
+            otherwise,
+        } => case_parts(operand, branches, otherwise).any(takes),
     }
 }
 
@@ -6078,6 +6088,26 @@ fn expr_struct_eq(a: &Expr, b: &Expr) -> bool {
         ) => nx == ny && expr_struct_eq(ex, ey),
         (InList { expr: ex, list: lx }, InList { expr: ey, list: ly }) => {
             expr_struct_eq(ex, ey) && expr_struct_eq(lx, ly)
+        }
+        (
+            Case {
+                operand: ox,
+                branches: bx,
+                otherwise: ex,
+            },
+            Case {
+                operand: oy,
+                branches: by,
+                otherwise: ey,
+            },
+        ) => {
+            // Which parts there are first: the same list of parts could be split otherwise.
+            ox.is_some() == oy.is_some()
+                && bx.len() == by.len()
+                && ex.is_some() == ey.is_some()
+                && case_parts(ox, bx, ex)
+                    .zip(case_parts(oy, by, ey))
+                    .all(|(x, y)| expr_struct_eq(x, y))
         }
         _ => false,
     }
@@ -6500,6 +6530,15 @@ fn collect_params_expr(expr: &Expr, out: &mut Uses) {
         ExprKind::InList { expr, list } => {
             collect_params_expr(expr, out);
             collect_params_expr(list, out);
+        }
+        ExprKind::Case {
+            operand,
+            branches,
+            otherwise,
+        } => {
+            for part in case_parts(operand, branches, otherwise) {
+                collect_params_expr(part, out);
+            }
         }
     }
 }

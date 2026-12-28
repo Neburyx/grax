@@ -94,6 +94,18 @@ fn assert_expr_span_invariants(src_len: usize, e: &Expr) {
             check_child(expr);
             check_child(list);
         }
+        ExprKind::Case {
+            operand,
+            branches,
+            otherwise,
+        } => {
+            operand.iter().for_each(|e| check_child(e));
+            for (when, then) in branches {
+                check_child(when);
+                check_child(then);
+            }
+            otherwise.iter().for_each(|e| check_child(e));
+        }
     }
 }
 
@@ -142,6 +154,7 @@ proptest! {
                 "(", ")", "[", "]", ",", ".", ":", ";",
                 "+", "-", "*", "/", "%", "=", "<>", "<", "<=", ">", ">=",
                 "AND", "OR", "NOT", "IS", "IN", "STARTS", "WITH", "ENDS", "CONTAINS",
+                "CASE", "WHEN", "THEN", "ELSE", "END",
             ]),
             0..24,
         )
@@ -186,7 +199,7 @@ proptest! {
                 "SET", "REMOVE", "DELETE", "DETACH",
                 "a", "b", "r", "R", "Label", "n", "x", "1", "2", "'s'", "$p", "true", "null",
                 "(", ")", "[", "]", "{", "}", ",", ".", ":", ";", "*", "-", "<", ">", "=", "+=",
-                "AND", "OR", "NOT", "IN",
+                "AND", "OR", "NOT", "IN", "CASE", "WHEN", "THEN", "ELSE", "END",
             ]),
             0..30,
         )

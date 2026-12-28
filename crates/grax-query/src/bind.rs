@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use grax_core::{Diagnostic, DiagnosticIdentity, DiagnosticSpan, LabelId, PropKeyId, RelTypeId};
 use grax_storage::{Catalog, StorageError};
 
-use crate::ast::{BinaryOp, Expr, ExprKind};
+use crate::ast::{case_parts, BinaryOp, Expr, ExprKind};
 use crate::logical::first_aggregate;
 use crate::optimize::collect_variable_names;
 use crate::pattern::{Direction, NodePattern, PatternPath, RelPattern, VarLength};
@@ -845,6 +845,12 @@ impl<'c, C: Catalog> Binder<'c, C> {
                 Self::validate_expr(expr, scope)?;
                 Self::validate_expr(list, scope)
             }
+            ExprKind::Case {
+                operand,
+                branches,
+                otherwise,
+            } => case_parts(operand, branches, otherwise)
+                .try_for_each(|e| Self::validate_expr(e, scope)),
         }
     }
 
@@ -1885,6 +1891,11 @@ fn first_variable(expr: &Expr) -> Option<(&str, Span)> {
         ExprKind::Binary { lhs, rhs, .. } => first_variable(lhs).or_else(|| first_variable(rhs)),
         ExprKind::IsNull { expr, .. } => first_variable(expr),
         ExprKind::InList { expr, list } => first_variable(expr).or_else(|| first_variable(list)),
+        ExprKind::Case {
+            operand,
+            branches,
+            otherwise,
+        } => case_parts(operand, branches, otherwise).find_map(first_variable),
     }
 }
 
@@ -1962,6 +1973,15 @@ fn collect_free_reference_node_slots(
         ExprKind::InList { expr, list } => {
             collect_free_reference_node_slots(expr, scope, other_slot_sources, out);
             collect_free_reference_node_slots(list, scope, other_slot_sources, out);
+        }
+        ExprKind::Case {
+            operand,
+            branches,
+            otherwise,
+        } => {
+            for part in case_parts(operand, branches, otherwise) {
+                collect_free_reference_node_slots(part, scope, other_slot_sources, out);
+            }
         }
     }
 }

@@ -382,7 +382,7 @@ fn a_server_s_threads_are_given_back_however_a_statement_ends() {
     });
 }
 
-const QUERIES: [&str; 6] = [
+const QUERIES: [&str; 7] = [
     "MATCH (f:Film) RETURN f.year AS year, count(*)",
     "MATCH (p:Person)-[:MADE]->(f:Film) \
      WITH p.name AS name, count(*) AS films RETURN count(*), sum(films), max(films)",
@@ -391,6 +391,9 @@ const QUERIES: [&str; 6] = [
     "MATCH (p:Person)-[:MADE]->(f:Film) RETURN count(*), min(f.year)",
     "MATCH (p:Person)-[:MADE]->(f:Film) RETURN f.year, collect(p.name)",
     "MATCH (p:Person)-[:MADE]->(f:Film) WHERE f.year > 1903 RETURN f, count(*)",
+    "MATCH (p:Person)-[:MADE]->(f:Film) \
+     RETURN CASE WHEN f.year > 1905 THEN 'late' ELSE f.year END, \
+     sum(CASE p.name WHEN 0 THEN 1 ELSE 2 END), collect(CASE WHEN p.name = 1 THEN p.code END)",
 ];
 
 #[test]

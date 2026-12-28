@@ -2234,6 +2234,7 @@ fn unwind_expr_kind_label(kind: &grax_query::ExprKind) -> &'static str {
         grax_query::ExprKind::Binary { .. } => "a binary expression",
         grax_query::ExprKind::IsNull { .. } => "an IS NULL expression",
         grax_query::ExprKind::InList { .. } => "an IN expression",
+        grax_query::ExprKind::Case { .. } => "a CASE expression",
     }
 }
 

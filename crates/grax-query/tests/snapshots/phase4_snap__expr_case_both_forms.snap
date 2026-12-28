@@ -1,0 +1,134 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+expression: e
+---
+Expr {
+    kind: PropertyAccess(
+        Expr {
+            kind: Case {
+                operand: Some(
+                    Expr {
+                        kind: PropertyAccess(
+                            Expr {
+                                kind: Variable(
+                                    "n",
+                                ),
+                                span: Span {
+                                    start: 5,
+                                    end: 6,
+                                },
+                            },
+                            "a",
+                        ),
+                        span: Span {
+                            start: 5,
+                            end: 8,
+                        },
+                    },
+                ),
+                branches: [
+                    (
+                        Expr {
+                            kind: Literal(
+                                Int(
+                                    1,
+                                ),
+                            ),
+                            span: Span {
+                                start: 14,
+                                end: 15,
+                            },
+                        },
+                        Expr {
+                            kind: Literal(
+                                Str(
+                                    "one",
+                                ),
+                            ),
+                            span: Span {
+                                start: 21,
+                                end: 26,
+                            },
+                        },
+                    ),
+                    (
+                        Expr {
+                            kind: Literal(
+                                Int(
+                                    2,
+                                ),
+                            ),
+                            span: Span {
+                                start: 32,
+                                end: 33,
+                            },
+                        },
+                        Expr {
+                            kind: Case {
+                                operand: None,
+                                branches: [
+                                    (
+                                        Expr {
+                                            kind: PropertyAccess(
+                                                Expr {
+                                                    kind: Variable(
+                                                        "n",
+                                                    ),
+                                                    span: Span {
+                                                        start: 49,
+                                                        end: 50,
+                                                    },
+                                                },
+                                                "b",
+                                            ),
+                                            span: Span {
+                                                start: 49,
+                                                end: 52,
+                                            },
+                                        },
+                                        Expr {
+                                            kind: Literal(
+                                                Int(
+                                                    3,
+                                                ),
+                                            ),
+                                            span: Span {
+                                                start: 58,
+                                                end: 59,
+                                            },
+                                        },
+                                    ),
+                                ],
+                                otherwise: None,
+                            },
+                            span: Span {
+                                start: 39,
+                                end: 63,
+                            },
+                        },
+                    ),
+                ],
+                otherwise: Some(
+                    Expr {
+                        kind: Parameter(
+                            "p",
+                        ),
+                        span: Span {
+                            start: 69,
+                            end: 71,
+                        },
+                    },
+                ),
+            },
+            span: Span {
+                start: 0,
+                end: 75,
+            },
+        },
+        "k",
+    ),
+    span: Span {
+        start: 0,
+        end: 77,
+    },
+}

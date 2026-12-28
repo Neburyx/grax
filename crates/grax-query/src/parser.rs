@@ -281,6 +281,28 @@ impl<'t> Parser<'t> {
         }
     }
 
+    /// Whether the current token is `word`, one that is a keyword only where it is looked for.
+    fn peek_word(&self, word: &str) -> bool {
+        matches!(self.peek(), TokenKind::Ident(name) if name.eq_ignore_ascii_case(word))
+    }
+
+    fn eat_word(&mut self, word: &str) -> bool {
+        let found = self.peek_word(word);
+        if found {
+            self.advance();
+        }
+        found
+    }
+
+    /// The error for the current token where `expected` should be.
+    fn expected(&self, expected: &str) -> ParseError {
+        ParseError::UnexpectedToken {
+            expected: expected.to_string(),
+            found: self.peek().clone(),
+            span: self.peek_span(),
+        }
+    }
+
     fn expect_ident(&mut self) -> Result<(String, usize), ParseError> {
         match self.peek().clone() {
             TokenKind::Ident(name) => {
@@ -610,7 +632,9 @@ impl<'t> Parser<'t> {
             }
             TokenKind::Ident(name) => {
                 self.advance();
-                if matches!(self.peek(), TokenKind::LParen) {
+                if name.eq_ignore_ascii_case("case") && self.opens_case() {
+                    self.parse_case(tok.span)
+                } else if matches!(self.peek(), TokenKind::LParen) {
                     self.parse_function_call(name, tok.span.start)
                 } else {
                     let kind = ExprKind::Variable(name);
@@ -645,6 +669,79 @@ impl<'t> Parser<'t> {
                 span: tok.span,
             }),
         }
+    }
+
+    /// Whether the word `case`, just consumed, opens a `CASE`: only before a token that can start
+    /// an expression and cannot follow one, or `(` or `[`. Otherwise it is a name, as in
+    /// `case - 1`, `case.x` or `case IN l`.
+    fn opens_case(&self) -> bool {
+        matches!(
+            self.peek(),
+            TokenKind::Int(_)
+                | TokenKind::Float(_)
+                | TokenKind::Str(_)
+                | TokenKind::Bool(_)
+                | TokenKind::Null
+                | TokenKind::Param(_)
+                | TokenKind::Ident(_)
+                | TokenKind::LParen
+                | TokenKind::LBracket
+                | TokenKind::Not
+        )
+    }
+
+    /// The rest of the `CASE` whose first word is at `case`. `WHEN`, `THEN`, `ELSE` and `END` are
+    /// words of it only where this looks for them; where an expression starts they are names,
+    /// except that `WHEN` directly after `CASE` means there is no operand.
+    fn parse_case(&mut self, case: Span) -> Result<(Expr, usize), ParseError> {
+        let mut height = 0;
+        let operand = if self.peek_word("WHEN") {
+            None
+        } else {
+            Some(Box::new(self.parse_case_part(&mut height)?))
+        };
+        if !self.eat_word("WHEN") {
+            return Err(self.expected("WHEN"));
+        }
+        let mut branches = Vec::new();
+        loop {
+            let when = self.parse_case_part(&mut height)?;
+            if !self.eat_word("THEN") {
+                return Err(self.expected("THEN"));
+            }
+            branches.push((when, self.parse_case_part(&mut height)?));
+            if !self.eat_word("WHEN") {
+                break;
+            }
+        }
+        let otherwise = if self.eat_word("ELSE") {
+            Some(Box::new(self.parse_case_part(&mut height)?))
+        } else {
+            None
+        };
+        let end = self.peek_span().end;
+        if !self.eat_word("END") {
+            return Err(self.expected(if otherwise.is_some() {
+                "END"
+            } else {
+                "WHEN, ELSE or END"
+            }));
+        }
+        let height = self.above(height, case)?;
+        let kind = ExprKind::Case {
+            operand,
+            branches,
+            otherwise,
+        };
+        let span = Span::new(case.start, end);
+        Ok((Expr { kind, span }, height))
+    }
+
+    /// One expression of a `CASE`, raising `height` to its own if that is taller.
+    fn parse_case_part(&mut self, height: &mut usize) -> Result<Expr, ParseError> {
+        let (part, part_height) = self.parse_expr_node(0)?;
+        *height = (*height).max(part_height);
+        Ok(part)
     }
 
     /// `name(args)`. A lone `*` argument (`count(*)`) is mutually exclusive with an ordinary

@@ -6,9 +6,10 @@
 //! sub-grammar they'll all embed.
 //!
 //! **Deliberately generic on function names and unknown identifiers**: [`ExprKind::FunctionCall`]
-//! accepts any name — whether `coalesce` is one of the six allowed v1 functions, or `x`/`n` refer to
-//! a variable actually bound somewhere, is a *semantic* question the binder (slice 6) answers, not a
-//! syntactic one. This mirrors the lexer's own "stay context-free" discipline.
+//! accepts any name, except that `case` where it opens a `CASE` expression is not read as one —
+//! whether `coalesce` is one of the six allowed v1 functions, or `x`/`n` refer to a variable actually
+//! bound somewhere, is a *semantic* question the binder (slice 6) answers, not a syntactic one. This
+//! mirrors the lexer's own "stay context-free" discipline.
 //!
 //! **One addition beyond the grammar listed above**: a list-literal expression `[expr, expr, …]`.
 //! That `WHERE` grammar lists `IN` but never spells out what a list *looks like* as an
@@ -89,6 +90,25 @@ pub enum ExprKind {
         expr: Box<Expr>,
         list: Box<Expr>,
     },
+    /// `CASE [operand] WHEN w THEN t [WHEN …] [ELSE otherwise] END`, with one branch or more.
+    Case {
+        operand: Option<Box<Expr>>,
+        branches: Vec<(Expr, Expr)>,
+        otherwise: Option<Box<Expr>>,
+    },
+}
+
+/// Every expression a `CASE` holds, in the order written.
+pub(crate) fn case_parts<'a>(
+    operand: &'a Option<Box<Expr>>,
+    branches: &'a [(Expr, Expr)],
+    otherwise: &'a Option<Box<Expr>>,
+) -> impl Iterator<Item = &'a Expr> {
+    operand
+        .as_deref()
+        .into_iter()
+        .chain(branches.iter().flat_map(|(when, then)| [when, then]))
+        .chain(otherwise.as_deref())
 }
 
 /// Writes what a derived `Debug` would, except that a chain of three or more `AND`s or `OR`s is
@@ -143,6 +163,16 @@ impl fmt::Debug for ExprKind {
                 .debug_struct("InList")
                 .field("expr", expr)
                 .field("list", list)
+                .finish(),
+            Self::Case {
+                operand,
+                branches,
+                otherwise,
+            } => f
+                .debug_struct("Case")
+                .field("operand", operand)
+                .field("branches", branches)
+                .field("otherwise", otherwise)
                 .finish(),
         }
     }

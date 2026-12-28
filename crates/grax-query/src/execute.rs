@@ -5949,8 +5949,14 @@ fn collect_params_plan(plan: &PhysicalPlan, out: &mut Uses) {
             collect_params_plan(input, out);
         }
         PhysicalPlan::OrderBy { input, items, .. } => {
+            let mut sort = Uses::default();
             for it in items {
-                collect_params_expr(&it.expr, out);
+                collect_params_expr(&it.expr, &mut sort);
+            }
+            out.params.extend(sort.params);
+            // Over an aggregation the sort reads its output, a row a group, not the matched rows.
+            if !matches!(**input, PhysicalPlan::Aggregate { .. }) {
+                out.read.extend(sort.read);
             }
             collect_params_plan(input, out);
         }

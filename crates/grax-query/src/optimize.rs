@@ -872,8 +872,13 @@ fn other_start(
     let (seed_label, seed_nodes) = scanned(seed)?;
     let (other_label, other_nodes) = scanned(other)?;
     // A grouping moves the start only from a label small enough to have its relationships counted
-    // whole: a sample can miss by any amount how few of the type are its own.
-    let grouping = grouping.filter(|_| seed_label.is_some() && seed_nodes <= DEGREE_SAMPLE as u64);
+    // whole: a sample can miss by any amount how few of the type are its own. Nor over an
+    // undirected relationship, where one inside the label is counted twice and hides two others.
+    let grouping = grouping.filter(|_| {
+        seed_label.is_some()
+            && seed_nodes <= DEGREE_SAMPLE as u64
+            && rel.direction != Direction::Either
+    });
     if other_share >= 1.0 && grouping.is_none() {
         return Ok(None);
     }

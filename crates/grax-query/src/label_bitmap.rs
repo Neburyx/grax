@@ -372,6 +372,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sorting_an_aggregation_by_its_key_leaves_the_bitmap_wanted() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("sorted-bitmap").unwrap(),
+        );
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        let db = owned.handle();
+        let write = db.begin_write().unwrap();
+        let a = write.intern_label("A").unwrap();
+        let b = write.intern_label("B").unwrap();
+        let r = write.intern_reltype("R").unwrap();
+        let x = write.intern_propkey("x").unwrap();
+        let ends: Vec<_> = (0..300)
+            .map(|i| {
+                let props = PropMap::from([(x, Value::Int(i))]);
+                write.create_node(vec![b], props).unwrap()
+            })
+            .collect();
+        for i in 0..200 {
+            let from = write.create_node(vec![a], PropMap::new()).unwrap();
+            write
+                .create_edge(from, ends[i % 5], r, PropMap::new())
+                .unwrap();
+        }
+        write.commit().unwrap();
+        let topology = StoreProductTopology::new(db.snapshot_read().unwrap());
+        let catalog = RefCatalog::new(topology.read());
+        let pattern = "MATCH (a:A)-[:R]->(b:B)";
+        for returned in [
+            "b.x, count(a)",
+            "b.x, count(a) ORDER BY b.x",
+            "b.x AS k, count(a) ORDER BY k",
+            "b.x AS k, count(a) ORDER BY b.x",
+        ] {
+            let src = format!("{pattern} RETURN {returned}");
+            let parsed = parse_statement(&src).unwrap();
+            let prepared = prepare_statement(&parsed, topology.read()).unwrap();
+            let governor = MemoryGovernor::new(1 << 24);
+            CURSORS_OPENED.set(0);
+            execute(
+                &prepared.physical,
+                &prepared.scopes,
+                &topology,
+                &catalog,
+                &HashMap::new(),
+                db.database_id(),
+                &governor,
+                Caps::default(),
+            )
+            .unwrap();
+            assert_eq!(CURSORS_OPENED.get(), 1, "{src}");
+        }
+    }
+
     /// Runs `body` over `nodes` nodes of one label.
     fn over_label(nodes: usize, body: impl FnOnce(&SnapshotRead, grax_core::LabelId, &[NodeId])) {
         let authority = TemporaryCleanupAuthority::new(

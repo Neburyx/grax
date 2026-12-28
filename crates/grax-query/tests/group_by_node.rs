@@ -366,3 +366,15 @@ fn a_grouping_leaves_the_start_of_a_large_label_and_of_one_holding_little_of_the
         assert_eq!(start(db, src), label, "{few} {many} {elsewhere}");
     }
 }
+
+/// Counted from both ends, the label's own relationships can come to more than the type holds, so
+/// an undirected one stays where it started.
+#[test]
+fn a_grouping_does_not_move_the_start_over_an_undirected_relationship() {
+    let (owned, _authority) = few_and_many(40, 400, 0);
+    let db = owned.handle();
+    let catalog = db.catalog().unwrap();
+    let g = format!("{:?}", catalog.label_id("G").unwrap().unwrap());
+    let src = "MATCH (t:T)-[:R]-(g:G) RETURN g.name, avg(t.v)";
+    assert_eq!(start(db, src), g);
+}

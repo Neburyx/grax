@@ -43,5 +43,6 @@ pub(crate) use rocks_impl::{
 };
 pub(crate) type SelectedLocalRead<'txn> = rocks_impl::RocksLocalRead<'txn>;
 pub(crate) type SelectedLocalTraversal<'txn> = rocks_impl::RocksBorrowingTraversal<'txn>;
+pub(crate) use rocks_impl::KeyProbe;
 pub(crate) type SelectedOwnedTraversal =
     rocks_impl::RocksTraversal<std::sync::Arc<crate::db::SnapshotPin>>;

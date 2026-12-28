@@ -357,6 +357,18 @@ pub fn prepare_selected_prop_seek(
     )
 }
 
+/// [`prepare_selected_prop_seek`] for an equality with a value given by its [`order_key`] bytes.
+pub fn prepare_encoded_eq_seek(selected: SelectedIndex, encoded: &[u8]) -> PreparedPropSeek {
+    let key = |node| {
+        let (id, generation) = (selected.index_id.get(), selected.generation.get());
+        RangeEnd::Included(tables::k_prop_index(id, generation, encoded, node))
+    };
+    PreparedPropSeek {
+        lo: key(0),
+        hi: key(u64::MAX),
+    }
+}
+
 /// A property-index seek: yields every node id whose encoded value matches [`Predicate`], in
 /// ascending physical-key order (value-major, `NodeId`-minor within a tied value). Identity refs
 /// only — no hydration. `None` internally means the predicate was provably empty (see module docs);

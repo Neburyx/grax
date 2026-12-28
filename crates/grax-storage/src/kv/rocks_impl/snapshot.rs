@@ -4,12 +4,16 @@
 
 use std::sync::Arc;
 
-use rocksdb::properties::{CUR_SIZE_ALL_MEM_TABLES, TOTAL_SST_FILES_SIZE};
+use rocksdb::{
+    properties::{CUR_SIZE_ALL_MEM_TABLES, TOTAL_SST_FILES_SIZE},
+    DBRawIteratorWithThreadMode,
+};
 
 use crate::{
     kv::{
         codec::LogicalValue,
         family::CfId,
+        latch::WriteLatch,
         point::PointRead,
         traversal::{
             OwnedTraversal, SnapshotDiagnostics, SnapshotTraversal, TraversalBound,
@@ -21,6 +25,7 @@ use crate::{
 
 use super::{
     bound_family, codec_error,
+    definitions::NativeDb,
     lease::{LeasedIter, RocksSnapshotHandle},
     read::RocksValueGuard,
     shared::{Share, Shared, SKIPPED},
@@ -151,6 +156,78 @@ impl<R: Clone> RocksSnapshot<R> {
             .as_ref()
             .expect("snapshot retention accessed after release")
             .clone()
+    }
+}
+
+impl<R: Clone> RocksSnapshot<R> {
+    /// Another share of the same native snapshot and retention token.
+    pub(crate) fn fork(&self) -> Self {
+        Self::new(self.handle().share(), self.retention())
+    }
+
+    /// An iterator over `family` at this snapshot that stops at `end`, for seeking to and fro.
+    pub(crate) fn key_probe(
+        &self,
+        family: CfId,
+        end: TraversalBound<'_>,
+    ) -> Result<KeyProbe, StorageError> {
+        let bounds = TraversalBounds {
+            start: TraversalBound::Unbounded,
+            end,
+        };
+        let latch = self.handle().latch();
+        let mut scan = Scan::new(family, bounds, Arc::clone(latch))?;
+        Ok(KeyProbe {
+            iter: LeasedIter::open(self.handle(), family, &mut scan)?,
+            latch: Arc::clone(latch),
+            #[cfg(test)]
+            family,
+        })
+    }
+}
+
+/// Seeks over one family's keys. It borrows nothing, but is meant to be dropped at once: it holds
+/// no retention token of its own, so the snapshot it came from must outlive it.
+pub(crate) struct KeyProbe {
+    iter: LeasedIter,
+    latch: Arc<WriteLatch>,
+    #[cfg(test)]
+    family: CfId,
+}
+
+impl KeyProbe {
+    /// The first key at or after `key`.
+    pub(crate) fn seek(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+        self.land(|iter| iter.seek(key))
+    }
+
+    /// The last key below the end.
+    pub(crate) fn last(&mut self) -> Result<Option<Vec<u8>>, StorageError> {
+        self.land(|iter| iter.seek_to_last())
+    }
+
+    fn land(
+        &mut self,
+        place: impl FnOnce(&mut DBRawIteratorWithThreadMode<'_, NativeDb>),
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        #[cfg(test)]
+        crate::kv::read_fault::check(self.family)?;
+        self.latch.forced_read()?;
+        // A probe that finds nothing must not pass a store known to be damaged off as empty.
+        if let Some(failure @ StorageError::Corrupt(_)) = self.latch.failure() {
+            return Err(failure.clone());
+        }
+        let latch = &self.latch;
+        self.iter.with_iter(|iter| {
+            place(iter);
+            match iter.key() {
+                Some(key) => Ok(Some(key.to_vec())),
+                None => iter
+                    .status()
+                    .map(|()| None)
+                    .map_err(|error| latch.engine_status(&error, Site::Read)),
+            }
+        })
     }
 }
 

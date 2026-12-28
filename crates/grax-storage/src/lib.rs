@@ -23,6 +23,7 @@ pub mod order_key;
 mod pressure;
 pub mod prop_index;
 mod read;
+mod read_ranges;
 mod record;
 mod record_slots;
 mod registry;
@@ -922,7 +923,7 @@ impl IndexReadProduct for SnapshotRead {
         first: u64,
         governor: Option<&MemoryGovernor>,
     ) -> Result<LabelCursor, StorageError> {
-        snapshot_label_cursor(self.lease(), label, first, governor)
+        snapshot_label_cursor(self.lease(), label, first..=u64::MAX, governor)
     }
 
     fn index_definition(
@@ -1201,7 +1202,7 @@ impl TraversalScanProduct for SnapshotRead {
         &self,
         governor: Option<&MemoryGovernor>,
     ) -> Result<NodeCursor, StorageError> {
-        snapshot_all_nodes_cursor(self.lease(), governor)
+        snapshot_all_nodes_cursor(self.lease(), TraversalBounds::UNBOUNDED, governor)
     }
 }
 
@@ -1402,10 +1403,11 @@ impl QueryReadProduct for LocalRead<'_> {
 
 fn snapshot_all_nodes_cursor(
     lease: &SnapshotLease,
+    bounds: TraversalBounds<'_>,
     governor: Option<&MemoryGovernor>,
 ) -> Result<NodeCursor, StorageError> {
     let charge = reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?;
-    let cursor = lease.traverse(CfId::Nodes, TraversalBounds::UNBOUNDED)?;
+    let cursor = lease.traverse(CfId::Nodes, bounds)?;
     Ok(NodeCursor::stream(cursor, charge))
 }
 
@@ -1764,17 +1766,23 @@ fn local_self_loop_degree(
 fn snapshot_label_cursor(
     lease: &SnapshotLease,
     label: u32,
-    first: u64,
+    ids: std::ops::RangeInclusive<u64>,
     governor: Option<&MemoryGovernor>,
 ) -> Result<LabelCursor, StorageError> {
     let charge = reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?;
-    let lo = tables::k_label(label, first);
-    let hi = tables::k_label(label, u64::MAX);
+    let lo = tables::k_label(label, *ids.start());
+    let hi = tables::k_label(label, *ids.end());
+    // An exhausted range still has its endpoints.
+    let end = if ids.is_empty() {
+        TraversalBound::Excluded(LogicalValue::Bytes(&lo))
+    } else {
+        TraversalBound::Included(LogicalValue::Bytes(&hi))
+    };
     let cursor = lease.traverse(
         CfId::LabelIndex,
         TraversalBounds {
             start: TraversalBound::Included(LogicalValue::Bytes(&lo)),
-            end: TraversalBound::Included(LogicalValue::Bytes(&hi)),
+            end,
         },
     )?;
     Ok(LabelCursor::stream(cursor, charge))

@@ -51,6 +51,13 @@ impl SnapshotRead {
         }
     }
 
+    /// Another reader of the same snapshot, to move to another thread: the same rows and the same
+    /// one slot of `max_open_read_txns`, with record slots and an iterator of its own. The
+    /// snapshot stays until the last of the readers, and of the cursors from them, has gone.
+    pub fn fork(&self) -> Self {
+        Self::new(self.lease.fork())
+    }
+
     pub fn commit_seq(&self) -> Result<u64, StorageError> {
         meta_u64(&self.lease, tables::M_COMMIT_SEQ)
     }

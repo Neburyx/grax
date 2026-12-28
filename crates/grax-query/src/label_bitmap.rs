@@ -1,11 +1,11 @@
 //! Label tests answered from the label's index, once a statement has made many of them.
 //!
-//! A test reads the node's record. After as many tests as a tenth of the label's stored count (the
-//! whole count, where the node's properties are read row by row anyway), the label's index is read
-//! once into one bit per node id, and a node whose bit is set passes without
+//! A test reads the node's record. After as many tests as a tenth of the label's stored count, the
+//! label's index is read once into one bit per node id, and a node whose bit is set passes without
 //! its record. A clear bit says nothing: the record is read as before, so an absent node or a
 //! damaged record is met the same way. A node the index lists is believed, as a label scan
-//! believes it.
+//! believes it. Where the node's properties are read row by row, the record is read in any case, so
+//! those tests are not counted and no bitmap is built for them.
 //!
 //! A label has one bitmap in a statement, shared by every check of it. Counting the tests and
 //! building are [`LabelBitmaps`]'s; [`LabelBits`], once built, is only read.
@@ -125,7 +125,7 @@ impl<'t, R: QueryReadProduct> LabelBitmaps<'t, R> {
     /// Counts one test of `label`, and says whether `id` is known to have it without its record.
     ///
     /// `read_anyway` says that the node's properties are read row by row too. A hit then saves
-    /// little, so the bitmap waits for as many tests as the label's whole count.
+    /// nothing, so the test does not count towards building; a bitmap already built answers it.
     pub(crate) fn lists(
         &mut self,
         label: LabelId,
@@ -147,6 +147,9 @@ impl<'t, R: QueryReadProduct> LabelBitmaps<'t, R> {
             }
         };
         if let State::Counting { tests, count } = &mut self.labels[at].1 {
+            if read_anyway {
+                return Ok(false);
+            }
             *tests += 1;
             if *tests <= LEAST_TESTS {
                 return Ok(false);
@@ -155,8 +158,7 @@ impl<'t, R: QueryReadProduct> LabelBitmaps<'t, R> {
                 Some(count) => count,
                 None => *count.insert(self.view.label_cardinality(label)?),
             };
-            let wait = if read_anyway { count } else { count / SHARE };
-            if count > 0 && *tests <= wait {
+            if count > 0 && *tests <= count / SHARE {
                 return Ok(false);
             }
             self.labels[at].1 = self.build(label, count)?;
@@ -298,14 +300,18 @@ mod tests {
     }
 
     #[test]
-    fn a_node_read_anyway_waits_for_the_whole_count() {
+    fn a_node_read_anyway_builds_no_bitmap() {
         over_label(3000, |read, label, ids| {
             let governor = MemoryGovernor::new(1 << 20);
             let mut bitmaps = LabelBitmaps::new(read, &governor, None, None, true);
-            for _ in 0..3000 {
+            for _ in 0..=3000 {
                 assert!(!bitmaps.lists(label, ids[0], true).unwrap());
             }
             assert_eq!(governor.in_use(), 0);
+            // Built for tests that need no record, it answers the others too.
+            for _ in 0..=3000 / SHARE {
+                bitmaps.lists(label, ids[0], false).unwrap();
+            }
             assert!(bitmaps.lists(label, ids[0], true).unwrap());
         });
     }

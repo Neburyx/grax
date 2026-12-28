@@ -2968,6 +2968,7 @@ where
                 input,
                 items,
                 distinct,
+                by_node,
                 ..
             } => {
                 let group = self.begin_node();
@@ -2977,7 +2978,7 @@ where
                     Some(total) => self.compile_stored_count(group, total, items)?,
                     None => {
                         let child = self.compile_plan(input)?;
-                        self.compile_aggregate(group, child, items)?
+                        self.compile_aggregate(group, child, items, *by_node)?
                     }
                 };
                 Ok(self.maybe_distinct(group, op, *distinct, slots))
@@ -4271,6 +4272,7 @@ where
         group: usize,
         child: BoxedOp<'t, P>,
         items: &[AggregateItem],
+        by_node: Option<Slot>,
     ) -> Result<(BoxedOp<'t, P>, Vec<usize>), ExecError> {
         let mut groups: Vec<GroupColumn<'t>> = Vec::new();
         let mut aggs: Vec<AggColumn<'t>> = Vec::new();
@@ -4301,10 +4303,11 @@ where
             self.columns = columns;
         }
         let id = self.fresh_id_for(group);
-        let op: BoxedOp<'t, P> = self.maybe_timed(
-            id,
-            Box::new(Aggregate::new(id, child, groups, aggs, self.db)),
-        );
+        let mut aggregate = Aggregate::new(id, child, groups, aggs, self.db);
+        if let Some(slot) = by_node {
+            aggregate = aggregate.grouping_by_node(slot.0);
+        }
+        let op: BoxedOp<'t, P> = self.maybe_timed(id, Box::new(aggregate));
         Ok((op, out_slots))
     }
 
@@ -5024,7 +5027,7 @@ impl<R: QueryReadProduct> Drop for StatementRecords<'_, R> {
 }
 
 /// Whether the statement has a write clause.
-fn writes(physical: &PhysicalParsedStatement) -> bool {
+pub(crate) fn writes(physical: &PhysicalParsedStatement) -> bool {
     match &physical.statement {
         PhysicalStatement::Query(query) => query.segments.iter().any(plan_writes),
         PhysicalStatement::CreateIndex(_) | PhysicalStatement::DropIndex(_) => false,

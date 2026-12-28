@@ -15,6 +15,9 @@ use crate::order;
 use crate::pipe::ProjectFn;
 use crate::profile::ProfileSink;
 
+mod by_node;
+use by_node::{ByKey, Partials, SAMPLE_ROWS};
+
 /// One aggregate function. `count` is two kinds: `count(*)` counts rows, `count(e)` non-null values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AggKind {
@@ -290,6 +293,8 @@ pub struct Aggregate<'t, P> {
     groups: Vec<GroupColumn<'t>>,
     aggs: Vec<AggColumn<'t>>,
     db: DatabaseId,
+    by_node: Option<usize>,
+    sample: u64,
     pending: VecDeque<Group>,
     reservation: Option<Reservation>,
 }
@@ -308,9 +313,20 @@ impl<'t, P> Aggregate<'t, P> {
             groups,
             aggs,
             db,
+            by_node: None,
+            sample: SAMPLE_ROWS,
             pending: VecDeque::new(),
             reservation: None,
         }
+    }
+
+    /// Folds rows by the node in `slot` first and reads the keys once for each node. Every key
+    /// must depend on that node alone, nothing the keys read may change while the rows arrive,
+    /// and `collect`, whose list is in row order, must not be among the aggregates. A float `sum` or
+    /// `avg` over several nodes of one key adds node by node and can differ in the last digits.
+    pub fn grouping_by_node(mut self, slot: usize) -> Self {
+        self.by_node = Some(slot);
+        self
     }
 }
 
@@ -325,27 +341,69 @@ impl<P: ProfileSink> Aggregate<'_, P> {
         if self.groups.is_empty() {
             self.open(Vec::new(), &mut index, &mut table, &mut reservation)?;
         }
+        let mut partials = match self.by_node {
+            Some(slot) => Some((slot, Partials::new(ctx.governor, self.sample)?)),
+            None => None,
+        };
+        // A row's arguments, taken before its partial group takes them in.
+        let mut cells = Vec::new();
         loop {
             ctx.check_control()?;
             if !input.next(frame, ctx)? {
                 break;
             }
-            let keys = self
-                .groups
-                .iter()
-                .map(|g| match (g.key)(&*frame)? {
-                    EvalCell::Empty => Ok(EvalCell::Value(Value::Null)),
-                    cell => Ok(cell),
-                })
-                .collect::<Result<Vec<_>, TraverseError>>()?;
+            if let Some((slot, mut open)) = partials.take() {
+                let node = match frame.get(slot) {
+                    EvalCell::NodeRef(id) => Some(Some(*id)),
+                    EvalCell::Empty | EvalCell::Value(Value::Null) => Some(None),
+                    _ => None,
+                };
+                let mut taken = false;
+                if let Some(node) = node {
+                    for col in &self.aggs {
+                        cells.push(match &col.arg {
+                            Some(arg) => arg(&*frame)?,
+                            None => EvalCell::Empty,
+                        });
+                    }
+                    let kinds = self.aggs.iter().map(|a| a.kind);
+                    taken = open.fold(node, &mut cells, kinds, self.db)?;
+                    if taken && !open.groups_nothing() {
+                        partials = Some((slot, open));
+                        continue;
+                    }
+                }
+                // Refused, or not worth it: the rows so far become groups by key, and the rest
+                // are folded as they come. A row the sample ended on has been taken in.
+                let by_key = ByKey {
+                    index: &mut index,
+                    table: &mut table,
+                    reservation: &mut reservation,
+                };
+                self.flush(slot, open, frame, ctx, by_key)?;
+                if taken {
+                    continue;
+                }
+            }
+            let keys = self.keys(frame)?;
             let at = self.open(keys, &mut index, &mut table, &mut reservation)?;
-            for (col, acc) in self.aggs.iter().zip(&mut table[at].accs) {
-                let cell = match &col.arg {
-                    Some(arg) => arg(&*frame)?,
-                    None => EvalCell::Empty,
+            for (i, (col, acc)) in self.aggs.iter().zip(&mut table[at].accs).enumerate() {
+                let cell = match (cells.get_mut(i), &col.arg) {
+                    (Some(taken), _) => std::mem::replace(taken, EvalCell::Empty),
+                    (None, Some(arg)) => arg(&*frame)?,
+                    (None, None) => EvalCell::Empty,
                 };
                 acc.push_charged(cell, self.db, &mut reservation)?;
             }
+            cells.clear();
+        }
+        if let Some((slot, open)) = partials {
+            let by_key = ByKey {
+                index: &mut index,
+                table: &mut table,
+                reservation: &mut reservation,
+            };
+            self.flush(slot, open, frame, ctx, by_key)?;
         }
         // An input that ends without pulling its own input again leaves that row's cells here,
         // charged by an operator that the input's drop releases. Only the out slots are read above.
@@ -353,6 +411,17 @@ impl<P: ProfileSink> Aggregate<'_, P> {
         self.pending = table.into();
         self.reservation = Some(reservation);
         Ok(())
+    }
+
+    /// The frame's key cells, an unbound one as `NULL`.
+    fn keys(&self, frame: &Frame) -> Result<Vec<EvalCell>, TraverseError> {
+        self.groups
+            .iter()
+            .map(|g| match (g.key)(frame)? {
+                EvalCell::Empty => Ok(EvalCell::Value(Value::Null)),
+                cell => Ok(cell),
+            })
+            .collect()
     }
 
     /// The index of `keys`' group, opened and charged first if it is new.

@@ -4,7 +4,7 @@
 //! label's index is read once into one bit per node id, and a node whose bit is set passes without
 //! its record. A clear bit says nothing: the record is read as before, so an absent node or a
 //! damaged record is met the same way. A node the index lists is believed, as a label scan
-//! believes it; the database check finds an entry that disagrees with its record.
+//! believes it.
 
 use grax_core::{
     CancellationToken, Deadline, LabelId, MemoryGovernor, MemoryOwner, NodeId, Reservation,

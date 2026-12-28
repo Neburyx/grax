@@ -20,6 +20,7 @@ mod explain;
 mod label_bitmap;
 mod lexer;
 mod logical;
+mod node_grouping;
 mod optimize;
 mod outcome;
 mod parser;

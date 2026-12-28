@@ -124,11 +124,14 @@ test('the engine draws and arranges under the policy, and lets the page scroll',
     // All of the wheel's way, so that none of it is taken for the touch's.
     await expect.poll(scrolled).toBe(100);
     const session = await page.context().newCDPSession(page);
-    await session.send('Input.synthesizeScrollGesture', {
-      ...centre,
-      yDistance: -100,
-      gestureSourceType: 'touch',
-    });
+    // Step by step: `Input.synthesizeScrollGesture` with touch scrolls no page in Chromium on Linux.
+    const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', ...touchPoints: Point[]) =>
+      session.send('Input.dispatchTouchEvent', { type, touchPoints });
+    await touch('touchStart', centre);
+    for (let step = 1; step <= 10; step++) {
+      await touch('touchMove', { x: centre.x, y: centre.y - step * 10 });
+    }
+    await touch('touchEnd');
     await expect.poll(scrolled).toBeGreaterThan(150);
 
     await expect(page.locator('style')).toHaveCount(0);

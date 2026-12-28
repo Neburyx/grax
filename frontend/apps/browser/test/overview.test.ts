@@ -296,6 +296,6 @@ describe('the state band', () => {
     expect(markup()).toContain('stalled · held');
     const said = markup();
     expect(said).toMatch(/At 12:00:30 it had recovered\..* about 2 seconds later/);
-    expect(said).toMatch(/At 12:00:30 the server could not tell .* at least 1 more second/);
+    expect(said).toMatch(/At 12:00:30 the server could not tell .* at least 1 more second\./);
   });
 });

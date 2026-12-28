@@ -264,9 +264,10 @@ const server = (health: Health): Row[] => [
 /** What a held reason still waited for when health was read. */
 function held({ conditionObserved, remainingMs }: Health['holds'][number], at: number): string {
   const seconds = count((remainingMs + 999n) / 1000n);
+  const unit = seconds === '1' ? 'second' : 'seconds';
   return conditionObserved === 'absent'
-    ? `At ${timeOf(at)} it had recovered. The server counts this as over about ${seconds} ${seconds === '1' ? 'second' : 'seconds'} later, so that it does not switch back and forth.`
-    : `At ${timeOf(at)} the server could not tell whether it was over. It was then to count it for at least ${seconds} more seconds.`;
+    ? `At ${timeOf(at)} it had recovered. The server counts this as over about ${seconds} ${unit} later, so that it does not switch back and forth.`
+    : `At ${timeOf(at)} the server could not tell whether it was over. It was then to count it for at least ${seconds} more ${unit}.`;
 }
 
 interface Verdict {

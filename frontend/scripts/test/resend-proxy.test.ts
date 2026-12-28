@@ -117,3 +117,49 @@ it('says when the client has left a held statement', async () => {
     expect(await asked).toMatchObject({ failed: 'ABORT_ERR' });
   }, onTestFinished);
 });
+
+it('keeps a change to the indexes apart: its body whole, its connection kept, and reset as told', async () => {
+  await closing(async (own) => {
+    const got: string[] = [];
+    const upstream = await own.listen((incoming, response) => {
+      const parts: Buffer[] = [];
+      incoming.on('data', (part: Buffer) => parts.push(part));
+      incoming.on('end', () => {
+        const { 'content-length': length } = incoming.headers;
+        got.push(`${incoming.method} ${length} ${Buffer.concat(parts)}`);
+        response.end('answer');
+      });
+    });
+    const proxy = await resendProxy(upstream);
+    own.later(() => proxy.close());
+    const agent = new Agent({ keepAlive: true });
+    own.later(async () => agent.destroy());
+    const ask = async (method: string, body = '') => {
+      const outgoing = request(`${proxy.origin}/indexes`, {
+        method,
+        agent,
+        headers: { 'content-length': body.length },
+      });
+      outgoing.end(body);
+      try {
+        const [response] = (await once(outgoing, 'response')) as [IncomingMessage];
+        response.resume();
+        await once(response, 'end');
+        return { reused: outgoing.reusedSocket };
+      } catch (error) {
+        return { failed: (error as NodeJS.ErrnoException).code };
+      }
+    };
+    proxy.plan('pass', 'drop');
+    expect(await ask('GET')).toEqual({ reused: false });
+    expect(await ask('DELETE', 'one')).toEqual({ reused: false });
+    expect(await ask('DELETE', 'two')).toEqual({ failed: 'ECONNRESET' });
+    // The read took nothing of the plan and is no change.
+    expect(got).toEqual(['GET undefined ', 'DELETE 3 one']);
+    expect(proxy.changes.map(({ method, body, ordinal }) => [method, body, ordinal])).toEqual([
+      ['DELETE', 'one', 1],
+      ['DELETE', 'two', 2],
+    ]);
+    expect(proxy.statements).toEqual([]);
+  }, onTestFinished);
+});

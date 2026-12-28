@@ -123,11 +123,7 @@ test('every control is reached by Tab, is named, and shows where the focus is', 
       theme,
     ]);
   }
-  await picture(
-    page,
-    'statement',
-    button(page, 'Show the whole statement: Statement of result 2'),
-  );
+  await picture(page, 'statement', button(page, 'Show the whole statement: Statement of result 2'));
 });
 
 test('the keys work what Tab reaches, and a dialog gives the focus back', async ({

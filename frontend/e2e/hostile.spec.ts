@@ -196,7 +196,7 @@ test('labels, types, keys and column names that the server is made to send are t
   await inert();
   // The column's name heads the details.
   await cells(page).nth(2).click();
-  await expect(details(page).getByRole('heading')).toHaveText(`Row 1, ${shown(`Cmark ${ALL}`)}`);
+  await expect(details(page).getByRole('heading')).toHaveText(shown(`Cmark ${ALL}`));
   await cells(page).nth(0).click();
   await expect(details(page).locator('pre')).toContainText(name('Kmark'));
   await inert();
@@ -271,7 +271,8 @@ test('a long right-to-left column name shows its beginning in its own column', a
       width: box.width,
     };
   });
-  expect(fit).toEqual({ inside: true, height: 30, width: 200 });
+  // As wide as a column grows.
+  expect(fit).toEqual({ inside: true, height: 30, width: 340 });
   await expect(heads(page).nth(2)).toHaveText('next');
   await inert();
 });

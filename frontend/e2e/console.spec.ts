@@ -87,7 +87,8 @@ async function stops(page: Page, tone: 'warn' | 'unk') {
 }
 
 /** All that a card with nothing to fold may offer beside its view. */
-const OFFERED = /^(Put in editor:|Close|Download|Pin|Unpin|Turn on Read-only,) result \d+$|^Turn on Read-only, offered by result \d+$/;
+const OFFERED =
+  /^(Put in editor:|Close|Download|Pin|Unpin|Turn on Read-only,) result \d+$|^Turn on Read-only, offered by result \d+$/;
 const NONE = 'The statement completed with no rows to show.';
 const UNKNOWN =
   'This statement may or may not have changed data. Check the data before you run it again: a second run could write twice.';
@@ -1738,9 +1739,7 @@ test('the console is pictured, and what it says can be read', async ({
   const stopping = cards(page).first();
   await expect(stopping.locator('p')).toHaveText(['Stopping. Waiting for the answer.']);
   await expect(stop(page, 3)).toHaveAttribute('aria-disabled', 'true');
-  await picture(page, 'stopping', [
-    ['.card button[aria-disabled="true"]', '--text-2'],
-  ]);
+  await picture(page, 'stopping', [['.card button[aria-disabled="true"]', '--text-2']]);
   between.set('pass');
   between.release();
   await expect(page.getByRole('button', { name: /^Stop/ })).toHaveCount(0);

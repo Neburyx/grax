@@ -190,6 +190,8 @@ fn assert_unknown(what: &str, status: StatusCode, body: &str) {
 async fn a_statement_whose_commit_applied_and_failed_is_unknown_over_http() {
     let store = Store::start("unknown-http").await;
     for statement in STATEMENTS {
+        // The index a statement before asked for may still be building.
+        store.indexes_online().await;
         store.plan.arm_after_commit_failure();
         let (status, body) = store.query(statement, handle()).await;
         assert_unknown(statement, status, &body);
@@ -242,6 +244,8 @@ async fn an_index_request_whose_commit_applied_and_failed_is_unknown_on_the_admi
 async fn a_statement_whose_commit_applied_and_failed_is_unknown_over_grpc() {
     let store = Store::start("unknown-grpc").await;
     for statement in STATEMENTS {
+        // The index a statement before asked for may still be building.
+        store.indexes_online().await;
         store.plan.arm_after_commit_failure();
         let outcome = store.run(statement, &handle()).await;
         assert_eq!(outcome.status, tonic::Code::Unknown, "{statement}");

@@ -81,3 +81,9 @@ test-group = 'cpu-heavy'
 [[profile.default.overrides]]
 filter = 'binary_id(grax-storage::stress_index) & test(=stress_index_maintenance_write_amplification)'
 slow-timeout = { period = "60s", terminate-after = 10 }
+
+# 360 s instead of 180 s: it makes many durable commits, and a slow spell of the disk on a Linux
+# host took it from 117 s past 180 s on unchanged code.
+[[profile.default.overrides]]
+filter = 'binary_id(grax-query::phase6b_slice4d) & test(=phase6b_slice4d_complete_surface_drives_both_differential_arms)'
+slow-timeout = { period = "60s", terminate-after = 6 }

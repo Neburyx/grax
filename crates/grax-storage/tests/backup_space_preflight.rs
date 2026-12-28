@@ -12,6 +12,9 @@ mod backup_support;
 )]
 mod contender;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use backup_support::{log_and_manifest_bytes, margin, quiet_source, Workspace};
 use grax_storage::{
     database_physical_bytes, destroy_database, AttemptStep, BackupLimits, BackupProbe, BackupStep,
@@ -168,6 +171,27 @@ fn an_unusable_estimate_is_refused_and_a_real_probe_passes() {
         )
         .unwrap();
     assert_eq!(real.engine_calls, 1);
+}
+
+#[test]
+fn a_source_file_deleted_while_the_estimate_is_made_is_left_out() {
+    let fixture = fixture("vanished");
+    // Stands for a log the engine no longer needs: counted by its name, and not part of the store.
+    let obsolete = fixture.work.path("source").join("999999.log");
+    std::fs::write(&obsolete, b"obsolete").unwrap();
+    let deleted = Arc::new(AtomicBool::new(false));
+    let (path, seen) = (obsolete.clone(), deleted.clone());
+    let mut probe = BackupProbe {
+        at_source_file: Some(Box::new(move |file| {
+            if file.file_name() == path.file_name() {
+                std::fs::remove_file(file).unwrap();
+                seen.store(true, Ordering::Relaxed);
+            }
+        })),
+        ..BackupProbe::default()
+    };
+    fixture.run(&mut probe).unwrap();
+    assert!(deleted.load(Ordering::Relaxed));
 }
 
 #[test]

@@ -144,19 +144,27 @@ const TYPE_SIZE = 10;
 /** From a line to the middle of its type. */
 const ABOVE = 7;
 /** A filled head for each thickness; the library has them in widths of the line. */
-const triangles = HEADS.map(({ length, width }, at) => ({
-  name: `triangle${at + 1}`,
-  length: length / (WIDTHS[at] as number),
-  widthFactor: width / (WIDTHS[at] as number),
-  uniforms: [],
-  attributes: [],
-  glsl: `float extremity_triangle${at + 1}(vec2 uv, float lengthRatio, float widthRatio) {
+/**
+ * What a line is widened by on a screen of few dots. A width comes out at half as many pixels, and
+ * a line of half a pixel is smoothed over two rows of dots into next to nothing. From two dots to
+ * the pixel nothing is added.
+ */
+const widening = (dots: number) => 2.5 * Math.max(0, 2 - Math.max(1, dots));
+/** The heads, each of a size in pixels whatever its line was widened by. */
+const trianglesFor = (extra: number) =>
+  HEADS.map(({ length, width }, at) => ({
+    name: `triangle${at + 1}`,
+    length: length / ((WIDTHS[at] as number) + extra),
+    widthFactor: width / ((WIDTHS[at] as number) + extra),
+    uniforms: [],
+    attributes: [],
+    glsl: `float extremity_triangle${at + 1}(vec2 uv, float lengthRatio, float widthRatio) {
   vec2 p = vec2(uv.x, abs(uv.y));
   float half_ = 0.5 * widthRatio;
   float slant = (p.y * lengthRatio + (p.x - lengthRatio) * half_) / length(vec2(lengthRatio, half_));
   return max(-p.x, slant);
 }`,
-}));
+  }));
 
 type Box = [left: number, top: number, right: number, bottom: number];
 
@@ -504,7 +512,8 @@ function paintLines(
     const color = lit ? accent : chosen ? mix(plain, canvas, DIM) : plain;
     const step = styled.edges.get(id)?.width ?? 1;
     const head = shapes.getEdgeAttribute(id, 'arrow') ? `triangle${step}` : 'none';
-    const width = (WIDTHS[step - 1] ?? EDGE_WIDTH) + (lit ? LIT : 0);
+    const extra = drawing.getAttribute('widened') as number;
+    const width = (WIDTHS[step - 1] ?? EDGE_WIDTH) + extra + (lit ? LIT : 0);
     shapes.mergeEdgeAttributes(id, { color, head, width });
   }
 }
@@ -582,6 +591,9 @@ export function draw(
   drawing.updateEachEdgeAttributes((_id, attributes) =>
     Object.assign(attributes, { visibility: 'visible' }),
   );
+  // As the screen is when the drawing is made: the heads are made for it once.
+  const extra = widening(window.devicePixelRatio);
+  drawing.setAttribute('widened', extra);
   /** The colours of the theme, taken once for each. */
   let inks = inksOf(drawn, now, styled);
   paintOn(drawing, inks, drawn, now, stress, styled);
@@ -590,7 +602,7 @@ export function draw(
       nodes: { layers: [layerFill()] },
       edges: {
         paths: [pathLine(), pathCurved(), pathLoop()],
-        extremities: triangles,
+        extremities: trianglesFor(extra),
         layers: [layerPlain()],
       },
     },
@@ -624,7 +636,7 @@ export function draw(
       renderLabels: false,
       // A press on a line chooses its relationship.
       enableEdgeEvents: true,
-      minEdgeThickness: EDGE_WIDTH,
+      minEdgeThickness: EDGE_WIDTH + extra,
       // Until the drawing is settled; then `frame` gives each side its own.
       stagePadding: 60,
       // Zoomed out, circles shrink as the room between them does, so that none comes onto another;

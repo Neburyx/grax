@@ -110,8 +110,10 @@ describe('what is chosen for a label or a type', () => {
     for (let at = 0; at <= 200; at++) choose('label', `L${at}`, { step: 2 });
     expect(styles().label.size).toBe(200);
     expect([styles().label.has('L0'), styles().label.has('L200')]).toEqual([false, true]);
+    // A name that is too long holds until the reload, and is not stored.
     choose('label', 'x'.repeat(1_001), { step: 2 });
-    expect(styles().label.has('x'.repeat(1_001))).toBe(false);
+    expect(styles().label.has('x'.repeat(1_001))).toBe(true);
+    expect(kept.get('styles')).not.toContain('x'.repeat(1_001));
   });
 
   it('never stores more than it would read again', async () => {

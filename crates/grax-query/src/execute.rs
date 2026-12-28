@@ -584,7 +584,8 @@ pub(crate) fn planned_seek(
     })
 }
 
-/// The bytes charged for each value of a list that is sought, beside the bytes of its text.
+/// The bytes charged for each value of a list that is sought, beside the bytes of its text. A
+/// list refused for memory falls back to a label scan, which can then be refused itself.
 const SOUGHT_VALUE_BYTES: usize = 64;
 /// Left free when a list is charged, for the cursor the first seek opens.
 const FIRST_CURSOR_BYTES: usize = 16 * 1024;
@@ -2417,6 +2418,7 @@ where
         cur_scope: &EMPTY_SCOPE,
         next_scope: None,
         sorted_items: Vec::new(),
+        sort_keep: None,
         terminal: false,
         ends_in_delete: false,
         outputs: Vec::new(),
@@ -3094,6 +3096,8 @@ where
     next_scope: Option<&'t BTreeMap<String, Slot>>,
     /// The sort keys of the projection being compiled that sort by the item written as they are.
     sorted_items: Vec<Expr>,
+    /// What the next `ORDER BY` compiled has to keep.
+    sort_keep: Option<u64>,
     terminal: bool,
     /// The statement ends in a `DELETE` whose node is still to be compiled, so nothing reads after
     /// it and it records nothing.
@@ -3221,8 +3225,9 @@ where
             PhysicalPlan::OrderBy { input, items, .. } => {
                 let group = self.begin_node();
                 self.sorted_items = keys_sorting_by_an_item(input, items);
+                let keep = self.sort_keep.take();
                 let child = self.compile_plan(input)?;
-                self.compile_order_by(group, child, input, items)
+                self.compile_order_by(group, child, input, items, keep)
             }
             PhysicalPlan::Skip { input, expr, .. } => {
                 let group = self.begin_node();
@@ -3233,6 +3238,7 @@ where
             }
             PhysicalPlan::Limit { input, expr, .. } => {
                 let group = self.begin_node();
+                self.sort_keep = self.rows_taken(input, expr);
                 let child = self.compile_plan(input)?;
                 let n = self.const_u64(expr)?;
                 let id = self.fresh_id_for(group);
@@ -5047,6 +5053,22 @@ where
         Ok(self.maybe_timed(id, Box::new(delete)))
     }
 
+    /// The most rows a `LIMIT` can take from the sort right under it, a `SKIP` between them
+    /// included. Anything else between them, `DISTINCT` or a write, stands below the sort.
+    fn rows_taken(&self, input: &PhysicalPlan, limit: &Expr) -> Option<u64> {
+        // A count that is not one fails where it is compiled.
+        let count = |expr: &Expr| self.const_u64(expr).ok();
+        match input {
+            PhysicalPlan::OrderBy { .. } => count(limit),
+            PhysicalPlan::Skip { input, expr, .. }
+                if matches!(**input, PhysicalPlan::OrderBy { .. }) =>
+            {
+                Some(count(limit)?.saturating_add(count(expr)?))
+            }
+            _ => None,
+        }
+    }
+
     /// Compile an `ORDER BY` into a [`grax_traverse::Sort`] breaker.
     ///
     /// Key resolution depends on the child. A plain `Projection` leaves its pattern variables bound
@@ -5066,6 +5088,7 @@ where
         child: BoxedOp<'t, P>,
         input: &PhysicalPlan,
         items: &[OrderItem],
+        keep: Option<u64>,
     ) -> Result<BoxedOp<'t, P>, ExecError> {
         self.refuse_hidden_sort_name(input, items)?;
         let cols: Vec<SortColumn<'t>> = if let PhysicalPlan::Aggregate {
@@ -5143,7 +5166,8 @@ where
                 .collect::<Result<_, ExecError>>()?
         };
         let id = self.fresh_id_for(group);
-        Ok(self.maybe_timed(id, Box::new(Sort::new(id, child, cols, self.db))))
+        let sort = Sort::new(id, child, cols, self.db);
+        Ok(self.maybe_timed(id, Box::new(sort.keeping(keep.unwrap_or(u64::MAX)))))
     }
 
     /// Refuse a sort key that has no clear meaning: written as an item, so in the old names, while

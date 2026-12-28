@@ -3830,6 +3830,23 @@ impl SnapshotLease {
 }
 
 impl SnapshotLease {
+    /// Another lease of the same snapshot and the same one registry slot.
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            snapshot: self.snapshot.fork(),
+            commit_seq: self.commit_seq,
+        }
+    }
+
+    /// Seeks over `family` up to `end` at this snapshot; drop it before the lease.
+    pub(crate) fn key_probe(
+        &self,
+        family: CfId,
+        end: TraversalBound<'_>,
+    ) -> Result<crate::kv::KeyProbe, StorageError> {
+        self.snapshot.key_probe(family, end)
+    }
+
     /// A node record, through `run` when it can serve it.
     pub(crate) fn inspect_ascending<T>(
         &self,
@@ -8635,6 +8652,8 @@ fn batch_apply_edge_prop(
     Ok(cost)
 }
 
+#[cfg(test)]
+mod snapshot_fork_tests;
 #[cfg(test)]
 mod snapshot_product_tests;
 

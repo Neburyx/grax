@@ -30,7 +30,9 @@ struct Entry {
     key_bytes: usize,
 }
 
-/// Emits its input's rows ordered by the `SortColumn` keys.
+/// Emits its input's rows ordered by the `SortColumn` keys: all of them, or with
+/// [`Sort::keeping`] only the first so many, holding no more than twice that, or that and
+/// 16 rows where 16 is more than the count.
 ///
 /// Keys compare under the total order of `resultcell-semantics.md` §3 (the order `min`/`max` use),
 /// lexicographically across the columns, each in its own direction. The sort is stable: rows with
@@ -51,6 +53,8 @@ pub struct Sort<'t, P> {
     columns: Vec<SortColumn<'t>>,
     db: DatabaseId,
     pending: VecDeque<Entry>,
+    /// The rows wanted, from the start of the order.
+    keep: usize,
     reservation: Option<Reservation>,
     /// The bytes still charged for the row in the frame.
     emitted: usize,
@@ -69,11 +73,21 @@ impl<'t, P> Sort<'t, P> {
             columns,
             db,
             pending: VecDeque::new(),
+            keep: usize::MAX,
             reservation: None,
             emitted: 0,
         }
     }
+
+    /// Emit only the first `rows` of the order: what a `LIMIT` over the sort can take.
+    pub fn keeping(mut self, rows: u64) -> Self {
+        self.keep = usize::try_from(rows).unwrap_or(usize::MAX);
+        self
+    }
 }
+
+/// The fewest rows gathered past those kept before the buffer is cut again.
+const LEAST_SLACK: usize = 16;
 
 impl<P: ProfileSink> Sort<'_, P> {
     /// Per row: control is checked before the pull; the keys are evaluated, converted (the depth
@@ -84,7 +98,10 @@ impl<P: ProfileSink> Sort<'_, P> {
             return Ok(());
         };
         let mut reservation = ctx.governor.try_reserve(MemoryOwner::Query, 0)?;
-        let mut buffered = Vec::new();
+        let mut buffered: Vec<Entry> = Vec::new();
+        let full = self.keep.saturating_add(self.keep.max(LEAST_SLACK));
+        // Once the buffer has been cut, its row at `keep - 1` is the one to beat.
+        let mut cut = false;
         loop {
             ctx.check_control()?;
             if !input.next(frame, ctx)? {
@@ -95,19 +112,45 @@ impl<P: ProfileSink> Sort<'_, P> {
                 .iter()
                 .map(|col| order_key(&(col.key)(&*frame)?, self.db))
                 .collect::<Result<Vec<_>, TraverseError>>()?;
+            // A later row loses a tie, so it has to come strictly before.
+            let beaten = cut
+                && self
+                    .keep
+                    .checked_sub(1)
+                    .is_none_or(|last| compare(&self.columns, &keys, &buffered[last].keys).is_ge());
+            if beaten {
+                continue;
+            }
             admit(frame, keys, &mut reservation, &mut buffered)?;
+            if buffered.len() >= full {
+                self.order(&mut buffered, &mut reservation)?;
+                cut = true;
+            }
         }
         drop(input);
+        self.order(&mut buffered, &mut reservation)?;
+        self.pending = buffered.into();
+        self.reservation = Some(reservation);
+        Ok(())
+    }
+
+    /// Sorts the buffer and releases the rows past those kept.
+    fn order(
+        &self,
+        buffered: &mut Vec<Entry>,
+        reservation: &mut Reservation,
+    ) -> Result<(), TraverseError> {
         // The stable sort's scratch is charged, as an upper bound, for the span of the sort. On the
         // pinned 1.100.1 toolchain driftsort allocates `max(max(n - n / 2, min(n, 8 MB /
         // size_of::<Entry>())), 48)` entries (`core/src/slice/sort/stable/mod.rs:114-117`; the 48
         // is `SMALL_SORT_GENERAL_SCRATCH_LEN`, `shared/smallsort.rs:188`), and none for n <= 20.
         let scratch = buffered.len().max(48).saturating_mul(size_of::<Entry>());
         reservation.try_grow(scratch)?;
-        buffered.sort_by(|a, b| compare(&self.columns, a, b));
+        buffered.sort_by(|a, b| compare(&self.columns, &a.keys, &b.keys));
         reservation.shrink(scratch);
-        self.pending = buffered.into();
-        self.reservation = Some(reservation);
+        let dropped = buffered.iter().skip(self.keep).map(|entry| entry.bytes);
+        reservation.shrink(dropped.sum());
+        buffered.truncate(self.keep);
         Ok(())
     }
 
@@ -162,8 +205,8 @@ fn admit(
 
 /// The first key that differs decides, in its column's direction; equal keys tie, so the stable
 /// sort keeps the arrival order.
-fn compare(columns: &[SortColumn<'_>], a: &Entry, b: &Entry) -> Ordering {
-    for ((col, x), y) in columns.iter().zip(&a.keys).zip(&b.keys) {
+fn compare(columns: &[SortColumn<'_>], a: &[ResultCell], b: &[ResultCell]) -> Ordering {
+    for ((col, x), y) in columns.iter().zip(a).zip(b) {
         let ord = x.total_cmp(y);
         let ord = if col.descending { ord.reverse() } else { ord };
         if ord != Ordering::Equal {
@@ -391,6 +434,45 @@ mod tests {
         let (mut op, _, _) = sort_of(column(&cells), false, vec![by(0, false)]);
         let order = [2, 5, 0, 6, 4, 3, 1];
         assert_eq!(emitted(&mut op, &ctx, 0), picked(&cells, &order));
+    }
+
+    #[test]
+    fn a_kept_count_gives_the_start_of_the_full_order() {
+        let keys = [null(), int(2), flt(f64::NAN), int(1), flt(2.0), s("a")];
+        let rows: Vec<Vec<EvalCell>> = (0..200)
+            .map(|i| {
+                vec![
+                    keys[i * 7 % 6].clone(),
+                    keys[i * 5 / 3 % 6].clone(),
+                    int(i as i64),
+                ]
+            })
+            .collect();
+        let run = |keep: Option<u64>, descending: bool, cap: usize| {
+            let gov = MemoryGovernor::new(cap);
+            let profile = CollectProfile::new(2);
+            let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+            let columns = vec![by(0, descending), by(1, !descending)];
+            let (mut op, _, _) = sort_of(rows.clone(), false, columns);
+            if let Some(keep) = keep {
+                op = op.keeping(keep);
+            }
+            let out = emitted(&mut op, &ctx, 2);
+            assert_eq!(gov.in_use(), 0);
+            (out, gov.peak())
+        };
+        for descending in [false, true] {
+            let (all, whole) = run(None, descending, 1 << 20);
+            for keep in [0, 1, 3, 17, 100, 199, 200, 201, u64::MAX] {
+                let (kept, _) = run(Some(keep), descending, 1 << 20);
+                let wanted = usize::try_from(keep).unwrap().min(all.len());
+                assert_eq!(kept, all[..wanted], "{keep} {descending}");
+            }
+            // Few rows kept, little memory held.
+            let (kept, peak) = run(Some(3), descending, whole / 4);
+            assert_eq!(kept, all[..3]);
+            assert!(peak < whole / 4);
+        }
     }
 
     #[test]

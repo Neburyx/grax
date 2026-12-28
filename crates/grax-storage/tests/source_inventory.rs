@@ -74,6 +74,11 @@ const TEST_ONLY: &[TestOnly] = &[
         "unit tests of where a segment scan ends",
     ),
     (
+        "db/snapshot_fork_tests.rs",
+        Route::CfgTest,
+        "unit tests of snapshot forks and the ranges they scan",
+    ),
+    (
         "db/snapshot_product_tests.rs",
         Route::CfgTest,
         "unit tests of snapshot reads through the database",

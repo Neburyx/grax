@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use grax_core::{LabelId, PropKeyId, Value};
 use grax_index::{EstimateBasis, Index, IndexKey, Predicate, SelectedIndex};
-use grax_storage::{Catalog, GraphStats, StorageError};
+use grax_storage::{order_key, Catalog, GraphStats, StorageError};
 
 use crate::ast::{balanced_chain, BinaryOp, Expr, ExprKind};
 use crate::bind::{
@@ -1842,9 +1842,10 @@ const UNKNOWN_LIST_LEN: usize = 100;
 #[derive(Debug)]
 enum ListPrice {
     Unknown(usize),
-    /// Values spread over the distinct ones in order, and how many those are.
+    /// Values spread over the distinct ones in order, and how many those are. One that no index
+    /// can hold is `None`: it is not copied.
     Known {
-        sample: Vec<Value>,
+        sample: Vec<Option<Value>>,
         distinct: u64,
     },
 }
@@ -1860,10 +1861,20 @@ impl ListPrice {
         let counted = sought.len().min(COUNTED_VALUES);
         Self::Known {
             sample: (0..counted)
-                .map(|i| sought[i * sought.len() / counted].clone())
+                .map(|i| sought[i * sought.len() / counted])
+                .map(|value| fits_an_index(value).then(|| value.clone()))
                 .collect(),
             distinct: sought.len() as u64,
         }
+    }
+}
+
+fn fits_an_index(value: &Value) -> bool {
+    match value {
+        // The key is the text, a tag and a terminator.
+        Value::Str(text) => text.len() + 3 <= order_key::MAX_INDEX_KEY_BYTES,
+        Value::Bytes(_) => false,
+        _ => true,
     }
 }
 
@@ -1878,8 +1889,9 @@ fn list_estimate(price: &ListPrice, key: IndexKey, index: &impl Index) -> Option
             let sum: u64 = sample
                 .iter()
                 .map(|value| {
-                    index
-                        .hits(key, &Predicate::Eq(value.clone()), u64::MAX)
+                    value
+                        .as_ref()
+                        .and_then(|value| index.hits(key, &Predicate::Eq(value.clone()), u64::MAX))
                         .unwrap_or(0)
                         .max(1)
                 })
@@ -1900,7 +1912,15 @@ fn choose_lists(labels: &[LabelId], groups: &mut Vec<AtomGroup>, index: &impl In
             continue;
         }
         let atoms = std::mem::take(&mut group.in_atoms);
-        if group.eq_position.is_none() {
+        // With no index to seek in, the list is not looked at.
+        let selected = labels
+            .iter()
+            .map(|&label| IndexKey {
+                label,
+                prop: group.pid,
+            })
+            .find_map(|key| index.selected_index(key));
+        if selected.is_some() && group.eq_position.is_none() {
             group.in_atoms = seekable_lists(atoms, params);
         }
         let Some(SeekAtom::In(list)) = group.in_atoms.first() else {
@@ -1908,15 +1928,8 @@ fn choose_lists(labels: &[LabelId], groups: &mut Vec<AtomGroup>, index: &impl In
             continue;
         };
         let price = ListPrice::of(list, params);
-        let key = labels
-            .iter()
-            .map(|&label| IndexKey {
-                label,
-                prop: group.pid,
-            })
-            .find_map(|key| index.selected_index(key));
         let has_rest = group.prefix_position.or(group.range_position).is_some();
-        if let Some(selected) = key.filter(|_| has_rest) {
+        if let Some(selected) = selected.filter(|_| has_rest) {
             if list_wins(group, &price, selected, params, index) {
                 group.prefix_atoms.clear();
                 group.range_atoms.clear();
@@ -2686,6 +2699,19 @@ mod index_seek_candidate_tests {
         ) -> Result<(u64, u64), StorageError> {
             Ok((self.held.expect("no sample"), 1000))
         }
+    }
+
+    #[test]
+    fn a_value_no_index_can_hold_is_not_copied_for_a_list_price() {
+        let long = Value::Str("x".repeat(order_key::MAX_INDEX_KEY_BYTES));
+        let list = Value::List(vec![long, Value::Bytes(vec![0]), Value::Int(1)]);
+        let params = HashMap::from([("v".to_owned(), list)]);
+        let source = ListSource::Whole(ValueSource::Parameter("v".to_owned()));
+        let ListPrice::Known { sample, distinct } = ListPrice::of(&source, &params) else {
+            panic!("the values are known");
+        };
+        assert_eq!(distinct, 3);
+        assert_eq!(sample.iter().flatten().count(), 1);
     }
 
     #[test]

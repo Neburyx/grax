@@ -12,6 +12,7 @@ pub mod cmp;
 pub mod diagnostic;
 pub mod edge;
 pub mod error;
+mod float_text;
 pub mod ids;
 pub mod outcome;
 pub mod panic_relay;
@@ -29,6 +30,7 @@ pub use capability::{
 pub use diagnostic::{Diagnostic, DiagnosticIdentity, DiagnosticSeverity, DiagnosticSpan};
 pub use edge::{Direction, EdgeRef};
 pub use error::{CoreError, ErrorCode, ResourceLimit};
+pub use float_text::append_float;
 pub use ids::{CommitSeq, DatabaseId, EdgeId, LabelId, NodeId, PropKeyId, RelTypeId};
 pub use outcome::{
     IndexJobState, PublicPlanArg, PublicPlanDocument, PublicPlanNode, PublicPlanProfile,

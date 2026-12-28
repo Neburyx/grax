@@ -35,8 +35,8 @@ use std::sync::Arc;
 
 use grax_core::cmp::{self, Trilean};
 use grax_core::{
-    CancellationToken, DatabaseId, Deadline, EdgeId, MemoryGovernor, MemoryOwner, NodeId,
-    PropKeyId, Reservation, Value,
+    append_float, CancellationToken, DatabaseId, Deadline, EdgeId, MemoryGovernor, MemoryOwner,
+    NodeId, PropKeyId, Reservation, Value,
 };
 use grax_storage::{Catalog, QueryReadProduct};
 use grax_traverse::{EvalCell, Frame, TraverseError};
@@ -1135,7 +1135,11 @@ fn stringify(v: &Value) -> Option<String> {
     match v {
         Value::Str(s) => Some(s.clone()),
         Value::Int(i) => Some(i.to_string()),
-        Value::Float(f) => Some(f.to_string()),
+        Value::Float(f) => {
+            let mut text = String::new();
+            append_float(&mut text, *f);
+            Some(text)
+        }
         Value::Bool(b) => Some(b.to_string()),
         _ => None,
     }

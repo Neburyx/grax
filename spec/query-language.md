@@ -466,8 +466,12 @@ All of this is [Grax decision (§9.14)] (openCypher defines no abstract syntax o
   unknown-function error, and `*` as the argument of any name but `count` is an invalid query. A scalar function other than `coalesce` given the wrong number of arguments yields
   `NULL`, except where a writing statement fails instead (`value-semantics.md` §2).
 - `+` adds two numbers. With a string on one side and a string, number or boolean on the other it
-  joins their text. Other operands, lists among them, and integer overflow yield `NULL`; in a
-  write clause, a `WITH` item or a sort key of a `WITH` of a writing statement the statement fails instead
+  joins their text. A joined integer is written in decimal and a boolean as `true` or `false`. A float
+  is written as the command-line client writes a float value: the shortest decimal digits that read
+  back as the same value, with no exponent and always a fraction part (`1.0`, `-0.0`,
+  `1000000000000000000000.0`), or `NaN`, `Infinity`, `-Infinity`. [Grax decision]
+  Other operands, lists among them, and integer overflow yield `NULL`; in a write clause, a `WITH`
+  item or a sort key of a `WITH` of a writing statement the statement fails instead
   (`value-semantics.md` §2).
 - Returning a list that `collect` built copies it, so it needs about twice the list's size of the
   statement's memory budget.

@@ -1,4 +1,4 @@
-//! What `-`, `*`, `/`, `%`, unary minus, `NOT`, `AND`, `OR`, `IN`, `IS NOT NULL`, `ENDS WITH`,
+//! What `+`, `-`, `*`, `/`, `%`, unary minus, `NOT`, `AND`, `OR`, `IN`, `IS NOT NULL`, `ENDS WITH`,
 //! `CONTAINS` and the label test answer, across value types, `NULL` and numeric limits. Precedence is
 //! `spec/query-language.md` 3.1; the float cases are IEEE-754 `binary64` (`spec/value-semantics.md`);
 //! apart from the wrong-type rule below, the expected values follow openCypher.
@@ -6,7 +6,8 @@
 //! Arithmetic, `NOT`, the string tests and the label test answer `NULL` when given `NULL`; `AND`,
 //! `OR` and `IN` are three-valued, and `IS NOT NULL` is never `NULL`. That arithmetic, `NOT` and the
 //! string tests answer `NULL` for a value of the wrong type is Grax's rule for a statement that only
-//! reads, which every statement here is.
+//! reads, which every statement in the operator table is. The text a float takes when `+` joins it
+//! to a string is Grax's rule too (`spec/query-language.md` 5.10).
 //!
 //! Left out: integer overflow and integer division or remainder by zero, whose answer depends on
 //! whether the statement writes.
@@ -459,6 +460,130 @@ fn a_label_test_on_a_deleted_relationship_answers_as_on_a_deleted_node() {
                 matches!(on_relationship, Err(ErrorCode::EdgeNotFound)),
                 "{relationship}: {on_relationship:?}"
             );
+        }
+    });
+}
+
+/// Floats beside the text each is written as when `+` joins it to a string: the value, a literal
+/// expression that gives it, and the text.
+fn joined_floats() -> Vec<(f64, &'static str, String)> {
+    let zeros = |count| "0".repeat(count);
+    vec![
+        (1.0, "1.0", "1.0".into()),
+        (-0.0, "-0.0", "-0.0".into()),
+        (0.1, "0.1", "0.1".into()),
+        (
+            1.000_000_000_000_000_2,
+            "1.0000000000000002",
+            "1.0000000000000002".into(),
+        ),
+        (1e21, "1e21", "1000000000000000000000.0".into()),
+        (1e300, "1e300", format!("1{}.0", zeros(300))),
+        (5e-324, "5e-324", format!("0.{}5", zeros(323))),
+        (f64::NAN, "0.0 / 0.0", "NaN".into()),
+        (f64::INFINITY, "1.0 / 0.0", "Infinity".into()),
+        (f64::NEG_INFINITY, "-1.0 / 0.0", "-Infinity".into()),
+    ]
+}
+
+#[test]
+fn a_float_joined_to_a_string_is_written_the_same_from_every_source() {
+    with_db(|db| {
+        let mut wrong = Vec::new();
+        let mut check = |statement: &str, params: HashMap<String, Value>, text: &str| {
+            let expected = format!(
+                "{:?}",
+                [[
+                    ResultCell::Value(Value::Str(format!("a{text}"))),
+                    ResultCell::Value(Value::Str(format!("{text}a"))),
+                ]]
+            );
+            let actual = match db.session().run(statement, params) {
+                Ok(result) => format!("{:?}", result.rows),
+                Err(error) => format!("error: {error}"),
+            };
+            if actual != expected {
+                wrong.push(format!("{statement}: expected {expected}, got {actual}"));
+            }
+        };
+        for (case, (value, literal, text)) in joined_floats().into_iter().enumerate() {
+            let case = case as i64;
+            check(
+                &format!("RETURN 'a' + ({literal}), ({literal}) + 'a'"),
+                params! {},
+                &text,
+            );
+            check(
+                "RETURN 'a' + $v, $v + 'a'",
+                params! { "v" => float(value) },
+                &text,
+            );
+            db.session()
+                .run(
+                    "CREATE (:F {case: $case, v: $v})",
+                    params! { "case" => int(case), "v" => float(value) },
+                )
+                .unwrap();
+            check(
+                "MATCH (n) WHERE n.case = $case RETURN 'a' + n.v, n.v + 'a'",
+                params! { "case" => int(case) },
+                &text,
+            );
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    });
+}
+
+#[test]
+fn a_written_and_a_filtered_string_use_the_same_float_text() {
+    with_db(|db| {
+        let run = |statement: &str| db.session().run(statement, params! {}).unwrap().rows;
+        run("CREATE (:F {v: 1.0})");
+        let expect = |rows: Vec<Vec<ResultCell>>, value: Value| {
+            assert_eq!(
+                format!("{rows:?}"),
+                format!("{:?}", [[ResultCell::Value(value)]])
+            );
+        };
+        expect(
+            run("MATCH (n) SET n.s = 'a' + n.v RETURN n.s"),
+            Value::Str("a1.0".into()),
+        );
+        expect(
+            run("MATCH (n) WHERE n.s = 'a' + 1.0 RETURN n.v"),
+            float(1.0),
+        );
+    });
+}
+
+#[test]
+fn plus_on_other_operands_is_unchanged() {
+    let table: &[(&str, Value)] = &[
+        ("'a' + 1", Value::Str("a1".into())),
+        ("1 + 'a'", Value::Str("1a".into())),
+        (
+            "'a' + -9223372036854775807",
+            Value::Str("a-9223372036854775807".into()),
+        ),
+        ("'a' + true", Value::Str("atrue".into())),
+        ("false + 'a'", Value::Str("falsea".into())),
+        ("'a' + 'b'", Value::Str("ab".into())),
+        ("'a' + null", NULL),
+        ("null + 'a'", NULL),
+        ("'a' + [1.0]", NULL),
+        ("1 + 1", int(2)),
+        ("1 + 1.5", float(2.5)),
+        ("1.0 + null", NULL),
+    ];
+    with_db(|db| {
+        for (expression, expected) in table {
+            let rows = db
+                .session()
+                .run(&format!("RETURN {expression}"), params! {})
+                .unwrap()
+                .rows;
+            let expected = format!("{:?}", [[ResultCell::Value(expected.clone())]]);
+            assert_eq!(format!("{rows:?}"), expected, "{expression}");
         }
     });
 }

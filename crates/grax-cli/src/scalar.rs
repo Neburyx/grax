@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use grax::Value;
+use grax_core::append_float;
 
 /// Render any property value deterministically as a human-readable string.
 ///
@@ -32,35 +33,6 @@ fn append_value(out: &mut String, value: &Value) {
 
 fn append_int(out: &mut String, i: i64) {
     write!(out, "{i}").expect("String writes never fail");
-}
-
-fn append_float(out: &mut String, f: f64) {
-    if f.is_nan() {
-        out.push_str("NaN");
-        return;
-    }
-    if f.is_infinite() {
-        out.push_str(if f.is_sign_negative() {
-            "-Infinity"
-        } else {
-            "Infinity"
-        });
-        return;
-    }
-    // `f` is finite here, so this compares exact numeric zero (true for both +0.0 and -0.0 under
-    // IEEE 754); the sign is then recovered explicitly rather than trusted to default formatting.
-    #[allow(clippy::float_cmp)]
-    let is_zero = f == 0.0;
-    if is_zero {
-        out.push_str(if f.is_sign_negative() { "-0.0" } else { "0.0" });
-        return;
-    }
-    let start = out.len();
-    write!(out, "{f}").expect("String writes never fail");
-    let rendered = &out[start..];
-    if !rendered.contains('.') && !rendered.contains('e') && !rendered.contains('E') {
-        out.push_str(".0");
-    }
 }
 
 fn append_string_literal(out: &mut String, s: &str) {

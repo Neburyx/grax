@@ -10,6 +10,7 @@ import {
 import { createPortal } from 'react-dom';
 import type { EditorHandle } from '../editor.tsx';
 import { COLUMNS, page } from '../format/window.ts';
+import { middle, shorten } from '../shorten.ts';
 import { labelSlot } from '../state/label-colours.ts';
 import { get, isStale, type Read, reload, subscribe } from '../state/schema.ts';
 import { Chip } from './chip.tsx';
@@ -18,8 +19,19 @@ import { DrawerActions } from './drawer.tsx';
 import { IconButton } from './icon.tsx';
 import { useStyles } from './style-panel.tsx';
 
-/** A listed name draws no more than this. What a press writes holds the whole of it. */
-const DRAWN = 200;
+/**
+ * A listed name too long for where it is, is cut in its middle: drawn, past what the three lines of
+ * a chip hold, and in its title and spoken name, past 200. What a press writes holds the whole.
+ */
+const HELD = 80;
+/** As much as is then drawn: a line, or less, for each of its start and its end. */
+const CUT = 49;
+const SAID = 200;
+
+/** A name as it is drawn. */
+const Listed = ({ name }: { name: string }) => (
+  <DbText text={middle(name, name.length > HELD ? CUT : HELD)} limit={2 * HELD} />
+);
 
 /**
  * The statement that a press of a label or of a relationship type puts in the editor. Only for a
@@ -94,8 +106,8 @@ function Names({ title, names, write, says, coloured, leaving }: ListProps) {
                   ref={leaving}
                   slot={coloured ? labelSlot(name) : undefined}
                   colour={coloured ? chosen.label.get(name)?.colour : undefined}
-                  aria-label={says(name.slice(0, DRAWN))}
-                  title={says(name.slice(0, DRAWN))}
+                  aria-label={says(shorten(name, SAID))}
+                  title={says(shorten(name, SAID))}
                   // The second of a pair would write a second time, and would take the focus from
                   // the editor, which the first gave it.
                   onMouseDown={(event) => {
@@ -105,12 +117,12 @@ function Names({ title, names, write, says, coloured, leaving }: ListProps) {
                     if (detail <= 1) write(name);
                   }}
                 >
-                  <DbText text={name} limit={DRAWN} />
+                  <Listed name={name} />
                 </Chip>
               ) : (
                 <span className="schema-unwritten">
                   {name.trim() === '' && <span className="more">blank name </span>}
-                  <DbText text={name} limit={DRAWN} />
+                  <Listed name={name} />
                   <span className="more"> cannot be written in a statement</span>
                 </span>
               )}

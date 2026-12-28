@@ -1,6 +1,7 @@
 /**
  * Stands between a browser and the server of the page as a network that fails: it resets the
- * connection that a statement came on, before or after the server behind it has had the statement.
+ * connection that a statement or a change to the indexes came on, before or after the server behind
+ * it has had it.
  * It says what came on which connection, so that what the browser sends again by itself is seen.
  */
 import { once } from 'node:events';
@@ -13,22 +14,31 @@ import {
 import type { AddressInfo, Socket } from 'node:net';
 
 /**
- * What is done with a statement: passed on and answered; reset before anything of it is passed on;
+ * What is done with a statement or a change: passed on and answered; reset before anything of it is passed on;
  * or passed on and its answer kept back until the test says to reset.
  */
 export type Act = 'pass' | 'drop' | 'hold';
 
-export interface Statement {
+interface Came {
   /** Which connection it came on, and which request of that connection it was; both from 1. */
   connection: number;
   ordinal: number;
-  handle: string;
   /** The whole answer of the server behind, once it is read; none of one that was dropped. */
   answer?: { status: number; body: string };
 }
 
+export interface Statement extends Came {
+  handle: string;
+}
+
+/** A create or a drop of an index. */
+export interface Change extends Came {
+  method: string;
+  body: string;
+}
+
 export interface Held {
-  statement: Statement;
+  statement: Came;
   /** The server behind has given all of its answer, none of which the browser has. */
   answered: Promise<unknown>;
   /** The connection to the browser is closed, by either side. */
@@ -42,13 +52,14 @@ const passed = (headers: IncomingHttpHeaders) =>
   Object.fromEntries(Object.entries(headers).filter(([name]) => !HOP.includes(name)));
 
 /**
- * Only the connections that carried a statement are left open for another request, which leaves the
+ * Only the connections that carried a statement or a change are left open for another request, which leaves the
  * browser no used connection to send one again on. An open connection is never closed for being idle,
  * however slow the machine.
  */
 export async function resendProxy(origin: string) {
   const upstream = new URL(origin);
   const statements: Statement[] = [];
+  const changes: Change[] = [];
   const connections = new Map<Socket, { id: number; requests: number }>();
   const plan: Act[] = [];
   const held: Held[] = [];
@@ -67,19 +78,27 @@ export async function resendProxy(origin: string) {
       const body = Buffer.concat(parts);
       const { url = '', method = 'GET' } = incoming;
       const asks = url === '/query';
-      let statement: Statement | undefined;
+      let statement: Came | undefined;
       if (asks) {
         const { query_handle: handle } = JSON.parse(body.toString());
-        statement = { connection: on.id, ordinal, handle: String(handle) };
-        statements.push(statement);
+        const made = { connection: on.id, ordinal, handle: String(handle) };
+        statements.push(made);
+        statement = made;
+      } else if (url === '/indexes' && method !== 'GET') {
+        const made = { connection: on.id, ordinal, method, body: body.toString() };
+        changes.push(made);
+        statement = made;
       }
-      const act = (asks && plan.shift()) || 'pass';
+      // What the plan is of, and what keeps its connection.
+      const kept = statement !== undefined;
+      const act = (kept && plan.shift()) || 'pass';
       if (act === 'drop') return void incoming.socket.resetAndDestroy();
 
       // The server behind knows itself by its own name, and refuses another.
       const headers: OutgoingHttpHeaders = { ...passed(incoming.headers), host: upstream.host };
       if (headers.origin === own) headers.origin = upstream.origin;
-      if (method === 'POST') headers['content-length'] = `${body.length}`;
+      // Node would send the body of a `DELETE` with no frame.
+      if (method === 'POST' || method === 'DELETE') headers['content-length'] = `${body.length}`;
       const onward = send(`${upstream.origin}${url}`, { method, headers, agent: false });
       outgoing.add(onward);
       onward.on('close', () => outgoing.delete(onward));
@@ -115,7 +134,7 @@ export async function resendProxy(origin: string) {
           answer.writeHead(status, {
             ...passed(from),
             ...(method !== 'HEAD' && status !== 204 && { 'content-length': whole.length }),
-            ...(!asks && { connection: 'close' }),
+            ...(!kept && { connection: 'close' }),
           });
           answer.end(whole);
         })
@@ -135,7 +154,9 @@ export async function resendProxy(origin: string) {
     origin: own,
     /** Every statement that came, in order. */
     statements,
-    /** What is done with the next statements; the ones after them pass. */
+    /** Every create and drop that came, in order. */
+    changes,
+    /** What is done with the next statements and changes; the ones after them pass. */
     plan: (...acts: Act[]) => void plan.push(...acts),
     /** The held statement of this place among the held, from 0, once it has come. */
     async held(at: number): Promise<Held> {

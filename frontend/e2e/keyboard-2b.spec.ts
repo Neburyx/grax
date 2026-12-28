@@ -142,8 +142,7 @@ served('every stop of the drawers is named and shows the focus', async ({ page, 
     ['.schema h3', '--text-2'],
     ['.schema p', '--text-2'],
     ['.schema-pages span', '--text-2'],
-    ['.schema-pages button[aria-disabled="true"]', '--text-2'],
-    ['.schema-pages button[aria-disabled="false"]', '--text'],
+    ['.schema-pages button[aria-disabled="false"]', '--accent-text'],
     ['.schema li button', '--text'],
   ]);
   // The walk left the drawer scrolled, with names under its header, whose colours axe cannot judge.
@@ -193,8 +192,7 @@ served('every stop of the parameters and of a refusal is seen', async ({ page, a
   await reached(page, stops, stops[0]);
   await read(page, [
     ['.params thead th', '--text-2'],
-    ['.params tbody th', '--text-2'],
-    ['.params span', '--text-2'],
+    ['.params .dollar', '--tok-parameter'],
     ['.params small', '--text-2'],
     ['.params input', '--text'],
     ['.params select', '--text'],
@@ -208,7 +206,7 @@ served('every stop of the parameters and of a refusal is seen', async ({ page, a
   await write(page, 'RETURN 1 AS v');
   await button(page, 'Run').click();
   await expect(page.getByText(/^Parameter 3:/)).toBeVisible();
-  await read(page, [['.notice:not(:empty)', '--text-2']]);
+  await read(page, [['.notice:not(:empty)', '--text']]);
   await checked(page, 'a parameter at fault');
   for (let row = types.length; row > 0; row--)
     await button(page, `Remove parameter ${row}`).click();

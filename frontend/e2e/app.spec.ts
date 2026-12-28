@@ -26,9 +26,9 @@ test('the application loads under the policy and names itself', async ({ page })
     const editor = page.getByRole('region', { name: 'Editor' });
     await expect(editor.getByRole('button', { name: 'Run', exact: true })).toHaveCount(1);
     await expect(page.getByRole('region', { name: 'Results' }).getByRole('button')).toHaveText([
-      /^MATCH/,
-      /^MATCH/,
-      /^MATCH/,
+      /MATCH \(/,
+      /MATCH \(/,
+      /MATCH \(/,
     ]);
     await expect(page.getByRole('dialog')).toHaveCount(0);
     expect(loadProblems(server, await settled())).toEqual([]);

@@ -104,7 +104,7 @@ pub struct LabelScan<'t, R: QueryReadProduct> {
     read: &'t R,
     label: LabelId,
     slot: usize,
-    stream: NodeStream<Counted<R::LabelCursor<'t>>>,
+    stream: NodeStream<Counted<R::ScanCursor<'t>>>,
 }
 
 impl<'t, R: QueryReadProduct> LabelScan<'t, R> {
@@ -123,7 +123,7 @@ impl<P: ProfileSink, R: QueryReadProduct> Operator<P> for LabelScan<'_, R> {
     fn next(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
         let (read, label) = (self.read, self.label);
         let more = self.stream.pull(
-            || cursor::label(read, label, Some(ctx.governor)),
+            || cursor::scan(read, label, Some(ctx.governor)),
             self.id,
             self.slot,
             frame,

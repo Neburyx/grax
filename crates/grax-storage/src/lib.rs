@@ -26,6 +26,7 @@ mod read;
 mod record;
 mod record_slots;
 mod registry;
+mod scan_nodes;
 mod scheduler;
 mod shutdown;
 mod stats;
@@ -142,6 +143,7 @@ pub use read::{LocalRead, SnapshotRead};
 pub use record::{decode_whole as decode_record, encode_onto as encode_record};
 pub use record::{EdgeRecord, NodeRecord};
 pub use registry::{TxnKind, TxnRegistry};
+pub use scan_nodes::ScannedNodes;
 #[cfg(any(test, feature = "fault-injection"))]
 pub use scheduler::{arm_scheduler_start_fault_for_test, SchedulerStartFault};
 pub use scheduler::{
@@ -681,6 +683,18 @@ pub trait TraversalScanProduct: traversal_scan_private::Sealed + IndexReadProduc
         &self,
         governor: Option<&MemoryGovernor>,
     ) -> Result<Self::NodeCursor<'_>, StorageError>;
+
+    type ScanCursor<'read>: Iterator<Item = Result<u64, StorageError>> + 'read
+    where
+        Self: 'read;
+
+    /// The nodes of `label` for a scan operator, ascending, as `label_cursor` gives them. A
+    /// snapshot may read them from the node records ([`ScannedNodes`]).
+    fn scan_cursor(
+        &self,
+        label: u32,
+        governor: Option<&MemoryGovernor>,
+    ) -> Result<Self::ScanCursor<'_>, StorageError>;
 }
 
 /// Transaction-local point reads required by traversal write operators.
@@ -1199,6 +1213,16 @@ impl TraversalScanProduct for SnapshotRead {
     ) -> Result<NodeCursor, StorageError> {
         snapshot_all_nodes_cursor(self.lease(), governor)
     }
+
+    type ScanCursor<'read> = ScannedNodes<'read>;
+
+    fn scan_cursor(
+        &self,
+        label: u32,
+        governor: Option<&MemoryGovernor>,
+    ) -> Result<ScannedNodes<'_>, StorageError> {
+        self.scan_nodes(label, governor)
+    }
 }
 
 impl TraversalScanProduct for LocalRead<'_> {
@@ -1213,6 +1237,19 @@ impl TraversalScanProduct for LocalRead<'_> {
     ) -> Result<Self::NodeCursor<'_>, StorageError> {
         self.check_ingest_policy()?;
         local_all_nodes_cursor(self, governor)
+    }
+
+    type ScanCursor<'read>
+        = LocalLabelCursor<'read>
+    where
+        Self: 'read;
+
+    fn scan_cursor(
+        &self,
+        label: u32,
+        governor: Option<&MemoryGovernor>,
+    ) -> Result<Self::ScanCursor<'_>, StorageError> {
+        self.label_cursor(label, governor)
     }
 }
 

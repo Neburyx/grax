@@ -37,8 +37,9 @@ const FORBIDDEN: [&str; 8] = [
 /// J-7's list: every cursor- or stream-returning method of the consumed read traits (from
 /// `IndexReadProduct`, `TopologyReadProduct`, `TraversalScanProduct` and `Topology`).
 /// `pair` returns an owned `Vec` and is excluded. The list may only grow.
-const J7_METHODS: [&str; 8] = [
+const J7_METHODS: [&str; 9] = [
     "label_cursor",
+    "scan_cursor",
     "prop_index_cursor",
     "out_cursor",
     "in_cursor",
@@ -1029,7 +1030,7 @@ fn j7_positive_control() {
         calls.found,
         [
             "all_nodes_cursor",
-            "label_cursor",
+            "scan_cursor",
             "neighbors",
             "edges_between"
         ]

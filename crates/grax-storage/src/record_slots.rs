@@ -46,6 +46,19 @@ impl RecordSlots {
         buffer
     }
 
+    pub(crate) fn holds(&self, family: CfId, id: u64) -> bool {
+        let slots = self.0.borrow();
+        slots.iter().any(|s| s.family == family && s.id == id)
+    }
+
+    /// Keeps a record that was read without `inspect`, unless it is too long to keep.
+    pub(crate) fn put(&self, family: CfId, id: u64, bytes: &[u8]) {
+        if bytes.len() <= MAX_RECORD_BYTES {
+            let bytes = self.copy(bytes);
+            self.0.borrow_mut().push(Slot { family, id, bytes });
+        }
+    }
+
     #[cfg(any(test, feature = "fault-injection"))]
     pub(crate) fn len(&self) -> usize {
         self.0.borrow().len()

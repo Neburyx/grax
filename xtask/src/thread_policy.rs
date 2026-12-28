@@ -25,6 +25,10 @@ const PREFIX: &str = "grax-";
 /// The one file that may build a runtime, and only once, naming its threads.
 const HOST_RUNTIME: &str = "crates/grax-server/src/host/serve.rs";
 
+/// The files that may start scoped threads: `std::thread::scope` and, inside it, only a builder
+/// that names the thread and gives it the statement stack, ending in `spawn_scoped`.
+const SCOPED_THREADS: [&str; 1] = ["crates/grax-query/src/parallel.rs"];
+
 /// Crates that are not scanned: `(name, why)`.
 const EXEMPT: [(&str, &str); 2] = [
     ("grax-cli", "another program, which never installs the hook"),
@@ -289,13 +293,25 @@ impl<'ast> Visit<'ast> for Inspector<'_> {
     }
 
     fn visit_expr_method_call(&mut self, call: &'ast ExprMethodCall) {
+        let scoped = SCOPED_THREADS.contains(&self.path);
         if call.method == "spawn_scoped" {
-            self.fail("a scoped thread");
+            match named_builder(&call.receiver) {
+                Some((builder, name))
+                    if scoped && statement_sized(&call.receiver, "stack_size") =>
+                {
+                    self.named.insert(builder);
+                    self.record(&call.receiver, "stack_size", name);
+                }
+                _ => self.fail("a scoped thread"),
+            }
         }
         if call.method == "spawn" {
             if let Some((builder, name)) = named_builder(&call.receiver) {
                 self.named.insert(builder);
                 self.record(&call.receiver, "stack_size", name);
+            } else if scoped {
+                // The scope's own `spawn` gives a thread neither a name nor the stack.
+                self.fail("a scoped thread");
             }
         }
         if call.method == "build" && self.path == HOST_RUNTIME && !self.scan.runtime {
@@ -314,7 +330,13 @@ impl<'ast> Visit<'ast> for Inspector<'_> {
             .windows(2)
             .map(|pair| (pair[0].as_str(), pair[1].as_str()))
             .collect();
+        let scoped = SCOPED_THREADS.contains(&self.path);
+        // Code that names the scope can start threads in one opened elsewhere.
+        if pairs.contains(&("thread", "Scope")) && !scoped {
+            self.fail("a scoped thread");
+        }
         match pairs.last() {
+            Some(("thread", "scope")) if scoped => {}
             Some(("thread", "spawn" | "scope")) => self.fail("an unnamed thread"),
             Some(("Runtime", "new")) => self.fail("a runtime"),
             _ => {}
@@ -686,6 +708,60 @@ mod tests {
                 "{source}: {found:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_listed_file_starts_scoped_threads_only_named_and_with_the_statement_stack() {
+        let listed = SCOPED_THREADS[0];
+        let rules = |path: &str, body: &str| {
+            let source = format!("fn f() {{ std::thread::scope(|s| {{ {body}; }}); }}");
+            check_source(path, &syn::parse_file(&source).expect("parses"))
+                .into_iter()
+                .map(|violation| violation.rule)
+                .collect::<Vec<_>>()
+        };
+        const GOOD: &str = "std::thread::Builder::new().name(\"grax-a\".into())\
+            .stack_size(grax_core::STATEMENT_THREAD_STACK_BYTES).spawn_scoped(s, run)";
+        assert_eq!(rules(listed, GOOD), Vec::<&str>::new());
+        assert_eq!(
+            rules("planted.rs", GOOD),
+            [
+                "an unnamed thread",
+                "a scoped thread",
+                "a thread builder without a `grax-` name before `spawn`"
+            ]
+        );
+        for (body, rule) in [
+            (
+                GOOD.replace(".name(\"grax-a\".into())", ""),
+                "a scoped thread",
+            ),
+            (GOOD.replace("grax-a", "worker"), "a scoped thread"),
+            (GOOD.replace("\"grax-a\".into()", "NAME"), "a scoped thread"),
+            (
+                GOOD.replace(".stack_size(grax_core::STATEMENT_THREAD_STACK_BYTES)", ""),
+                "a scoped thread",
+            ),
+            (
+                GOOD.replace("grax_core::STATEMENT_THREAD_STACK_BYTES", "1 << 20"),
+                "a scoped thread",
+            ),
+            ("s.spawn(run)".to_owned(), "a scoped thread"),
+            ("b.spawn_scoped(s, run)".to_owned(), "a scoped thread"),
+            ("std::thread::spawn(run)".to_owned(), "an unnamed thread"),
+            (
+                "std::thread::Builder::new().spawn_scoped(s, run)".to_owned(),
+                "a scoped thread",
+            ),
+        ] {
+            let found = rules(listed, &body);
+            assert!(found.contains(&rule), "{body}: {found:?}");
+        }
+        // The scope's type is named nowhere else, so no other file takes one in.
+        let source = "fn f(s: &std::thread::Scope<'_, '_>) { s.spawn(run); }";
+        assert_eq!(check(source)[0].rule, "a scoped thread");
+        let import = "use std::thread::Scope;";
+        assert!(check(import)[0].rule.contains("an import from std::thread"));
     }
 
     #[test]

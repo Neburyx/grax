@@ -446,7 +446,27 @@ const FAMILY_BUFFER_CAP: usize = 64 << 20;
 /// of what a `usize` holds.
 const MAX_STORE_BUDGET: usize = usize::MAX / 8;
 
+/// What a create or an open with a [`MemoryConfig`] that it takes holds back of the ceiling.
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryFigures {
+    /// The fixed floors beside the store budget.
+    pub fixed_floors: usize,
+    /// The most one write transaction may reserve.
+    pub write_lane: usize,
+}
+
 impl MemoryConfig {
+    /// Whether a create or an open with these limits takes this configuration, asked without
+    /// touching the filesystem, and what it then holds back.
+    pub fn check(&self, limits: &WriteLimits) -> Result<MemoryFigures, StorageError> {
+        self.validate(limits)?;
+        Ok(MemoryFigures {
+            fixed_floors: DICT_CACHE_BUDGET_BYTES,
+            // Representable, as validated.
+            write_lane: limits.max_write_bytes as usize,
+        })
+    }
+
     /// Provisional defaults (P0B-tuned).
     pub const DEFAULT_TOTAL_CEILING: usize = 1 << 30; // 1 GiB
     pub const DEFAULT_STORE_CACHE: usize = 256 << 20; // 256 MiB
@@ -1071,7 +1091,18 @@ impl Database {
         path: impl AsRef<Path>,
         plan: FaultPlan,
     ) -> Result<Self, StorageError> {
-        let memory = MemoryConfig::default();
+        Self::open_with_fault_plan_and_config_for_test(path, plan, MemoryConfig::default())
+    }
+
+    /// **Test seam**: [`Database::open_with_fault_plan_for_test`] with an explicit
+    /// [`MemoryConfig`].
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn open_with_fault_plan_and_config_for_test(
+        path: impl AsRef<Path>,
+        plan: FaultPlan,
+        memory: MemoryConfig,
+    ) -> Result<Self, StorageError> {
         Self::open_admitted(
             path.as_ref(),
             WriteLimits::default(),

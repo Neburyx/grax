@@ -23,7 +23,7 @@ const DIRECTORY: &str = "GRAX_TEST_EXIT_DIRECTORY";
 
 /// The keys in the order they are reported, each with a valid value. `config_version` has none: only
 /// a file sets it.
-const KEYS: [(&str, Option<&str>); 18] = [
+const KEYS: [(&str, Option<&str>); 20] = [
     ("config_version", None),
     // Needs IPv6 loopback. Not the value the other runs take, so its digest differs.
     ("server.listen", Some("[::1]:0")),
@@ -44,6 +44,8 @@ const KEYS: [(&str, Option<&str>); 18] = [
     ("server.slow_client_timeout_ms", Some("1005")),
     ("query.threads", None),
     ("query.extra_threads", None),
+    ("storage.memory_limit_mib", None),
+    ("storage.cache_mib", None),
 ];
 
 struct Fixture {
@@ -415,6 +417,7 @@ fn a_default_run_creates_the_default_database_and_reports_every_key_and_the_dige
         };
         format!("event=setting key={key} source={source}")
     }));
+    expected.push("event=memory limit_mib=1024 cache_mib=256".to_owned());
     expected.push(summary(&digest));
     expected.push(READY.to_owned());
     expected.push(CLOSED.to_owned());

@@ -162,7 +162,9 @@ pub(super) fn decode_overrides(
                     ExtendedSlot::CloseTimeLimit
                     | ExtendedSlot::BackupRoot
                     | ExtendedSlot::QueryThreads
-                    | ExtendedSlot::QueryExtraThreads => {
+                    | ExtendedSlot::QueryExtraThreads
+                    | ExtendedSlot::MemoryLimit
+                    | ExtendedSlot::Cache => {
                         return Err(failure(BootstrapOverrideErrorKind::NonAllowlistedKey));
                     }
                 }

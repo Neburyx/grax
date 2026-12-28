@@ -9,7 +9,8 @@ use grax::Database;
 use grax_core::MemoryGovernor;
 use grax_storage::{
     CloseLimits, CompatibilityMismatch, Database as Storage, DetectedIdentity, EngineIdentity,
-    LayoutFinding, OpenReport, RecordedEngine, RecoveryBudget, SchedulerConfig, StorageError,
+    LayoutFinding, MemoryConfig, NoopEffectsSink, OpenReport, RecordedEngine, RecoveryBudget,
+    RecoveryConfig, SchedulerConfig, StorageError, WriteLimits,
 };
 
 use super::{contained, target_kind_name, Diagnostics, ExitClass, Failure, Probes, REBUILD};
@@ -69,11 +70,15 @@ pub(super) fn acquire(
     let limits = CloseLimits {
         time_limit: plan.close_time_limit(),
     };
+    let memory = plan.memory_config();
     let target = EngineIdentity::probe_target(path).map_err(|error| refused_storage(&error))?;
     let (storage, state) = if target.target_kind.is_some() {
-        (open_existing(path, &target, holder, probes)?, "opened")
+        (
+            open_existing(path, memory, &target, holder, probes)?,
+            "opened",
+        )
     } else {
-        (create_new(path, probes)?, "created")
+        (create_new(path, memory, probes)?, "created")
     };
     // The facade is given a share. One that fails or panics releases it and settles its own
     // scheduler, and this one is still here to close.
@@ -99,26 +104,34 @@ pub(super) fn acquire(
 #[cfg_attr(not(any(test, feature = "host-selectors")), allow(unused_variables))] // the probes are a test's
 fn open_existing(
     path: &Path,
+    memory: MemoryConfig,
     target: &DetectedIdentity,
     holder: &mut Holder,
     probes: &Probes,
 ) -> Result<Storage, Failure> {
     #[cfg(any(test, feature = "host-selectors"))]
     if let Some(plan) = &probes.fault_plan {
-        return Storage::open_with_fault_plan_for_test(path, plan.clone())
+        return Storage::open_with_fault_plan_and_config_for_test(path, plan.clone(), memory)
             .map_err(|error| refused_storage(&error));
     }
-    let (storage, report) =
-        Storage::open_reported(path, RecoveryBudget::default()).map_err(|failure| {
-            let mut refusal = refused_storage(&failure.error);
-            // A refusal that compared identities names them; any other gets the shape's.
-            if compared(&failure.error).is_none() {
-                refusal = with_identity(refusal, target);
-            }
-            let shortfall = grax_storage::open_file_shortfall(path);
-            refusal = with_open_file_guidance(refusal, &failure.error, shortfall);
-            refusal.with_field("open_phase", Some(&variant(&failure.phase)))
-        })?;
+    let (storage, report) = Storage::open_reported_with_config(
+        path,
+        WriteLimits::default(),
+        memory,
+        RecoveryConfig::default(),
+        Box::new(NoopEffectsSink),
+        RecoveryBudget::default(),
+    )
+    .map_err(|failure| {
+        let mut refusal = refused_storage(&failure.error);
+        // A refusal that compared identities names them; any other gets the shape's.
+        if compared(&failure.error).is_none() {
+            refusal = with_identity(refusal, target);
+        }
+        let shortfall = grax_storage::open_file_shortfall(path);
+        refusal = with_open_file_guidance(refusal, &failure.error, shortfall);
+        refusal.with_field("open_phase", Some(&variant(&failure.phase)))
+    })?;
     holder.open_report = Some(report);
     Ok(storage)
 }
@@ -141,13 +154,25 @@ fn with_open_file_guidance(
 
 /// Create the database. A create that loses a race keeps its own refusal, and nothing is removed.
 #[cfg_attr(not(any(test, feature = "host-selectors")), allow(unused_variables))] // the probes are a test's
-fn create_new(path: &Path, probes: &Probes) -> Result<Storage, Failure> {
+fn create_new(path: &Path, memory: MemoryConfig, probes: &Probes) -> Result<Storage, Failure> {
     #[cfg(any(test, feature = "host-selectors"))]
     if let Some(plan) = &probes.fault_plan {
-        return Storage::create_with_fault_plan_for_test(path, plan.clone())
-            .map_err(|error| refused_storage(&error));
+        let limits = WriteLimits::default();
+        return Storage::create_with_fault_plan_and_config_for_test(
+            path,
+            plan.clone(),
+            limits,
+            memory,
+        )
+        .map_err(|error| refused_storage(&error));
     }
-    Storage::create(path).map_err(|error| refused_storage(&error))
+    Storage::create_with_config(
+        path,
+        WriteLimits::default(),
+        memory,
+        Box::new(NoopEffectsSink),
+    )
+    .map_err(|error| refused_storage(&error))
 }
 
 /// The variant's name alone: whatever it carries, a path or engine text included, is left out.

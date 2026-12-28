@@ -4,9 +4,12 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use grax_storage::MemoryConfig;
+
 use crate::config::REASON_INVERTED_QUERY_DEADLINE;
 use crate::{GrpcConfig, HttpConfig, ListenerError, ServerConfig};
 
+use super::memory::{check_memory, memory_config};
 use super::parser::EXTRA_THREADS_RANGE;
 use super::path::{classify_database_path, resolve_backup_root};
 use super::{
@@ -80,6 +83,17 @@ pub enum BootstrapValidationError {
     DeadlinePolicy,
     /// The default query deadline that was set is above the maximum.
     DefaultDeadlineAboveMaximum,
+    /// A memory setting that the database or the server cannot work with.
+    Memory {
+        /// The setting to change.
+        key: BootstrapExtendedKey,
+        /// Its value, set or by default, in MiB.
+        value_mib: u64,
+        /// The least or the most of it that works with the other setting.
+        bound_mib: u64,
+        /// Whether `bound_mib` is the least.
+        at_least: bool,
+    },
 }
 
 impl fmt::Display for BootstrapValidationError {
@@ -94,6 +108,7 @@ impl fmt::Display for BootstrapValidationError {
             Self::DefaultDeadlineAboveMaximum => {
                 "query.default_deadline_ms is above query.max_deadline_ms"
             }
+            Self::Memory { .. } => "invalid bootstrap memory setting",
         };
         f.write_str(message)
     }
@@ -107,7 +122,7 @@ impl std::error::Error for BootstrapValidationError {
             Self::DatabasePath(error) => Some(error),
             Self::Listener(error) => Some(error),
             Self::Logging(error) => Some(error),
-            Self::DeadlinePolicy | Self::DefaultDeadlineAboveMaximum => None,
+            Self::DeadlinePolicy | Self::DefaultDeadlineAboveMaximum | Self::Memory { .. } => None,
         }
     }
 }
@@ -164,6 +179,13 @@ impl ValidatedBootstrapPlan {
     /// The validated directory that backups go under, resolved; `None` if none is configured.
     pub fn backup_root(&self) -> Option<&Path> {
         self.candidate.config().backup_root.as_deref()
+    }
+
+    /// The memory the database is created or opened with: `storage.memory_limit_mib` and
+    /// `storage.cache_mib`.
+    pub fn memory_config(&self) -> MemoryConfig {
+        let config = self.candidate.config();
+        memory_config(config.memory_limit_mib, config.cache_mib)
     }
 
     /// The threads that may fold one statement. Its own thread takes in what they give meanwhile.
@@ -304,6 +326,12 @@ pub(crate) fn classify_bootstrap(
     if !(MIN_SLOW_CLIENT_TIMEOUT..=MAX_SLOW_CLIENT_TIMEOUT).contains(&config.slow_client_timeout) {
         return Err(BootstrapValidationError::DeadlinePolicy.into());
     }
+
+    check_memory(
+        config.memory_limit_mib,
+        config.cache_mib,
+        &config.server_config(),
+    )?;
 
     if let Some(root) = backup_root {
         candidate.resolve_backup_root(root);

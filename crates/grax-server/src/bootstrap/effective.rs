@@ -4,7 +4,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use super::defaults::{DEFAULT_QUERY_THREADS, DEFAULT_SLOW_CLIENT_TIMEOUT};
+use super::defaults::{
+    DEFAULT_MEMORY_LIMIT_MIB, DEFAULT_QUERY_THREADS, DEFAULT_SLOW_CLIENT_TIMEOUT,
+};
 use super::parser::{ExtendedSlot, EXTENDED_VALUE_KEYS};
 use super::{
     BootstrapConfigKey, BootstrapExtendedKey, BootstrapLogDestination, BootstrapLogFormat,
@@ -193,6 +195,8 @@ pub(super) struct EffectiveIdentity {
     slow_client_timeout: Duration,
     query_threads: u64,
     query_extra_threads: Option<u64>,
+    memory_limit_mib: u64,
+    cache_mib: Option<u64>,
 }
 
 impl EffectiveIdentity {
@@ -233,6 +237,8 @@ impl EffectiveIdentity {
             ExtendedSlot::QueryExtraThreads => {
                 self.query_extra_threads != other.query_extra_threads
             }
+            ExtendedSlot::MemoryLimit => self.memory_limit_mib != other.memory_limit_mib,
+            ExtendedSlot::Cache => self.cache_mib != other.cache_mib,
         }
     }
 
@@ -285,6 +291,8 @@ impl EffectiveIdentity {
                 }
                 ExtendedSlot::QueryThreads => self.query_threads == DEFAULT_QUERY_THREADS,
                 ExtendedSlot::QueryExtraThreads => self.query_extra_threads.is_none(),
+                ExtendedSlot::MemoryLimit => self.memory_limit_mib == DEFAULT_MEMORY_LIMIT_MIB,
+                ExtendedSlot::Cache => self.cache_mib.is_none(),
                 _ => false,
             };
             if unset {
@@ -300,6 +308,12 @@ impl EffectiveIdentity {
                 ExtendedSlot::QueryExtraThreads => {
                     if let Some(extra) = self.query_extra_threads {
                         digest.field(&extra.to_le_bytes());
+                    }
+                }
+                ExtendedSlot::MemoryLimit => digest.field(&self.memory_limit_mib.to_le_bytes()),
+                ExtendedSlot::Cache => {
+                    if let Some(cache) = self.cache_mib {
+                        digest.field(&cache.to_le_bytes());
                     }
                 }
                 ExtendedSlot::BackupRoot => {
@@ -333,6 +347,8 @@ impl ValidatedBootstrapPlan {
             slow_client_timeout: config.slow_client_timeout,
             query_threads: config.query_threads,
             query_extra_threads: config.query_extra_threads,
+            memory_limit_mib: config.memory_limit_mib,
+            cache_mib: config.cache_mib,
         };
         let entries = SCHEMA_V1_VALUE_KEYS.map(|key| EffectiveBootstrapEntry {
             key,
@@ -565,6 +581,8 @@ mod tests {
             slow_client_timeout: DEFAULT_SLOW_CLIENT_TIMEOUT,
             query_threads: DEFAULT_QUERY_THREADS,
             query_extra_threads: None,
+            memory_limit_mib: DEFAULT_MEMORY_LIMIT_MIB,
+            cache_mib: None,
         };
         assert_eq!(format!("{}", identity.digest()), "d3821a215430d333");
     }

@@ -61,7 +61,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use grax_storage::{DatabaseTargetKind, EngineIdentity, RecordedEngine};
+use grax_storage::{DatabaseTargetKind, EngineIdentity, MemoryConfig, RecordedEngine};
 
 use crate::bootstrap::{
     classify_bootstrap, BootstrapConfigKey, BootstrapOverride, BootstrapRefusal,
@@ -1146,6 +1146,22 @@ fn refused(error: BootstrapValidationError) -> Failure {
             failure
         }
         BootstrapValidationError::DatabasePath(error) => Failure::new("database_path", error),
+        BootstrapValidationError::Memory {
+            key,
+            value_mib,
+            bound_mib,
+            at_least,
+        } => {
+            let bound = if at_least { "least" } else { "most" };
+            Failure {
+                class: ExitClass::ConfigurationInvalid,
+                detail: "memory",
+                fields: format!(
+                    "error=NotWorkable key={} value_mib={value_mib} {bound}_mib={bound_mib}",
+                    key.label()
+                ),
+            }
+        }
         BootstrapValidationError::Listener(error) => Failure::new("listener", error),
         BootstrapValidationError::Logging(error) => Failure::new("logging", error),
         error @ BootstrapValidationError::DeadlinePolicy => Failure::new("deadline_policy", error),
@@ -1169,6 +1185,7 @@ fn report(diagnostics: &mut Diagnostics, plan: &ValidatedBootstrapPlan) -> Resul
     for entry in effective.extended_entries() {
         setting(diagnostics, entry.key().label(), entry.source())?;
     }
+    memory(diagnostics, &plan.memory_config())?;
     query_threads(
         diagnostics,
         plan.query_threads(),
@@ -1177,6 +1194,24 @@ fn report(diagnostics: &mut Diagnostics, plan: &ValidatedBootstrapPlan) -> Resul
     diagnostics.startup_line(format_args!(
         "event=configuration schema=1 digest={}",
         effective.digest()
+    ))
+}
+
+/// The memory limit and the store cache in force, and a warning where the limit is above what
+/// there is.
+fn memory(diagnostics: &mut Diagnostics, memory: &MemoryConfig) -> Result<(), Failure> {
+    let limit = memory.total_ceiling >> 20;
+    diagnostics.startup_line(format_args!(
+        "event=memory limit_mib={limit} cache_mib={}",
+        memory.store_cache >> 20
+    ))?;
+    let there = grax_storage::machine_memory().map(|bytes| bytes >> 20);
+    let Some(there) = there.filter(|&there| (there as u128) < limit as u128) else {
+        return Ok(());
+    };
+    diagnostics.startup_line(format_args!(
+        "event=memory_warning limit_mib={limit} machine_mib={there} \
+         reason=\"the limit is above the memory of this machine or its control group\""
     ))
 }
 

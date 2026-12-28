@@ -5,6 +5,7 @@ use std::fmt;
 mod defaults;
 mod effective;
 mod mapping;
+mod memory;
 mod model;
 mod overrides;
 mod parser;

@@ -243,9 +243,33 @@ impl BootstrapShutdownLayer {
 pub struct BootstrapStorageLayer {
     close_time_limit_ms: Option<u64>,
     backup_root: Option<PathBuf>,
+    memory_limit_mib: Option<u64>,
+    cache_mib: Option<u64>,
 }
 
 impl BootstrapStorageLayer {
+    /// The same section with a selected memory limit in MiB.
+    pub fn with_memory_limit_mib(mut self, value: Option<u64>) -> Self {
+        self.memory_limit_mib = value;
+        self
+    }
+
+    /// The selected memory limit in MiB, if supplied.
+    pub fn memory_limit_mib(&self) -> Option<u64> {
+        self.memory_limit_mib
+    }
+
+    /// The same section with a selected store cache in MiB.
+    pub fn with_cache_mib(mut self, value: Option<u64>) -> Self {
+        self.cache_mib = value;
+        self
+    }
+
+    /// The selected store cache in MiB, if supplied.
+    pub fn cache_mib(&self) -> Option<u64> {
+        self.cache_mib
+    }
+
     /// The same section with a selected database close time limit in milliseconds.
     pub fn with_close_time_limit_ms(mut self, value: Option<u64>) -> Self {
         self.close_time_limit_ms = value;
@@ -274,6 +298,8 @@ impl fmt::Debug for BootstrapStorageLayer {
         f.debug_struct("BootstrapStorageLayer")
             .field("close_time_limit_ms", &self.close_time_limit_ms)
             .field("backup_root", &RedactedPresence(self.backup_root.is_some()))
+            .field("memory_limit_mib", &self.memory_limit_mib)
+            .field("cache_mib", &self.cache_mib)
             .finish()
     }
 }
@@ -406,6 +432,9 @@ pub(crate) struct BootstrapConfig {
     pub(super) listen: SocketAddr,
     pub(super) grpc_listen: SocketAddr,
     pub(super) close_time_limit: Duration,
+    pub(super) memory_limit_mib: u64,
+    /// `None` for a quarter of the memory limit.
+    pub(super) cache_mib: Option<u64>,
     pub(super) slow_client_timeout: Duration,
     /// As configured until validation, which replaces it with its resolved form.
     pub(super) backup_root: Option<PathBuf>,
@@ -438,6 +467,8 @@ impl BootstrapConfig {
             max_query_deadline,
             query_threads: super::defaults::DEFAULT_QUERY_THREADS,
             query_extra_threads: None,
+            memory_limit_mib: super::defaults::DEFAULT_MEMORY_LIMIT_MIB,
+            cache_mib: None,
             shutdown: super::defaults::DEFAULT_SHUTDOWN_LIMITS,
             close_time_limit: super::defaults::DEFAULT_CLOSE_TIME_LIMIT,
             slow_client_timeout: super::defaults::DEFAULT_SLOW_CLIENT_TIMEOUT,

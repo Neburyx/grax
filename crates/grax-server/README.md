@@ -91,6 +91,26 @@ that starts its own service reads the setting from `ValidatedBootstrapPlan::back
 to a hosted service with `ExecutionService::adopt_backup_root`. Backups are taken under it as
 described in "Operator operations".
 
+`storage.memory_limit_mib` and `storage.cache_mib`, the memory the database works within, are set
+in the configuration file only. `storage.memory_limit_mib` is 1024 by default, and
+`storage.cache_mib`, the block cache of the storage engine, a quarter of the limit. The start log
+gives both, in the line `event=memory`. A change needs a restart.
+
+The limit covers what the server accounts for: the cache, the memory of statements and writes, the
+responses waiting for their clients and the log's queue. It does not cover the storage engine's
+memory outside the cache, the bodies of large requests or the stacks of threads, so the process can
+take more than the limit, and nothing promises that it stays below it. A limit above the memory of
+the machine, or of its control group, is taken and warned of (`event=memory_warning`).
+
+A value that cannot work is refused at the start, before the database is touched, with a line that
+names the key and the least or the most that works. A write may take 256 MiB and eight reads 16 MiB
+each, so the limit must be at least 599 MiB with the default cache, and at least 466 MiB with the
+least cache, 16 MiB.
+
+As advice, not measured: on a machine that runs only Grax, give the limit half of the machine's
+memory and the cache a quarter of the limit, and more cache if the same data is read again and
+again, which leaves less for statements.
+
 `query.threads`, the most threads that may fold one statement, and `query.extra_threads`, the most
 that all statements may use between them beside their own, are set in the configuration file only.
 `query.threads` is from 1 to 16, 1 by default. A split statement's own thread meanwhile only takes

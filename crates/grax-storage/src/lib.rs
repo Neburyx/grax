@@ -15,6 +15,7 @@ mod gate;
 mod health;
 mod kv;
 mod lock;
+mod machine;
 mod maintenance;
 mod memory_accounting;
 mod open_files;
@@ -63,8 +64,8 @@ pub use db::index_summary::{
 pub use db::SegmentGateForTest;
 pub use db::{
     Batch, CommitEffects, Database, EffectsSink, IndexStatement, LifecycleMeasurements,
-    MemoryConfig, ReadTxn, RecoveryConfig, SegmentOutcome, SnapshotLease, SpaceReport, WriteLimits,
-    WriteTxn,
+    MemoryConfig, MemoryFigures, NoopEffectsSink, ReadTxn, RecoveryConfig, SegmentOutcome,
+    SnapshotLease, SpaceReport, WriteLimits, WriteTxn,
 };
 pub use gate::{WriteGateTurns, WriteGateWaiters};
 pub use health::{StallSignal, StorageHealth, StorageHealthState, StoreReadCheck, StoreWriteCheck};
@@ -118,6 +119,8 @@ pub use kv::{FamilyPart, FamilyWriter};
 #[doc(hidden)]
 pub use lock::path_is_claimed_for_test;
 pub use lock::PathLock;
+#[doc(hidden)]
+pub use machine::machine_memory;
 pub use maintenance::{
     CancellationBoundary, FilesChangedUnknown, MaintenanceBusy, MaintenanceCause, MaintenanceEnd,
     MaintenanceError, MaintenanceFigure, MaintenanceLimits, MaintenanceReport, MaintenanceStage,

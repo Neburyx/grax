@@ -36,6 +36,8 @@ pub struct ResolvedBootstrapCandidate {
     slow_client_timeout_source: BootstrapValueSource,
     query_threads_source: BootstrapValueSource,
     query_extra_threads_source: BootstrapValueSource,
+    memory_limit_source: BootstrapValueSource,
+    cache_source: BootstrapValueSource,
 }
 
 impl ResolvedBootstrapCandidate {
@@ -53,6 +55,8 @@ impl ResolvedBootstrapCandidate {
             ExtendedSlot::SlowClientTimeout => self.slow_client_timeout_source,
             ExtendedSlot::QueryThreads => self.query_threads_source,
             ExtendedSlot::QueryExtraThreads => self.query_extra_threads_source,
+            ExtendedSlot::MemoryLimit => self.memory_limit_source,
+            ExtendedSlot::Cache => self.cache_source,
         }
     }
 
@@ -84,6 +88,8 @@ impl fmt::Debug for ResolvedBootstrapCandidate {
                 "query_extra_threads_source",
                 &self.query_extra_threads_source,
             )
+            .field("memory_limit_source", &self.memory_limit_source)
+            .field("cache_source", &self.cache_source)
             .finish()
     }
 }
@@ -129,6 +135,10 @@ struct Working {
     query_threads_source: BootstrapValueSource,
     query_extra_threads: Option<u64>,
     query_extra_threads_source: BootstrapValueSource,
+    memory_limit_mib: u64,
+    memory_limit_source: BootstrapValueSource,
+    cache_mib: Option<u64>,
+    cache_source: BootstrapValueSource,
 }
 
 impl Working {
@@ -158,6 +168,10 @@ impl Working {
             query_threads_source: BootstrapValueSource::CompiledDefault,
             query_extra_threads: None,
             query_extra_threads_source: BootstrapValueSource::CompiledDefault,
+            memory_limit_mib: defaults.memory_limit_mib,
+            memory_limit_source: BootstrapValueSource::CompiledDefault,
+            cache_mib: None,
+            cache_source: BootstrapValueSource::CompiledDefault,
         }
     }
 
@@ -207,6 +221,14 @@ impl Working {
         if let Some(value) = file.query().extra_threads() {
             self.query_extra_threads = Some(value);
             self.query_extra_threads_source = BootstrapValueSource::SelectedFile;
+        }
+        if let Some(value) = file.storage().memory_limit_mib() {
+            self.memory_limit_mib = value;
+            self.memory_limit_source = BootstrapValueSource::SelectedFile;
+        }
+        if let Some(value) = file.storage().cache_mib() {
+            self.cache_mib = Some(value);
+            self.cache_source = BootstrapValueSource::SelectedFile;
         }
         self.apply_shutdown(file.shutdown().ms, BootstrapValueSource::SelectedFile);
         if let Some(value) = file.storage().close_time_limit_ms() {
@@ -286,6 +308,8 @@ impl Working {
         config.slow_client_timeout = self.slow_client_timeout;
         config.query_threads = self.query_threads;
         config.query_extra_threads = self.query_extra_threads;
+        config.memory_limit_mib = self.memory_limit_mib;
+        config.cache_mib = self.cache_mib;
         ResolvedBootstrapCandidate {
             config,
             sources: self.sources,
@@ -296,6 +320,8 @@ impl Working {
             slow_client_timeout_source: self.slow_client_timeout_source,
             query_threads_source: self.query_threads_source,
             query_extra_threads_source: self.query_extra_threads_source,
+            memory_limit_source: self.memory_limit_source,
+            cache_source: self.cache_source,
         }
     }
 }

@@ -34,6 +34,16 @@ pub struct LogConfig {
     pub max_log_event_bytes: usize,
 }
 
+impl LogConfig {
+    /// What a sink of this configuration reserves from the governor, at its worst: every channel
+    /// slot holds a max-size event, plus a small thread overhead.
+    pub fn reserved_bytes(&self) -> usize {
+        self.channel_capacity
+            .saturating_mul(self.max_log_event_bytes)
+            .saturating_add(64 * 1024)
+    }
+}
+
 impl Default for LogConfig {
     fn default() -> Self {
         LogConfig {
@@ -187,12 +197,7 @@ impl LogSink {
         cfg: LogConfig,
         mut out: W,
     ) -> Result<LogSink, grax_core::ResourceLimit> {
-        // worst-case: every channel slot holds a max-size event, plus a small thread overhead.
-        let worst_case = cfg
-            .channel_capacity
-            .saturating_mul(cfg.max_log_event_bytes)
-            .saturating_add(64 * 1024);
-        let reservation = governor.try_reserve(MemoryOwner::Logging, worst_case)?;
+        let reservation = governor.try_reserve(MemoryOwner::Logging, cfg.reserved_bytes())?;
 
         let (tx, rx) = sync_channel::<Vec<u8>>(cfg.channel_capacity);
         let join = std::thread::Builder::new()

@@ -69,7 +69,7 @@ impl Drop for Fixture {
 }
 
 /// Every extended key in the order it is reported.
-const ORDER: [BootstrapExtendedKey; 10] = [
+const ORDER: [BootstrapExtendedKey; 12] = [
     EXTENDED,
     BootstrapExtendedKey::ShutdownReaderDrainMs,
     BootstrapExtendedKey::ShutdownTransportJoinMs,
@@ -80,6 +80,8 @@ const ORDER: [BootstrapExtendedKey; 10] = [
     BootstrapExtendedKey::ServerSlowClientTimeoutMs,
     BootstrapExtendedKey::QueryThreads,
     BootstrapExtendedKey::QueryExtraThreads,
+    BootstrapExtendedKey::StorageMemoryLimitMib,
+    BootstrapExtendedKey::StorageCacheMib,
 ];
 
 /// The `shutdown` table's key names, their public keys and their default milliseconds.
@@ -1225,4 +1227,44 @@ fn the_query_thread_settings_come_from_the_file_within_their_bounds() {
     let defaults = fixture.resolve(None, &[], &[]).unwrap().effective_config();
     let split = resolve("threads = 4").unwrap().effective_config();
     assert_ne!(defaults.digest(), split.digest());
+}
+
+#[test]
+fn the_memory_settings_come_from_the_file_and_change_the_digest_only_when_set_apart() {
+    let fixture = Fixture::new();
+    let storage = |body: &str| format!("config_version = 1\n[storage]\n{body}\n");
+    let resolve = |body: &str| fixture.resolve(Some(&storage(body)), &[], &[]);
+    let memory = |body: &str| {
+        let memory = resolve(body).unwrap().memory_config();
+        (memory.total_ceiling >> 20, memory.store_cache >> 20)
+    };
+    assert_eq!(memory(""), (1024, 256));
+    assert_eq!(memory("memory_limit_mib = 2048"), (2048, 512));
+    assert_eq!(
+        memory("memory_limit_mib = 2048\ncache_mib = 100"),
+        (2048, 100)
+    );
+    let plan = resolve("cache_mib = 100").unwrap();
+    assert_eq!(
+        source_of(&plan, BootstrapExtendedKey::StorageCacheMib),
+        BootstrapValueSource::SelectedFile
+    );
+
+    for body in [
+        "memory_limit_mib = 0",
+        "cache_mib = 0",
+        "memory_limit_mib = 1073741825",
+    ] {
+        let error = parse_bootstrap_file_layer(&storage(body)).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            BootstrapConfigErrorKind::InvalidValue,
+            "{body}"
+        );
+    }
+
+    let digest = |body: &str| resolve(body).unwrap().effective_config().digest();
+    assert_eq!(digest(""), digest("memory_limit_mib = 1024"));
+    assert_ne!(digest(""), digest("memory_limit_mib = 2048"));
+    assert_ne!(digest(""), digest("cache_mib = 256"));
 }

@@ -21,6 +21,8 @@ pub(super) const DEFAULT_CLOSE_TIME_LIMIT: Duration = Duration::from_secs(30);
 
 pub(super) const DEFAULT_SLOW_CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const DEFAULT_QUERY_THREADS: u64 = 1;
+pub(super) const DEFAULT_MEMORY_LIMIT_MIB: u64 =
+    (grax_storage::MemoryConfig::DEFAULT_TOTAL_CEILING >> 20) as u64;
 
 impl Default for BootstrapConfig {
     fn default() -> Self {

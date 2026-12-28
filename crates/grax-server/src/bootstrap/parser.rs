@@ -106,6 +106,10 @@ pub enum BootstrapExtendedKey {
     StorageCloseTimeLimitMs,
     /// `storage.backup_root`. Set in the configuration file only.
     StorageBackupRoot,
+    /// `storage.memory_limit_mib`. Set in the configuration file only.
+    StorageMemoryLimitMib,
+    /// `storage.cache_mib`. Set in the configuration file only.
+    StorageCacheMib,
     /// `query.threads`. Set in the configuration file only.
     QueryThreads,
     /// `query.extra_threads`. Set in the configuration file only.
@@ -123,6 +127,8 @@ impl BootstrapExtendedKey {
             Self::ShutdownLogJoinMs => "shutdown.log_join_ms",
             Self::StorageCloseTimeLimitMs => "storage.close_time_limit_ms",
             Self::StorageBackupRoot => "storage.backup_root",
+            Self::StorageMemoryLimitMib => "storage.memory_limit_mib",
+            Self::StorageCacheMib => "storage.cache_mib",
             Self::QueryThreads => "query.threads",
             Self::QueryExtraThreads => "query.extra_threads",
         }
@@ -139,6 +145,8 @@ impl BootstrapExtendedKey {
             Self::ShutdownLogJoinMs => ExtendedSlot::Shutdown(3),
             Self::StorageCloseTimeLimitMs => ExtendedSlot::CloseTimeLimit,
             Self::StorageBackupRoot => ExtendedSlot::BackupRoot,
+            Self::StorageMemoryLimitMib => ExtendedSlot::MemoryLimit,
+            Self::StorageCacheMib => ExtendedSlot::Cache,
             Self::QueryThreads => ExtendedSlot::QueryThreads,
             Self::QueryExtraThreads => ExtendedSlot::QueryExtraThreads,
         }
@@ -155,6 +163,8 @@ pub(super) enum ExtendedSlot {
     SlowClientTimeout,
     QueryThreads,
     QueryExtraThreads,
+    MemoryLimit,
+    Cache,
 }
 
 /// The number of `shutdown.*` keys.
@@ -163,6 +173,19 @@ pub(super) const SHUTDOWN_KEY_COUNT: usize = 4;
 /// The keys of the `storage` table.
 const CLOSE_TIME_LIMIT_LEAF: &str = "close_time_limit_ms";
 const BACKUP_ROOT_LEAF: &str = "backup_root";
+const MEMORY_LIMIT_LEAF: &str = "memory_limit_mib";
+const CACHE_LEAF: &str = "cache_mib";
+const MEMORY_LIMIT: Location = (
+    BootstrapConfigKey::Root,
+    Some(BootstrapExtendedKey::StorageMemoryLimitMib),
+);
+const CACHE: Location = (
+    BootstrapConfigKey::Root,
+    Some(BootstrapExtendedKey::StorageCacheMib),
+);
+/// The range of both memory keys, up to 1 PiB. Which values in it work is checked when the two
+/// are known.
+pub(super) const MEMORY_MIB_RANGE: std::ops::RangeInclusive<i64> = 1..=1 << 30;
 /// The keys of the `query` table that say how many threads statements may use, with their ranges.
 const THREADS_LEAF: &str = "threads";
 const EXTRA_THREADS_LEAF: &str = "extra_threads";
@@ -199,7 +222,7 @@ const SHUTDOWN_LEAVES: [(&str, BootstrapExtendedKey); SHUTDOWN_KEY_COUNT] = [
 ];
 
 /// The one canonical order of the extended values.
-pub(super) const EXTENDED_VALUE_KEYS: [BootstrapExtendedKey; 6 + SHUTDOWN_KEY_COUNT] = [
+pub(super) const EXTENDED_VALUE_KEYS: [BootstrapExtendedKey; 8 + SHUTDOWN_KEY_COUNT] = [
     BootstrapExtendedKey::ServerGrpcListen,
     BootstrapExtendedKey::ShutdownReaderDrainMs,
     BootstrapExtendedKey::ShutdownTransportJoinMs,
@@ -210,6 +233,8 @@ pub(super) const EXTENDED_VALUE_KEYS: [BootstrapExtendedKey; 6 + SHUTDOWN_KEY_CO
     BootstrapExtendedKey::ServerSlowClientTimeoutMs,
     BootstrapExtendedKey::QueryThreads,
     BootstrapExtendedKey::QueryExtraThreads,
+    BootstrapExtendedKey::StorageMemoryLimitMib,
+    BootstrapExtendedKey::StorageCacheMib,
 ];
 
 /// A schema location: the nearest [`BootstrapConfigKey`], and the extended key when there is one.
@@ -695,6 +720,8 @@ fn bounded_location(path: &[String]) -> Location {
             );
         }
         [root, leaf, ..] if root == "storage" && leaf == BACKUP_ROOT_LEAF => return BACKUP_ROOT,
+        [root, leaf, ..] if root == "storage" && leaf == MEMORY_LIMIT_LEAF => return MEMORY_LIMIT,
+        [root, leaf, ..] if root == "storage" && leaf == CACHE_LEAF => return CACHE,
         [root, leaf, ..] if root == "database" && leaf == "path" => {
             BootstrapConfigKey::DatabasePath
         }
@@ -765,7 +792,12 @@ const QUERY_KEYS: [&str; 4] = [
     THREADS_LEAF,
     EXTRA_THREADS_LEAF,
 ];
-const STORAGE_KEYS: [&str; 2] = [CLOSE_TIME_LIMIT_LEAF, BACKUP_ROOT_LEAF];
+const STORAGE_KEYS: [&str; 4] = [
+    CLOSE_TIME_LIMIT_LEAF,
+    BACKUP_ROOT_LEAF,
+    MEMORY_LIMIT_LEAF,
+    CACHE_LEAF,
+];
 
 /// Every key a table of the file may hold.
 pub(super) fn table_keys() -> Vec<&'static str> {
@@ -897,6 +929,8 @@ fn validate_schema(table: &toml::Table) -> Result<(), BootstrapConfigError> {
                 Some(BootstrapExtendedKey::StorageCloseTimeLimitMs),
             ),
         )?;
+        validate_optional_within(storage, MEMORY_LIMIT_LEAF, MEMORY_LIMIT, MEMORY_MIB_RANGE)?;
+        validate_optional_within(storage, CACHE_LEAF, CACHE, MEMORY_MIB_RANGE)?;
     }
 
     Ok(())
@@ -1090,7 +1124,9 @@ impl BootstrapIngress {
         .with_storage(
             BootstrapStorageLayer::default()
                 .with_close_time_limit_ms(storage.close_time_limit_ms)
-                .with_backup_root(storage.backup_root.map(PathBuf::from)),
+                .with_backup_root(storage.backup_root.map(PathBuf::from))
+                .with_memory_limit_mib(storage.memory_limit_mib)
+                .with_cache_mib(storage.cache_mib),
         ))
     }
 }
@@ -1163,6 +1199,8 @@ struct ShutdownIngress {
 struct StorageIngress {
     close_time_limit_ms: Option<u64>,
     backup_root: Option<String>,
+    memory_limit_mib: Option<u64>,
+    cache_mib: Option<u64>,
 }
 
 #[derive(Default, Deserialize)]

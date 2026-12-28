@@ -239,3 +239,53 @@ fn an_int_sum_overflows_by_node_exactly_when_it_does_by_key() {
         assert!(format!("{error:?}").contains("sum"), "{error:?}");
     }
 }
+
+/// Where the few `:G` only group the rows and each `:T` is read, a statement starts at the many `:T`
+/// and groups by node, with the rows it had from `:G`.
+#[test]
+fn a_statement_starts_at_the_many_end_where_the_few_end_is_only_a_group_key() {
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("by-node-start").unwrap());
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+    let write = owned.handle().begin_write().unwrap();
+    let t = write.intern_label("T").unwrap();
+    let g = write.intern_label("G").unwrap();
+    let r = write.intern_reltype("R").unwrap();
+    let name = write.intern_propkey("name").unwrap();
+    let v = write.intern_propkey("v").unwrap();
+    let genres: Vec<_> = (0..40)
+        .map(|i| {
+            let props = PropMap::from([(name, Value::Int(i % 30))]);
+            write.create_node(vec![g], props).unwrap()
+        })
+        .collect();
+    for i in 0..400usize {
+        let props = PropMap::from([(v, Value::Int(i as i64 % 11))]);
+        let from = write.create_node(vec![t], props).unwrap();
+        for k in 0..3 {
+            let to = genres[(i * 13 + k * 7) % genres.len()];
+            write.create_edge(from, to, r, PropMap::new()).unwrap();
+        }
+    }
+    write.commit().unwrap();
+    let db = owned.handle();
+
+    let pattern = "MATCH (t:T)-[:R]->(g:G)";
+    let sorted = |src: &str| {
+        let (mut rows, from_t) = run(db, src, false);
+        rows.sort();
+        (rows, from_t)
+    };
+    // Grouped by node only where `:G` is reached by expanding, so from `:T`.
+    let (rows, from_t) = sorted(&format!("{pattern} RETURN g.name, avg(t.v)"));
+    assert!(from_t);
+    assert_eq!(rows.len(), 30);
+    // Behind a `WITH` nothing is grouped by node, and the statement starts at `:G`.
+    let (from_g_rows, from_t) = sorted(&format!("{pattern} WITH g, t RETURN g.name, avg(t.v)"));
+    assert!(!from_t);
+    assert_eq!(rows, from_g_rows);
+    // Nothing of `:T` is read, or `:G` is read for every row: the start stays.
+    for items in ["g.name, count(t)", "g.name, collect(t.v)"] {
+        assert!(!sorted(&format!("{pattern} RETURN {items}")).1, "{items}");
+    }
+}

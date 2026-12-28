@@ -8,10 +8,11 @@ use std::ops::RangeInclusive;
 use grax_core::MemoryGovernor;
 
 use crate::{
+    decode_label_entry, decode_node_entry,
     kv::{
         codec::LogicalValue,
         family::CfId,
-        traversal::{TraversalBound, TraversalBounds},
+        traversal::{TraversalBound, TraversalBounds, TraversalEntry},
     },
     snapshot_all_nodes_cursor, snapshot_label_cursor, tables, LabelCursor, NodeCursor,
     SnapshotLease, SnapshotRead, StorageError,
@@ -32,6 +33,7 @@ impl SnapshotRead {
             CfId::LabelIndex,
             &label.to_be_bytes(),
             TraversalBound::Included(LogicalValue::Bytes(&end)),
+            decode_label_entry,
         )
     }
 
@@ -41,7 +43,9 @@ impl SnapshotRead {
             self.lease(),
             CfId::Nodes,
             &[],
-            TraversalBound::Included(LogicalValue::U64(u64::MAX)),
+            // Every key of the family is a node's, as the cursor over all of them holds.
+            TraversalBound::Unbounded,
+            decode_node_entry,
         )
     }
 
@@ -61,36 +65,55 @@ impl SnapshotRead {
         ids: RangeInclusive<u64>,
         governor: Option<&MemoryGovernor>,
     ) -> Result<NodeCursor, StorageError> {
+        let start = LogicalValue::U64(*ids.start());
+        // An exhausted range still has its endpoints.
+        let end = if ids.is_empty() {
+            TraversalBound::Excluded(start)
+        } else {
+            TraversalBound::Included(LogicalValue::U64(*ids.end()))
+        };
         let bounds = TraversalBounds {
-            start: TraversalBound::Included(LogicalValue::U64(*ids.start())),
-            end: TraversalBound::Included(LogicalValue::U64(*ids.end())),
+            start: TraversalBound::Included(start),
+            end,
         };
         snapshot_all_nodes_cursor(self.lease(), bounds, governor)
     }
 }
 
-/// The ranges for the keys of `family` that are `prefix` and then a node id, up to `end`.
+/// The ranges for the keys of `family` that are `prefix` and then a node id, up to `end`. A key
+/// met on the way that is not of that form is damage, as it is to a cursor.
 fn ranges(
     lease: &SnapshotLease,
     family: CfId,
     prefix: &[u8],
     end: TraversalBound<'_>,
+    decode: fn(TraversalEntry<'_>) -> Result<u64, StorageError>,
 ) -> Result<Vec<RangeInclusive<u64>>, StorageError> {
     let key = |id: u64| [prefix, &id.to_be_bytes()].concat();
     let id = |key: Vec<u8>| {
-        key.last_chunk()
-            .map(|bytes| u64::from_be_bytes(*bytes))
-            .ok_or_else(|| StorageError::Codec("a key too short to end in a node id".to_owned()))
+        if !key.starts_with(prefix) {
+            return Err(StorageError::Codec(
+                "a key outside the prefix sought".to_owned(),
+            ));
+        }
+        decode(TraversalEntry::new(&key, &[]))
+    };
+    // The first place after every key of a lower id, so that no damaged key is stepped over
+    // between one range and the next.
+    let from_id = |from: u64| match from.checked_sub(1) {
+        Some(below) => [key(below), vec![0]].concat(),
+        None => prefix.to_vec(),
     };
     let mut probe = lease.key_probe(family, end)?;
-    let Some(first) = probe.seek(&key(0))? else {
+    let Some(first) = probe.seek(prefix)? else {
         return Ok(Vec::new());
     };
+    let first = id(first)?;
     let Some(last) = probe.last()? else {
         return Ok(Vec::new());
     };
-    cut(id(first)?, id(last)?, |from| {
-        probe.seek(&key(from))?.map(id).transpose()
+    cut(first, id(last)?, |from| {
+        probe.seek(&from_id(from))?.map(id).transpose()
     })
 }
 
@@ -112,7 +135,16 @@ fn cut(
             let width = (high - low) / parts + 1;
             widest = widest.max(width);
             let mut from = low;
-            while let Some(found) = next(from)?.filter(|&found| found <= high) {
+            while let Some(found) = next(from)? {
+                // Going on from a lower id would seek the same place without end.
+                if found < from {
+                    return Err(StorageError::Codec(
+                        "a key out of the order of node ids".to_owned(),
+                    ));
+                }
+                if found > high {
+                    break;
+                }
                 let start = low + (found - low) / width * width;
                 let end = start.saturating_add(width - 1).min(high);
                 finer.push(start..=end);
@@ -168,6 +200,12 @@ mod tests {
         assert_eq!(cut_set(&dense).len(), 1021);
         let gaps: Vec<u64> = (0..100_000).filter(|id| id % 9_000 < 100).collect();
         assert!(cut_set(&gaps).len() >= FEW);
+    }
+
+    #[test]
+    fn a_seek_that_goes_back_is_damage_and_not_a_loop() {
+        let cut = cut(5, 9_000, |_| Ok(Some(5)));
+        assert!(matches!(cut, Err(StorageError::Codec(_))), "{cut:?}");
     }
 
     #[test]

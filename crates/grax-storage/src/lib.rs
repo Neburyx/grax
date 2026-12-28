@@ -1764,11 +1764,17 @@ fn snapshot_label_cursor(
     let charge = reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?;
     let lo = tables::k_label(label, *ids.start());
     let hi = tables::k_label(label, *ids.end());
+    // An exhausted range still has its endpoints.
+    let end = if ids.is_empty() {
+        TraversalBound::Excluded(LogicalValue::Bytes(&lo))
+    } else {
+        TraversalBound::Included(LogicalValue::Bytes(&hi))
+    };
     let cursor = lease.traverse(
         CfId::LabelIndex,
         TraversalBounds {
             start: TraversalBound::Included(LogicalValue::Bytes(&lo)),
-            end: TraversalBound::Included(LogicalValue::Bytes(&hi)),
+            end,
         },
     )?;
     Ok(LabelCursor::stream(cursor, charge))

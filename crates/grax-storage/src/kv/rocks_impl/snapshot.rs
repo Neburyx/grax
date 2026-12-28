@@ -213,6 +213,10 @@ impl KeyProbe {
         #[cfg(test)]
         crate::kv::read_fault::check(self.family)?;
         self.latch.forced_read()?;
+        // A probe that finds nothing must not pass a store known to be damaged off as empty.
+        if let Some(failure @ StorageError::Corrupt(_)) = self.latch.failure() {
+            return Err(failure.clone());
+        }
         let latch = &self.latch;
         self.iter.with_iter(|iter| {
             place(iter);

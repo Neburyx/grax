@@ -9,7 +9,7 @@ use std::{
     marker::PhantomData,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc,
     },
 };
 
@@ -25,8 +25,11 @@ use crate::{
 
 use super::{bound_family, definitions::NativeDb, status::Site, traversal::Scan};
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+#[cfg(test)]
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Counts the leases alive on one owner. This is the lease count; the engine's own snapshot
@@ -85,16 +88,15 @@ impl Drop for Registration {
     }
 }
 
-/// The database share and the native snapshot taken on it. The snapshot is dropped first. It
-/// sits behind a mutex so that the lease stays `Sync` if the binding stopped declaring the
-/// snapshot `Sync`; today the lease's `Send` and `Sync` rest on the binding's declarations for the
-/// database and the snapshot.
+/// The database share and the native snapshot taken on it. The snapshot is dropped first. The
+/// lease's `Send` and `Sync` rest on the binding's declarations for the database and the snapshot,
+/// so threads that share a lease build their read options from it without waiting for each other.
 #[self_referencing]
 struct LeaseCore {
     db: Arc<NativeDb>,
     #[borrows(db)]
     #[not_covariant]
-    snapshot: Mutex<SnapshotWithThreadMode<'this, NativeDb>>,
+    snapshot: SnapshotWithThreadMode<'this, NativeDb>,
 }
 
 /// The one native snapshot and the registration that counts it. The snapshot goes first, then the
@@ -118,7 +120,7 @@ impl Lease {
         Arc::new(Self {
             core: LeaseCoreBuilder {
                 db,
-                snapshot_builder: |db: &Arc<NativeDb>| Mutex::new(db.snapshot()),
+                snapshot_builder: |db: &Arc<NativeDb>| db.snapshot(),
             }
             .build(),
             latch,
@@ -135,7 +137,7 @@ impl Lease {
     fn read_options(&self) -> ReadOptions {
         self.core.with_snapshot(|snapshot| {
             let mut options = ReadOptions::default();
-            options.set_snapshot(&*lock(snapshot));
+            options.set_snapshot(snapshot);
             options
         })
     }
@@ -330,9 +332,9 @@ impl Drop for LeasedIter {
 #[derive(Default)]
 pub(super) struct Trace {
     clock: AtomicUsize,
-    watched: Mutex<Option<Arc<NativeDb>>>,
-    releases: Mutex<Vec<Release>>,
-    iterators_gone: Mutex<Vec<usize>>,
+    watched: std::sync::Mutex<Option<Arc<NativeDb>>>,
+    releases: std::sync::Mutex<Vec<Release>>,
+    iterators_gone: std::sync::Mutex<Vec<usize>>,
 }
 
 /// One lease release: when, and how many native snapshots the engine still counted at that moment.

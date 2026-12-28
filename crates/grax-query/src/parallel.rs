@@ -15,8 +15,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 
+use grax_core::panic_relay::{self, Caught};
 use grax_core::{
     CancellationToken, DatabaseId, Deadline, LabelId, MemoryGovernor, Value,
     STATEMENT_THREAD_STACK_BYTES,
@@ -25,7 +26,7 @@ use grax_storage::{RangeTally, RefCatalog, SnapshotRead, StorageError};
 use grax_topology::{StoreProductTopology, TopologyError};
 use grax_traverse::{Aggregate, Caps, ExecCtx, Folded, NoProfile, Parts, TraverseError};
 
-use crate::eval::ParameterSets;
+use crate::eval::{ParameterSets, SharedSets};
 use crate::execute::{compile_part, ExecError, SplitPlan};
 use crate::label_bitmap::{LabelBitmaps, SharedBitmaps};
 use crate::physical::{PhysicalOp, PhysicalPlan};
@@ -36,6 +37,8 @@ use crate::Slot;
 /// up in the same order on any number of them, unless memory is refused: then one thread folds
 /// them all, in its own order.
 const CHUNKS: usize = 64;
+/// The most threads one statement starts, whatever it may use.
+const MOST_THREADS: usize = 16;
 /// The rows the statement's own thread folds before others start.
 const LEADING_ROWS: u64 = 16_384;
 
@@ -68,6 +71,17 @@ struct Scanned {
     /// The node records the threads asked the engine for.
     #[cfg(test)]
     record_reads: AtomicU64,
+    /// The threads that ran, the sets of lists they built, and the folds that saw themselves
+    /// stopped.
+    #[cfg(test)]
+    workers: AtomicU64,
+    #[cfg(test)]
+    sets_built: AtomicU64,
+    #[cfg(test)]
+    halted: AtomicU64,
+    /// A fold has come to where it is held.
+    #[cfg(test)]
+    holding: AtomicBool,
 }
 
 impl Scanned {
@@ -98,6 +112,51 @@ pub(crate) struct Split<'t> {
     pub(crate) deadline: Option<Deadline>,
 }
 
+/// Ends the work of chunks whose folds are no longer wanted.
+struct Halt {
+    /// No further chunk is taken up.
+    stop: AtomicBool,
+    /// Each chunk's fold looks at its own, as it looks at a statement's cancel.
+    tokens: Arc<Vec<CancellationToken>>,
+}
+
+impl Halt {
+    fn new(chunks: usize) -> Self {
+        Self {
+            stop: AtomicBool::new(false),
+            tokens: Arc::new((0..chunks).map(|_| CancellationToken::new()).collect()),
+        }
+    }
+
+    /// Stops the chunks after `chunk`, which has failed. Those before it go on, for one of them
+    /// may fail too and its error would be the statement's.
+    fn above(&self, chunk: usize) {
+        self.stop.store(true, Ordering::Relaxed);
+        for token in self.tokens.iter().skip(chunk + 1) {
+            token.cancel();
+        }
+    }
+
+    fn all(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.tokens.iter().for_each(CancellationToken::cancel);
+    }
+}
+
+struct HaltOnDrop<'h>(&'h Halt);
+
+impl Drop for HaltOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.all();
+    }
+}
+
+/// What the leading thread has built and the others only read.
+struct Shared {
+    bitmaps: SharedBitmaps,
+    sets: SharedSets,
+}
+
 /// What one thread needs to fold chunks, with its own forks of the snapshot.
 struct Worker<'a> {
     plan: &'a SplitPlan,
@@ -108,6 +167,8 @@ struct Worker<'a> {
     db: DatabaseId,
     governor: &'a MemoryGovernor,
     caps: Caps,
+    /// The statement's, for a test to cancel.
+    #[cfg(test)]
     cancel: Option<CancellationToken>,
     deadline: Option<Deadline>,
     scanned: &'a Scanned,
@@ -117,6 +178,9 @@ struct Worker<'a> {
     /// The chunk at which a test has the statement cancelled.
     #[cfg(test)]
     cancel_at: Option<usize>,
+    /// What a test has happen as a thread comes to a chunk.
+    #[cfg(test)]
+    faults: tests::Faults,
 }
 
 /// Why a part did not give a fold.
@@ -124,6 +188,7 @@ enum Failed {
     /// Something was refused that one thread may get by without.
     Refused,
     Error(TraverseError),
+    Panicked(Caught),
 }
 
 impl From<TraverseError> for Failed {
@@ -152,33 +217,39 @@ impl From<ExecError> for Failed {
 impl Worker<'_> {
     /// Folds chunks as they come up until none is left or one has failed, sending each's fold.
     fn run(
-        self,
+        &self,
         chunks: &[RangeInclusive<u64>],
         next: &AtomicUsize,
-        stop: &AtomicBool,
-        shared: &SharedBitmaps,
+        halt: &Halt,
+        shared: &Shared,
         by_node: Option<usize>,
-        send: mpsc::Sender<(usize, Result<Folded, Failed>)>,
+        send: &mpsc::Sender<(usize, Result<Folded, Failed>)>,
     ) {
         let view = self.topology.read();
         let lookups = RefCatalog::new(view);
         // Kept across the chunks, so that a property's name is looked up once and not for each row.
         let catalog = StatementCatalog::new(&lookups, false);
         let param_cache = RefCell::default();
-        let parameter_sets = ParameterSets::default();
+        let parameter_sets = ParameterSets::holding(&shared.sets);
         let tally = RangeTally::default();
         let bitmaps = Rc::new(RefCell::new(LabelBitmaps::frozen(
             view,
             self.governor,
-            shared,
+            &shared.bitmaps,
         )));
-        while !stop.load(Ordering::Relaxed) {
+        #[cfg(test)]
+        self.scanned.workers.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        let built = crate::eval::SET_USE.get().0;
+        while !halt.stop.load(Ordering::Relaxed) {
             let chunk = next.fetch_add(1, Ordering::Relaxed);
             let Some(ids) = chunks.get(chunk) else {
                 break;
             };
             #[cfg(test)]
             tests::cancel(self.cancel_at, chunk, &self.cancel);
+            #[cfg(test)]
+            self.faults.come_to(chunk, halt, self.scanned);
             let part = self.chunk(
                 ids.clone(),
                 None,
@@ -189,16 +260,22 @@ impl Worker<'_> {
                 &catalog,
                 &param_cache,
                 &tally,
+                Some(&halt.tokens[chunk]),
             );
             #[cfg(test)]
             let part = tests::failed(self.failing, chunk, part);
             if part.is_err() {
-                stop.store(true, Ordering::Relaxed);
+                halt.above(chunk);
             }
             if send.send((chunk, part)).is_err() {
                 break;
             }
         }
+        #[cfg(test)]
+        self.scanned.sets_built.fetch_add(
+            u64::from(crate::eval::SET_USE.get().0 - built),
+            Ordering::Relaxed,
+        );
     }
 
     /// Folds the chunk `ids` into `into`, or into a new part that folds by node as `by_node` says.
@@ -214,6 +291,7 @@ impl Worker<'_> {
         catalog: &'w StatementCatalog<'w>,
         param_cache: &'w RefCell<HashMap<String, Value>>,
         tally: &'w RangeTally,
+        cancel: Option<&CancellationToken>,
     ) -> Result<Folded, Failed> {
         let mut part = compile_part(
             self.plan,
@@ -228,7 +306,7 @@ impl Worker<'_> {
             self.db,
             self.governor,
             self.caps,
-            self.cancel.clone(),
+            cancel.cloned(),
             self.deadline,
             Rc::clone(bitmaps),
             parameter_sets.clone(),
@@ -240,7 +318,7 @@ impl Worker<'_> {
         };
         let profile = NoProfile;
         let mut ctx = ExecCtx::new(&profile, self.governor, self.caps);
-        if let Some(cancel) = &self.cancel {
+        if let Some(cancel) = cancel {
             ctx = ctx.with_cancel(cancel.clone());
         }
         if let Some(deadline) = self.deadline {
@@ -273,12 +351,15 @@ impl Split<'_> {
             db: self.db,
             governor: self.governor,
             caps: self.caps,
+            #[cfg(test)]
             cancel: self.cancel.clone(),
             deadline: self.deadline,
             #[cfg(test)]
             failing: tests::FAILING.get(),
             #[cfg(test)]
             cancel_at: tests::CANCEL_AT.get(),
+            #[cfg(test)]
+            faults: tests::FAULTS.get(),
         }
     }
 
@@ -306,9 +387,10 @@ impl Split<'_> {
         ctx: &ExecCtx<'_, P>,
     ) -> Result<Folded, Failed> {
         let scanned = Scanned::default();
-        let folded = self.folded_in_chunks(aggregate, ctx, &scanned)?;
+        let folded = self.folded_in_chunks(aggregate, ctx, &scanned);
         #[cfg(test)]
-        tests::RECORD_READS.set(scanned.record_reads.load(Ordering::Relaxed));
+        tests::seen(&scanned);
+        let folded = folded?;
         let counted = self
             .read
             .label_cardinality(self.label)
@@ -334,50 +416,78 @@ impl Split<'_> {
         if done == chunks.len() {
             return Ok(folded);
         }
-        let threads = self.threads.min(chunks.len() - done);
+        let threads = self.threads.min(chunks.len() - done).min(MOST_THREADS);
         let by_node = folded.by_node().then(|| folded.limit() / threads);
         let next = AtomicUsize::new(done);
-        let stop = AtomicBool::new(false);
+        let halt = Halt::new(chunks.len());
+        // A statement cancelled stops every chunk's fold, as it stops the statement's own thread.
+        let _cancelled = self.cancel.as_ref().map(|cancel| {
+            let tokens = Arc::clone(&halt.tokens);
+            cancel.register(move || tokens.iter().for_each(CancellationToken::cancel))
+        });
         let (send, receive) = mpsc::channel();
-        let (next, stop, chunks, shared) = (&next, &stop, &chunks, &shared);
+        let (next, halt, chunks, shared) = (&next, &halt, &chunks, &shared);
+        let (mut failed, mut panicked) = (None, None);
         std::thread::scope(|scope| {
-            for _ in 0..threads {
+            // However this thread leaves, a panic included, the others stop.
+            let _halted = HaltOnDrop(halt);
+            for nth in 0..threads {
                 let worker = self.worker(scanned);
                 let send = send.clone();
-                let started = std::thread::Builder::new()
-                    .name("grax-query".to_owned())
-                    .stack_size(STATEMENT_THREAD_STACK_BYTES)
-                    .spawn_scoped(scope, move || {
-                        worker.run(chunks, next, stop, shared, by_node, send)
-                    });
-                if started.is_err() {
-                    stop.store(true, Ordering::Relaxed);
-                    return Err(Failed::Refused);
+                let work = move || {
+                    let folding = || worker.run(chunks, next, halt, shared, by_node, &send);
+                    if let Err(caught) = panic_relay::hold(folding) {
+                        halt.all();
+                        // The channel is read to its end, so this arrives.
+                        let _ = send.send((usize::MAX, Err(Failed::Panicked(caught))));
+                    }
+                };
+                if spawn_refused(nth)
+                    || std::thread::Builder::new()
+                        .name("grax-query".to_owned())
+                        .stack_size(STATEMENT_THREAD_STACK_BYTES)
+                        .spawn_scoped(scope, work)
+                        .is_err()
+                {
+                    halt.all();
+                    failed = Some(Failed::Refused);
+                    break;
                 }
             }
             drop(send);
-            // Taken in id order, so the error of the lowest chunk is the statement's.
+            // Taken in id order, so the error of the lowest chunk is the statement's. Read to the
+            // end whatever fails, for a panic outranks what was found before it.
             let mut early = BTreeMap::new();
             let mut at = done;
             for (chunk, part) in &receive {
+                if let Err(Failed::Panicked(caught)) = part {
+                    panicked.get_or_insert(caught);
+                    continue;
+                }
                 early.insert(chunk, part);
-                while let Some(part) = early.remove(&at) {
+                while let Some(part) = early.remove(&at).filter(|_| failed.is_none()) {
                     let taken =
                         part.and_then(|part| Ok(aggregate.absorb(&mut folded, part, ctx)?));
-                    if !matches!(taken, Ok(true)) {
-                        stop.store(true, Ordering::Relaxed);
-                        return Err(taken.err().unwrap_or(Failed::Refused));
+                    match taken {
+                        Ok(true) => {
+                            count_part();
+                            at += 1;
+                        }
+                        other => {
+                            halt.all();
+                            failed = Some(other.err().unwrap_or(Failed::Refused));
+                        }
                     }
-                    count_part();
-                    at += 1;
                 }
             }
-            if at == chunks.len() {
-                Ok(folded)
-            } else {
-                Err(Failed::Refused)
+            if at < chunks.len() {
+                failed.get_or_insert(Failed::Refused);
             }
-        })
+        });
+        if let Some(caught) = panicked {
+            return Err(Failed::Panicked(caught));
+        }
+        failed.map_or(Ok(folded), Err)
     }
 
     /// Folds chunks from the first until the rows have settled how the fold goes, and says how
@@ -386,7 +496,7 @@ impl Split<'_> {
         &self,
         chunks: &[RangeInclusive<u64>],
         scanned: &Scanned,
-    ) -> Result<(Folded, usize, SharedBitmaps), Failed> {
+    ) -> Result<(Folded, usize, Shared), Failed> {
         let worker = self.worker(scanned);
         let view = worker.topology.read();
         let lookups = RefCatalog::new(view);
@@ -405,6 +515,8 @@ impl Split<'_> {
         let mut folded = None;
         let mut done = 0;
         for ids in chunks {
+            #[cfg(test)]
+            worker.faults.lead(done);
             let into = worker.chunk(
                 ids.clone(),
                 folded,
@@ -415,20 +527,21 @@ impl Split<'_> {
                 &catalog,
                 &param_cache,
                 &tally,
+                self.cancel.as_ref(),
             )?;
             done += 1;
-            // A hashed list parameter would be built and charged once more by every thread.
-            let enough = into.rows() >= leading_rows() && parameter_sets.is_empty();
+            let enough = into.rows() >= leading_rows();
             folded = Some(into);
             if enough {
                 break;
             }
         }
         let folded = folded.ok_or(Failed::Refused)?;
-        let shared = bitmaps
+        let bitmaps = bitmaps
             .borrow_mut()
             .share(done as u64, chunks.len() as u64)?;
-        Ok((folded, done, shared))
+        let sets = parameter_sets.shared();
+        Ok((folded, done, Shared { bitmaps, sets }))
     }
 }
 
@@ -445,6 +558,7 @@ impl<P> Parts<P> for Split<'_> {
                 Ok(None)
             }
             Err(Failed::Error(error)) => Err(error),
+            Err(Failed::Panicked(caught)) => panic_relay::raise(caught),
         }
     }
 }
@@ -457,6 +571,15 @@ fn leading_rows() -> u64 {
         return rows;
     }
     LEADING_ROWS
+}
+
+/// Whether a test has the `nth` thread not start.
+fn spawn_refused(_nth: usize) -> bool {
+    #[cfg(test)]
+    let refused = tests::REFUSED_SPAWN.get() == Some(_nth);
+    #[cfg(not(test))]
+    let refused = false;
+    refused
 }
 
 fn count_refusal() {

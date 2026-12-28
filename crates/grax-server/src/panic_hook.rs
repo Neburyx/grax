@@ -14,6 +14,7 @@ use std::marker::PhantomData;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Once;
 
+use grax_core::panic_relay;
 use grax_storage::EngineIdentity;
 
 use crate::host::printable_location;
@@ -101,10 +102,15 @@ pub(crate) fn install_sanitizing_panic_hook() {
     INSTALL_HOOK.call_once(|| {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            let location = || {
+            let here = || {
                 info.location()
                     .map(|location| format!("{}:{}", location.file(), location.line()))
             };
+            // A query's worker: the thread it works for raises the panic again.
+            if panic_relay::held(here) {
+                return;
+            }
+            let location = || panic_relay::raised_from().or_else(here);
             if guarded() {
                 let location = location().unwrap_or_else(|| "<unknown>".to_owned());
                 let _ = STASHED_LOCATION.try_with(|stashed| {
@@ -301,6 +307,47 @@ pub(crate) mod tests {
             "panic_hook::tests::only_the_panics_reported_for_grax_threads_are_counted",
             counted_panics,
         );
+    }
+
+    /// A panic on a worker of this thread, raised again here.
+    fn fail_on_a_worker() {
+        let caught = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("grax-query".to_owned())
+                .spawn_scoped(scope, || panic_relay::hold(fail).unwrap_err())
+                .unwrap()
+                .join()
+                .unwrap()
+        });
+        panic_relay::raise(caught);
+    }
+
+    fn relayed_panics() {
+        install_over_counter();
+        on_thread(Some("grax-example"), || {
+            let before = reported_panics();
+            let _guard = ExecutionUnitPanicGuard::new();
+            assert!(catch_unwind(fail).is_err());
+            let own = take_stashed_location();
+            assert!(catch_unwind(fail_on_a_worker).is_err());
+            // Neither counted nor reported, and said to be where the worker's was.
+            assert_eq!(take_stashed_location(), own);
+            assert_eq!(reported_panics(), before);
+        });
+        let before = reported_panics();
+        on_thread(Some("grax-example"), fail_on_a_worker);
+        assert_eq!(reported_panics(), before + 1);
+        assert_eq!(earlier_calls(), 0);
+    }
+
+    #[test]
+    fn a_workers_panic_is_that_of_the_thread_it_works_for() {
+        if let Some(lines) = in_child(
+            "panic_hook::tests::a_workers_panic_is_that_of_the_thread_it_works_for",
+            relayed_panics,
+        ) {
+            assert_one_line(&lines, "grax-example", "panic_hook.rs");
+        }
     }
 
     fn marked_twice() {

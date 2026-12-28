@@ -1,5 +1,8 @@
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use grax_core::{CancellationToken, MemoryGovernor, PropMap, Value};
 use grax_storage::{Database, RefCatalog};
@@ -8,7 +11,7 @@ use grax_topology::StoreProductTopology;
 use grax_traverse::control_test::take_group_openings;
 use grax_traverse::{Caps, Folded, TraverseError};
 
-use super::Failed;
+use super::{Failed, Halt, Scanned};
 use crate::node_grouping::tests::PROVEN;
 use crate::{execute_on_threads, parse_statement, prepare_statement, ExecError};
 
@@ -23,6 +26,60 @@ thread_local! {
     pub(super) static REFUSALS: Cell<u64> = const { Cell::new(0) };
     /// The node records the threads of this thread's last split fold asked for.
     pub(super) static RECORD_READS: Cell<u64> = const { Cell::new(0) };
+    /// The workers, the sets they built and the halted folds of that fold.
+    static SEEN: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
+    pub(super) static FAULTS: Cell<Faults> = Cell::new(Faults::default());
+    pub(super) static REFUSED_SPAWN: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// What befalls threads as they come to chunks.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Faults {
+    /// A worker panics at each of these chunks.
+    panic_at: &'static [usize],
+    /// The leading thread panics at this one.
+    lead_panic_at: Option<usize>,
+    /// The fold of this chunk waits until it is stopped.
+    hold_at: Option<usize>,
+    /// This chunk waits until that one is held.
+    after_held: Option<usize>,
+}
+
+fn wait_for(done: impl Fn() -> bool) {
+    let bound = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < bound, "waited too long");
+        std::thread::yield_now();
+    }
+}
+
+impl Faults {
+    pub(super) fn lead(self, chunk: usize) {
+        assert!(self.lead_panic_at != Some(chunk), "secret {chunk}");
+    }
+
+    pub(super) fn come_to(self, chunk: usize, halt: &Halt, scanned: &Scanned) {
+        if self.hold_at == Some(chunk) {
+            scanned.holding.store(true, Ordering::SeqCst);
+            wait_for(|| halt.tokens[chunk].is_cancelled());
+            scanned.halted.fetch_add(1, Ordering::Relaxed);
+        }
+        if self.after_held == Some(chunk) {
+            wait_for(|| scanned.holding.load(Ordering::SeqCst));
+        }
+        assert!(!self.panic_at.contains(&chunk), "secret {chunk}");
+    }
+}
+
+/// Keeps what the last split fold of this thread counted.
+pub(super) fn seen(scanned: &Scanned) {
+    let read = |of: &AtomicU64| of.load(Ordering::Relaxed);
+    RECORD_READS.set(read(&scanned.record_reads));
+    SEEN.set((
+        read(&scanned.workers),
+        read(&scanned.sets_built),
+        read(&scanned.halted),
+    ));
 }
 
 /// The part's fold, or for a chunk that is to fail an error that says which it is.
@@ -102,6 +159,19 @@ fn run(
     memory: usize,
     cancel: Option<&CancellationToken>,
 ) -> (Result<String, ExecError>, u64) {
+    let governor = MemoryGovernor::new(memory);
+    let result = run_charging(db, src, threads, &governor, cancel);
+    assert_eq!(governor.in_use(), 0, "{src}");
+    (result, PARTS.get())
+}
+
+fn run_charging(
+    db: &Database,
+    src: &str,
+    threads: usize,
+    governor: &MemoryGovernor,
+    cancel: Option<&CancellationToken>,
+) -> Result<String, ExecError> {
     let read = db.snapshot_read().unwrap();
     let prepared = prepare_statement(&parse_statement(src).unwrap(), &read).unwrap();
     let topology = StoreProductTopology::new(read);
@@ -110,9 +180,8 @@ fn run(
         "years".to_owned(),
         Value::List(vec![Value::Int(1901), Value::Int(1905)]),
     )]);
-    let governor = MemoryGovernor::new(memory);
     PARTS.set(0);
-    let result = execute_on_threads(
+    execute_on_threads(
         threads,
         &prepared.physical,
         &prepared.scopes,
@@ -120,14 +189,12 @@ fn run(
         &catalog,
         &params,
         db.database_id(),
-        &governor,
+        governor,
         Caps::default(),
         cancel,
         None,
     )
-    .map(|result| format!("{:?}", result.rows));
-    assert_eq!(governor.in_use(), 0, "{src}");
-    (result, PARTS.get())
+    .map(|result| format!("{:?}", result.rows))
 }
 
 const QUERIES: [&str; 6] = [
@@ -187,14 +254,123 @@ fn equal_keys_of_different_nodes_are_one_group_and_floats_add_alike_on_any_threa
 }
 
 #[test]
-fn a_list_parameter_keeps_the_fold_on_one_thread() {
+fn a_list_parameter_is_hashed_once_and_read_by_the_threads() {
     films(|db| {
         LEADING.set(Some(16));
         let src = "MATCH (p:Person)-[:MADE]->(f:Film) WHERE f.year IN $years RETURN count(*)";
         let (one, _) = run(db, src, 1, 1 << 26, None);
         let (many, parts) = run(db, src, 4, 1 << 26, None);
         assert_eq!(many.unwrap(), one.unwrap());
-        assert_eq!(parts, 0);
+        assert!(parts > 1, "{parts} parts");
+        let (workers, built, _) = SEEN.get();
+        assert_eq!((workers, built), (4, 0));
+        LEADING.set(None);
+    });
+}
+
+#[test]
+fn a_statement_starts_no_more_than_sixteen_threads() {
+    films(|db| {
+        LEADING.set(Some(16));
+        let (result, _) = run(db, QUERIES[1], 64, 1 << 26, None);
+        result.unwrap();
+        assert_eq!(SEEN.get().0, 16);
+        LEADING.set(None);
+    });
+}
+
+#[test]
+fn a_thread_that_does_not_start_leaves_the_answer_of_one() {
+    films(|db| {
+        LEADING.set(Some(16));
+        let (one, _) = run(db, QUERIES[1], 1, 1 << 26, None);
+        let one = one.unwrap();
+        for nth in [0, 2] {
+            REFUSED_SPAWN.set(Some(nth));
+            REFUSALS.set(0);
+            let (many, _) = run(db, QUERIES[1], 4, 1 << 26, None);
+            assert_eq!(many.unwrap(), one, "thread {nth}");
+            assert_eq!(REFUSALS.get(), 1);
+        }
+        REFUSED_SPAWN.set(None);
+        LEADING.set(None);
+    });
+}
+
+/// Neither the panic nor what it says is lost on the way to the statement's thread, which the
+/// hook of a server sees to; see `grax-server`'s.
+#[test]
+fn a_panic_in_any_thread_ends_the_statement_as_one_of_its_own_thread() {
+    films(|db| {
+        LEADING.set(Some(16));
+        let (one, _) = run(db, QUERIES[1], 1, 1 << 26, None);
+        let one = one.unwrap();
+        let faults = Faults::default();
+        // In the lead; in a worker; and in two while the first worker's fold, which the
+        // statement's thread waits for, is still under way.
+        let beside = Faults {
+            panic_at: &[20, 21],
+            hold_at: Some(1),
+            after_held: Some(20),
+            ..faults
+        };
+        let cases = [
+            Faults {
+                lead_panic_at: Some(0),
+                ..faults
+            },
+            Faults {
+                panic_at: &[20],
+                ..faults
+            },
+            beside,
+        ];
+        for (at, faults) in cases.into_iter().enumerate() {
+            FAULTS.set(faults);
+            let governor = MemoryGovernor::new(1 << 26);
+            let run = || run_charging(db, QUERIES[1], 8, &governor, None);
+            let ended = catch_unwind(AssertUnwindSafe(run));
+            assert!(ended.is_err(), "case {at}: {ended:?}");
+            assert_eq!(governor.in_use(), 0, "case {at}");
+        }
+        FAULTS.set(faults);
+        assert_eq!(run(db, QUERIES[1], 8, 1 << 26, None).0.unwrap(), one);
+        LEADING.set(None);
+    });
+}
+
+/// A chunk past the one that failed is stopped on its way; one before it is not.
+#[test]
+fn a_failed_chunk_stops_the_folds_after_it() {
+    films(|db| {
+        LEADING.set(Some(16));
+        FAILING.set(&[20]);
+        FAULTS.set(Faults {
+            hold_at: Some(21),
+            after_held: Some(20),
+            ..Faults::default()
+        });
+        let (result, _) = run(db, QUERIES[1], 8, 1 << 26, None);
+        assert!(result.unwrap_err().to_string().contains("lower chunk"));
+        assert_eq!(SEEN.get().2, 1);
+
+        // A cancel stops it too.
+        FAILING.set(&[]);
+        FAULTS.set(Faults {
+            hold_at: Some(21),
+            ..Faults::default()
+        });
+        let token = CancellationToken::new();
+        CANCEL_AT.set(Some(30));
+        let (result, _) = run(db, QUERIES[1], 8, 1 << 26, Some(&token));
+        CANCEL_AT.set(None);
+        assert!(matches!(
+            result,
+            Err(ExecError::Traverse(TraverseError::Cancelled))
+        ));
+        assert_eq!(SEEN.get().2, 1);
+        FAULTS.set(Faults::default());
+        LEADING.set(None);
     });
 }
 
@@ -207,7 +383,10 @@ fn memory_refused_to_the_parts_gives_the_answer_of_one_thread() {
         let (mut answered, mut fell_back) = (0, 0);
         for memory in (4_000..400_000).step_by(1_999) {
             let (one, _) = run(db, src, 1, memory, None);
-            if one.is_err() {
+            if let Err(one) = one {
+                let (many, _) = run(db, src, 4, memory, None);
+                let refused = many.unwrap_err().to_string();
+                assert_eq!(refused, one.to_string(), "memory {memory}");
                 continue;
             }
             REFUSALS.set(0);
@@ -337,4 +516,121 @@ fn a_count_that_the_parts_did_not_reach_matters_once_one_took_the_pass() {
     scanned.add((1, true));
     assert!(!scanned.agrees_with(9));
     assert!(scanned.agrees_with(8));
+}
+
+/// Statements and graphs of the shapes a split fold takes, with property values from the
+/// testkit's generator.
+mod generated {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    const PATTERNS: [&str; 3] = [
+        "(p:P)-[:R]->(q)",
+        "(p:P)<-[:R]-(q)",
+        "(p:P)-[:R]->(m)<-[:R]-(q)",
+    ];
+    const FILTERS: [&str; 4] = [
+        "",
+        "WHERE p.n % 3 = 0",
+        "WHERE q.v IS NOT NULL",
+        "WHERE q.n IN $years",
+    ];
+    const KEYS: [&str; 5] = ["", "p.v, ", "q.v, ", "p.n % 7 AS k, ", "q, "];
+    const EXACT: [&str; 6] = [
+        "count(*)",
+        "count(q.v)",
+        "min(q.v)",
+        "max(p.v)",
+        "sum(p.n)",
+        "collect(p.n)",
+    ];
+    const FLOAT: [&str; 2] = ["sum(p.w)", "avg(p.w)"];
+
+    /// A graph of `p.n.len()` `:P` nodes and as many `:Q`, and the relationships `p` makes.
+    fn graph(db: &Database, values: &[Value], picks: &[(usize, usize, usize)]) {
+        let write = db.begin_write().unwrap();
+        let (p, q) = (
+            write.intern_label("P").unwrap(),
+            write.intern_label("Q").unwrap(),
+        );
+        let r = write.intern_reltype("R").unwrap();
+        let [n, v, w] = ["n", "v", "w"].map(|key| write.intern_propkey(key).unwrap());
+        let others: Vec<_> = (0..picks.len())
+            .map(|i| {
+                let mut props = PropMap::from([(n, Value::Int(1900 + i as i64 % 13))]);
+                props.extend(
+                    values
+                        .get(i % (values.len() + 1))
+                        .map(|value| (v, value.clone())),
+                );
+                write.create_node(vec![q], props).unwrap()
+            })
+            .collect();
+        for (i, &(value, to, edges)) in picks.iter().enumerate() {
+            let mut props = PropMap::from([
+                (n, Value::Int(i as i64)),
+                (w, Value::Float(0.1 * value as f64 + i as f64 / 7.0)),
+            ]);
+            props.extend(
+                values
+                    .get(value % (values.len() + 1))
+                    .map(|value| (v, value.clone())),
+            );
+            let from = write.create_node(vec![p], props).unwrap();
+            for k in 0..edges {
+                let to = others[(to + k * 31) % others.len()];
+                write.create_edge(from, to, r, PropMap::new()).unwrap();
+            }
+        }
+        write.commit().unwrap();
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 24, ..ProptestConfig::default() })]
+
+        #[test]
+        fn any_number_of_threads_gives_the_rows_of_one_over_generated_graphs(
+            values in prop::collection::vec(grax_testkit::gen::arb_value(), 1..8),
+            picks in prop::collection::vec((0..64usize, 0..400usize, 0..4usize), 150..400),
+            statements in prop::collection::vec(
+                (
+                    0..PATTERNS.len(),
+                    0..FILTERS.len(),
+                    0..KEYS.len(),
+                    prop::sample::subsequence(EXACT.to_vec(), 1..4),
+                    0..FLOAT.len(),
+                ),
+                6,
+            ),
+        ) {
+            let authority = TemporaryCleanupAuthority::new(
+                TemporaryDatabaseTarget::reserve("parallel-gen").unwrap(),
+            );
+            let owned =
+                OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+            let db = owned.handle();
+            graph(db, &values, &picks);
+            LEADING.set(Some(8));
+            let mut taken = 0;
+            for (pattern, filter, key, exact, float) in statements {
+                let pattern = PATTERNS[pattern];
+                let (filter, key) = (FILTERS[filter], KEYS[key]);
+                let exact = format!("MATCH {pattern} {filter} RETURN {key}{}", exact.join(", "));
+                let float = format!("MATCH {pattern} {filter} RETURN {key}{}", FLOAT[float]);
+                let one = run(db, &exact, 1, 1 << 26, None).0.map_err(|e| e.to_string());
+                let mut floats = None;
+                for threads in [2, 4, 8] {
+                    let (many, parts) = run(db, &exact, threads, 1 << 26, None);
+                    taken += parts;
+                    prop_assert_eq!(&many.map_err(|e| e.to_string()), &one, "{}", &exact);
+                    let many = run(db, &float, threads, 1 << 26, None).0.map_err(|e| e.to_string());
+                    let first = floats.get_or_insert_with(|| many.clone());
+                    prop_assert_eq!(&many, &*first, "{}", &float);
+                }
+            }
+            LEADING.set(None);
+            prop_assert!(taken > 0, "no statement was split");
+        }
+    }
 }

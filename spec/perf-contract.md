@@ -100,9 +100,12 @@ store cache (fixed)  +  read-executor query reservations  +  output channels
   the node scan is seen to end (a `LIMIT` that stops pulling does not), when a read goes to the
   engine for an earlier node (one served from a kept record does not), and at the end of the
   statement. While a statement waits for its client, it stays.
-- **Open adjacency cursors are not charged.** An open adjacency cursor's memory (4,096 nominal bytes
-  per cursor) is not charged; it follows the number of open cursors, not the amount of data. A known
-  limit: the governor is not connected to the topology.
+- **Open adjacency cursors are charged only on query threads.** Where a statement is folded on
+  several threads, their adjacency cursors are charged (4,096 nominal bytes each, and as much for an
+  iterator an expansion keeps; an expansion holds both until its input ends). On the statement's own
+  thread, when it is not folding a split statement, they are not charged; they follow the number of
+  open cursors, not the amount of data. A known limit: the governor is not connected to the topology
+  there.
 - **Variable-length traversal is `O(depth)` on both storage backings.**
   `VarLengthExpand`'s resumable DFS holds one neighbor cursor per current-path node, so its resident
   state scales with **path depth, not the enumerated-path count** (DFS, never a BFS frontier). On the

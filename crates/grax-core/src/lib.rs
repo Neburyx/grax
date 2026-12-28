@@ -14,6 +14,7 @@ pub mod edge;
 pub mod error;
 pub mod ids;
 pub mod outcome;
+pub mod panic_relay;
 pub mod resource;
 pub mod resultcell;
 pub mod serving;

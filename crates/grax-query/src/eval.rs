@@ -31,6 +31,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use grax_core::cmp::{self, Trilean};
 use grax_core::{
@@ -661,12 +662,19 @@ thread_local! {
 
 /// The sets of list parameters, which all closures of one statement share.
 #[derive(Clone, Default)]
-pub(crate) struct ParameterSets(Rc<RefCell<HashMap<String, Option<Rc<InSet>>>>>);
+pub(crate) struct ParameterSets(Rc<RefCell<SharedSets>>);
+
+/// Parameter sets as one thread hands them to another, which only reads them.
+pub(crate) type SharedSets = HashMap<String, Option<Arc<InSet>>>;
 
 impl ParameterSets {
-    /// Whether no list parameter has been looked at yet.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.borrow().is_empty()
+    /// Another thread's sets: the built ones are read, not built or charged again.
+    pub(crate) fn holding(sets: &SharedSets) -> Self {
+        Self(Rc::new(RefCell::new(sets.clone())))
+    }
+
+    pub(crate) fn shared(&self) -> SharedSets {
+        self.0.borrow().clone()
     }
 }
 
@@ -677,7 +685,7 @@ pub struct InSets {
     cancel: Option<CancellationToken>,
     deadline: Option<Deadline>,
     /// `None` for a list that has to be walked.
-    lists: RefCell<HashMap<*const Expr, Option<Rc<InSet>>>>,
+    lists: RefCell<HashMap<*const Expr, Option<Arc<InSet>>>>,
     parameters: ParameterSets,
 }
 
@@ -721,14 +729,14 @@ impl InSets {
         &self,
         list: &Expr,
         params: &HashMap<String, Value>,
-    ) -> Result<Option<Rc<InSet>>, TraverseError> {
+    ) -> Result<Option<Arc<InSet>>, TraverseError> {
         let ExprKind::Parameter(name) = &list.kind else {
-            return Ok(self.hash(list, params)?.map(Rc::new));
+            return Ok(self.hash(list, params)?.map(Arc::new));
         };
         if let Some(shared) = self.parameters.0.borrow().get(name) {
             return Ok(shared.clone());
         }
-        let set = self.hash(list, params)?.map(Rc::new);
+        let set = self.hash(list, params)?.map(Arc::new);
         self.parameters
             .0
             .borrow_mut()
@@ -808,7 +816,7 @@ fn constant_items<'v>(
 /// A list of scalars, held so that equal values meet as `=` has them: an integral float with the
 /// integer of the same value, and `NaN` with nothing.
 #[derive(Default)]
-struct InSet {
+pub(crate) struct InSet {
     len: usize,
     null: bool,
     bools: [bool; 2],

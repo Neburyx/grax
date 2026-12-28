@@ -122,7 +122,7 @@ function Args({ children, step }: { children: ReactNode; step: string }) {
           type="button"
           className="all"
           aria-expanded={open}
-          aria-label={`All arguments of ${step}`}
+          aria-label={`${open ? 'Show less' : 'Show all'} arguments of ${step}`}
           onClick={() => setOpen(!open)}
         >
           {open ? 'Show less' : 'Show all'}

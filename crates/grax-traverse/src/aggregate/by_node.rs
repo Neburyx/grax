@@ -154,6 +154,9 @@ pub(super) struct ByKey<'a> {
     pub index: &'a mut HashMap<GroupKey, usize>,
     pub table: &'a mut Vec<Group>,
     pub reservation: &'a mut Reservation,
+    /// The key whose value, when not `null`, is that of one node's group alone. Only where no
+    /// row comes after, so that nothing looks for the group.
+    pub unique_key: Option<usize>,
 }
 
 /// What a partial group of `aggs` aggregates costs, its place in the id order included.
@@ -315,6 +318,7 @@ impl<P: ProfileSink> Aggregate<'_, P> {
             index,
             table,
             reservation,
+            unique_key,
         } = by_key;
         let mut charge = partials.charge;
         // For each group, the row that set each of its `min`/`max` values.
@@ -336,7 +340,14 @@ impl<P: ProfileSink> Aggregate<'_, P> {
                 None => self.keys_of(slot, partial.node, frame)?,
             };
             charge.shrink(bytes);
-            let group = self.open(cells, index, table, reservation)?;
+            let alone = unique_key
+                .and_then(|key| cells.get(key))
+                .is_some_and(|cell| !matches!(cell, EvalCell::Value(Value::Null)));
+            let group = if alone {
+                self.push(cells, 0, table, reservation)?
+            } else {
+                self.open(cells, index, table, reservation)?
+            };
             if since.len() <= group {
                 since.resize_with(group + 1, || vec![u64::MAX; partial.since.len()]);
             }
@@ -429,6 +440,9 @@ mod tests {
         told: Rc<Cell<bool>>,
         /// Cancelled by the first key read.
         cancel: Option<CancellationToken>,
+        /// Two keys in place of one: the node's number, `null` from node 30 on, and its number
+        /// modulo 3. With `true`, the first is said to be unique.
+        two_keys: Option<bool>,
     }
 
     fn run(
@@ -451,6 +465,28 @@ mod tests {
             }),
             out_slot: 2,
         };
+        let two_keys = watch.two_keys;
+        let keys = match two_keys {
+            None => vec![key],
+            Some(_) => {
+                let number = |of: fn(u64) -> Option<u64>, out_slot| GroupColumn {
+                    key: Box::new(move |frame: &Frame| {
+                        let n = match frame.get(0) {
+                            EvalCell::NodeRef(id) => of(id.0),
+                            _ => None,
+                        };
+                        let value = n.map_or(Value::Null, |n| Value::Int(n as i64));
+                        Ok(EvalCell::Value(value))
+                    }),
+                    out_slot,
+                };
+                vec![
+                    number(|n| (n < 30).then_some(n), 2),
+                    number(|n| Some(n % 3), 3),
+                ]
+            }
+        };
+        let width = keys.len();
         let aggs = kinds
             .iter()
             .enumerate()
@@ -460,12 +496,15 @@ mod tests {
                     Box::new(|frame: &Frame| Ok(frame.get(1).clone()))
                         as crate::pipe::ProjectFn<'static>
                 }),
-                out_slot: 3 + i,
+                out_slot: 2 + width + i,
             })
             .collect();
         let input = Box::new(Rows(rows.iter()));
         let mut op: Aggregate<'_, NoProfile> =
-            Aggregate::new(OpId(0), input, vec![key], aggs, DatabaseId(0));
+            Aggregate::new(OpId(0), input, keys, aggs, DatabaseId(0));
+        if two_keys == Some(true) {
+            op = op.with_unique_key(0);
+        }
         if let Some(sample) = by_node {
             op = op.grouping_by_node(0).telling_when_by_key(watch.told);
             op.sample = sample;
@@ -476,13 +515,13 @@ mod tests {
         if let Some(cancel) = watch.cancel {
             ctx = ctx.with_cancel(cancel);
         }
-        let mut frame = Frame::new(3 + kinds.len(), 0);
+        let mut frame = Frame::new(2 + width + kinds.len(), 0);
         let mut out = Vec::new();
         let result = loop {
             match op.next(&mut frame, &ctx) {
                 Ok(true) => out.push(format!(
                     "{:?}",
-                    (2..3 + kinds.len())
+                    (2..2 + width + kinds.len())
                         .map(|slot| frame.get(slot))
                         .collect::<Vec<_>>()
                 )),
@@ -546,6 +585,25 @@ mod tests {
         assert!(groups(&[], &EVERY, Some(SAMPLE_ROWS), 1 << 24)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn a_unique_key_gives_the_same_groups_without_looking_for_them() {
+        let rows = rows();
+        let kinds = ordered(&EVERY);
+        let two = |unique, by_node| {
+            let watch = Watch {
+                two_keys: Some(unique),
+                ..Watch::default()
+            };
+            run(&rows, &kinds, by_node, 1 << 24, watch).unwrap()
+        };
+        let by_key = two(false, None);
+        // Nodes 0 to 29 alone, and one group each for the three remainders and the null node.
+        assert_eq!(by_key.len(), 34);
+        for sample in [1, 64, SAMPLE_ROWS] {
+            assert_eq!(two(true, Some(sample)), by_key, "sample {sample}");
+        }
     }
 
     #[test]

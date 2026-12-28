@@ -61,10 +61,10 @@ describe('a drop', () => {
   });
 
   it.each([
-    ['refused', (one?: Request) => give(one, refusal('INDEX_NOT_FOUND', 404))],
-    ['unknown', (one?: Request) => one?.lose()],
-    ['unknown', (one?: Request) => give(one, new Response('no document'))],
-  ])('answered as %s is told only by a list asked for after the answer', async (state, reply) => {
+    ['refused', 'refused', (one?: Request) => give(one, refusal('INDEX_NOT_FOUND', 404))],
+    ['its connection lost', 'unknown', (one?: Request) => one?.lose()],
+    ['with no document', 'unknown', (one?: Request) => give(one, new Response('no document'))],
+  ])('answered, %s, is told only by a list asked for after the answer', async (_, state, reply) => {
     const { indexes } = await page();
     // A read asked for before the answer, and still on its way when it comes.
     const early = reads()[0];

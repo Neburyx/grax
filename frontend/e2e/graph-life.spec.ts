@@ -278,15 +278,22 @@ app('a drawing let go is drawn again as it was left', async ({ page, app: _ }) =
   const stage = card(page, 1).locator('.graph-stage');
   const box = await stage.boundingBox();
   if (!box) throw new Error('no drawing');
-  const seed = await stage.screenshot();
+  // Its middle only: what lies over its edges may be painted a shade off from one time to the next.
+  const image = async () => {
+    const at = await stage.boundingBox();
+    if (!at) throw new Error('no drawing');
+    const clip = { x: at.x + 20, y: at.y + 60, width: at.width - 80, height: at.height - 120 };
+    return page.screenshot({ clip });
+  };
+  const seed = await image();
   // Zoomed about a place off the middle, so that both the zoom and the pan are the reader's.
   await page.mouse.move(box.x + box.width / 4, box.y + box.height / 4);
   await page.keyboard.down('Control');
   await page.mouse.wheel(0, 80);
   await page.keyboard.up('Control');
   await page.mouse.move(0, 0);
-  await expect.poll(async () => (await stage.screenshot()).equals(seed)).toBe(false);
-  const left = await stage.screenshot();
+  await expect.poll(async () => (await image()).equals(seed)).toBe(false);
+  const left = await image();
 
   for (let id = 2; id <= 5; id++) await run(page, 'scalar');
   await expect.poll(async () => (await counts(page)).live).toBe(0);
@@ -295,16 +302,16 @@ app('a drawing let go is drawn again as it was left', async ({ page, app: _ }) =
   await sighted(page, 1);
   await drawn(page, 1);
   await page.mouse.move(0, 0);
-  await expect.poll(async () => (await stage.screenshot()).equals(left)).toBe(true);
+  await expect.poll(async () => (await image()).equals(left)).toBe(true);
   // Arranged once: where it got to was kept.
   expect(await counts(page)).toMatchObject({ live: 1, started: 1, workers: 0 });
 
   // The theme as it is when drawn again, not as it was when let go.
   await page.emulateMedia({ colorScheme: 'dark' });
-  await expect.poll(async () => (await stage.screenshot()).equals(left)).toBe(false);
-  const dark = await stage.screenshot();
+  await expect.poll(async () => (await image()).equals(left)).toBe(false);
+  const dark = await image();
   await page.emulateMedia({ colorScheme: 'light' });
-  await expect.poll(async () => (await stage.screenshot()).equals(left)).toBe(true);
+  await expect.poll(async () => (await image()).equals(left)).toBe(true);
   await page.locator('.feed').evaluate((feed) => {
     feed.scrollTop = 0;
   });
@@ -312,7 +319,7 @@ app('a drawing let go is drawn again as it was left', async ({ page, app: _ }) =
   await page.emulateMedia({ colorScheme: 'dark' });
   await sighted(page, 1);
   await drawn(page, 1);
-  await expect.poll(async () => (await stage.screenshot()).equals(dark)).toBe(true);
+  await expect.poll(async () => (await image()).equals(dark)).toBe(true);
 });
 
 app('a lost context is said, and drawn again only when asked', async ({ page, app: _ }) => {
@@ -327,8 +334,8 @@ app('a lost context is said, and drawn again only when asked', async ({ page, ap
         canvas.getContext('webgl2')?.getExtension('WEBGL_lose_context')?.loseContext();
       }
     });
-  const said = card(page, 1).getByText('The drawing was lost:');
-  await expect(said).toBeVisible();
+  const said = card(page, 1).locator('.graph-rest p');
+  await expect(said).toContainText('The drawing was lost:');
   await expect(card(page, 1).locator('canvas')).toHaveCount(0);
 
   // Scrolling away and back draws nothing.
@@ -347,7 +354,7 @@ app('a drawing that goes takes its context and its worker', async ({ page, app: 
   await run(page, 'two');
   const first = card(page, 1);
   const arranging = async (started: number) => {
-    await expect(first.locator('.graph-says')).toHaveText('Arranging');
+    await expect(first.locator('.graph-says')).toHaveText('Arranging the graph');
     expect(await counts(page)).toMatchObject({ live: 1, workers: 1, started });
   };
   const gone = () => expect.poll(() => counts(page)).toMatchObject({ live: 0, workers: 0 });
@@ -369,7 +376,7 @@ app('a new run stops the layout, and the drawing stays', async ({ page, app: _ }
   await page.setViewportSize({ width: 900, height: 1200 });
   await count(page, { stall: true });
   await run(page, 'two');
-  await expect(card(page, 1).locator('.graph-says')).toHaveText('Arranging');
+  await expect(card(page, 1).locator('.graph-says')).toHaveText('Arranging the graph');
   await run(page, 'scalar');
   await expect(card(page, 1).locator('.graph-says')).toHaveCount(0);
   await expect(picture(card(page, 1))).toBeVisible();
@@ -435,7 +442,9 @@ app(
     await expect(large.locator('canvas')).toHaveCount(0);
 
     await run(page, 'held scalar');
-    await expect(large.getByText('Not drawn: a new run stopped the drawing.')).toBeVisible();
+    await expect(large.locator('.graph-rest p')).toHaveText(
+      'Not drawn: a new run stopped the drawing.',
+    );
     await page.evaluate(() => (window as never as { free: () => void }).free());
     await expect(large.locator('canvas')).toHaveCount(0);
 

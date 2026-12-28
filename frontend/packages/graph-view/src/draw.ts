@@ -36,9 +36,9 @@ export type Paint = {
   ink: (slot: number) => string;
 };
 
-/** A node's sign, the slot of its colour, and its name where the caption is cut. */
+/** The slot of a node's colour, and its name where the caption is cut. */
 export type Marked = Omit<Drawn, 'nodes'> & {
-  nodes: (Drawn['nodes'][number] & { sign: string; slot: number; whole: string })[];
+  nodes: (Drawn['nodes'][number] & { slot: number; whole: string })[];
 };
 
 /** One node or relationship of the drawing. */

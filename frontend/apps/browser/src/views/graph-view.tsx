@@ -151,19 +151,9 @@ export const caption: Caption = (entity) => {
   return drawnText(typeof name === 'string' && name.trim() !== '' ? name : entity.id);
 };
 
-/** The first two letters of a label, else its first and a number: no two labels share one. */
-function signOf(label: string, taken: Set<string>): string {
-  const [first = '', second = ''] = label;
-  let sign = drawnText(first + second);
-  for (let at = 2; taken.has(sign); at++) sign = `${drawnText(first)}${at}`;
-  taken.add(sign);
-  return sign;
-}
-
 /** By a node's first label, in the order the labels first appear. */
 export function legendOf({ nodes }: Pick<Drawn, 'nodes'>) {
   const entries = new Map<string | undefined, LegendEntry>();
-  const taken = new Set<string>();
   let idOnly = 0;
   for (const { entity } of nodes) {
     if (entity?.type !== 'node') {
@@ -173,9 +163,7 @@ export function legendOf({ nodes }: Pick<Drawn, 'nodes'>) {
     const label = entity.labels[0];
     let entry = entries.get(label);
     if (!entry) {
-      const has = label !== undefined;
-      const sign = has ? signOf(label, taken) : '';
-      entry = { label, sign, slot: labelSlot(label), count: 0 };
+      entry = { label, slot: labelSlot(label), count: 0 };
       entries.set(label, entry);
     }
     entry.count++;
@@ -194,7 +182,7 @@ function captioned(graph: Graph): Marked {
     const each = escaped(node);
     const name = node.entity?.type === 'node' ? node.entity.props.get('name') : undefined;
     const whole = typeof name === 'string' && name.trim() !== '' ? hovered(name) : each.caption;
-    return { ...each, sign: mark?.sign ?? '', slot: mark?.slot ?? 0, whole };
+    return { ...each, slot: mark?.slot ?? 0, whole };
   };
   return { ...drawn, nodes: drawn.nodes.map(marked), edges: drawn.edges.map(escaped) };
 }

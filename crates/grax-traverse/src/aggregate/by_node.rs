@@ -1,0 +1,643 @@
+//! Grouping rows by the node their keys are read from, before any key is read. Four steps, with a
+//! boundary between each so that rows can later be folded in parts:
+//!
+//! 1. [`Partials::fold`] folds a row into its node's partial group, kept in first-seen order.
+//! 2. [`Accumulator::merge`] takes one partial fold into another.
+//! 3. [`Aggregate::read_keys`] reads each node's keys once, in id order.
+//! 4. [`Aggregate::merge_partials`] puts the partial groups of equal keys together, in first-seen
+//!    order, which keeps the groups, their order and their first-seen keys those of a fold by key.
+
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::mem::size_of;
+
+use grax_core::{DatabaseId, MemoryGovernor, MemoryOwner, NodeId, Reservation, Value};
+
+use super::{ranks_before, Accumulator, AggKind, Aggregate, Group, State};
+use crate::cell::EvalCell;
+use crate::error::TraverseError;
+use crate::exec::ExecCtx;
+use crate::frame::{cell_bytes, Frame};
+use crate::groupkey::GroupKey;
+use crate::order;
+use crate::profile::ProfileSink;
+
+/// The rows after which grouping by node is given up if nearly every one had a node of its own.
+pub(super) const SAMPLE_ROWS: u64 = 16_384;
+const MOST_NEW_PERCENT: u64 = 95;
+
+/// Node ids are the engine's own, so they need no defence against chosen keys.
+#[derive(Default)]
+pub(super) struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.write_u64(u64::from(*byte) ^ self.0);
+        }
+    }
+
+    fn write_u64(&mut self, id: u64) {
+        self.0 = id.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(26);
+    }
+}
+
+/// One node's rows, folded. No node is the rows whose node is null.
+struct Partial {
+    node: Option<NodeId>,
+    accs: Vec<Accumulator>,
+    /// For each `min`/`max`, the row that set what it holds; empty if there is neither.
+    since: Vec<u64>,
+}
+
+/// The partial groups of one run of rows, in first-seen order.
+pub(super) struct Partials {
+    index: HashMap<u64, usize, BuildHasherDefault<IdHasher>>,
+    table: Vec<Partial>,
+    charge: Reservation,
+    /// The most the table takes: half of what was free, so that putting it into the groups by
+    /// key, which are charged while it still is, has room.
+    limit: usize,
+    rows: u64,
+    sample: u64,
+}
+
+impl Partials {
+    pub(super) fn new(governor: &MemoryGovernor, sample: u64) -> Result<Self, TraverseError> {
+        Ok(Self {
+            index: HashMap::default(),
+            table: Vec::new(),
+            charge: governor.try_reserve(MemoryOwner::Query, 0)?,
+            limit: governor.cap().saturating_sub(governor.in_use()) / 2,
+            rows: 0,
+            sample,
+        })
+    }
+
+    /// Folds one row's arguments, emptying `cells`. `false` when the memory is refused: nothing
+    /// has then changed and `cells` still holds the row.
+    pub(super) fn fold(
+        &mut self,
+        node: Option<NodeId>,
+        cells: &mut Vec<EvalCell>,
+        kinds: impl Iterator<Item = AggKind> + Clone,
+        db: DatabaseId,
+    ) -> Result<bool, TraverseError> {
+        let id = node.map_or(u64::MAX, |node| node.0);
+        let found = self.index.get(&id).copied();
+        let mut bytes = 0usize;
+        let mut released = 0usize;
+        let fresh = match found {
+            Some(_) => None,
+            None => {
+                let accs: Vec<_> = kinds.clone().map(Accumulator::new).collect();
+                let extremes = kinds
+                    .clone()
+                    .any(|k| matches!(k, AggKind::Min | AggKind::Max));
+                let since = vec![0; if extremes { accs.len() } else { 0 }];
+                bytes = entry_bytes(accs.len());
+                Some(Partial { node, accs, since })
+            }
+        };
+        let accs = match (&fresh, found) {
+            (Some(partial), _) => &partial.accs,
+            (None, at) => &self.table[at.unwrap_or_default()].accs,
+        };
+        for (acc, cell) in accs.iter().zip(cells.iter()) {
+            if acc.stores(cell, db)? {
+                let (added, old) = acc.store_delta(cell)?;
+                bytes = bytes.saturating_add(added);
+                released += old;
+            }
+        }
+        if bytes > 0 && !self.grow(bytes) {
+            return Ok(false);
+        }
+        let at = found.unwrap_or(self.table.len());
+        if let Some(partial) = fresh {
+            self.table.push(partial);
+            self.index.insert(id, at);
+        }
+        let partial = &mut self.table[at];
+        for (i, (acc, cell)) in partial.accs.iter_mut().zip(cells.drain(..)).enumerate() {
+            let stores = acc.stores(&cell, db)?;
+            if stores {
+                if let Some(since) = partial.since.get_mut(i) {
+                    *since = self.rows;
+                }
+            }
+            acc.commit(cell, stores)?;
+        }
+        self.charge.shrink(released);
+        self.rows += 1;
+        Ok(true)
+    }
+
+    fn grow(&mut self, bytes: usize) -> bool {
+        self.charge.bytes().saturating_add(bytes) <= self.limit
+            && self.charge.try_grow(bytes).is_ok()
+    }
+
+    /// Whether, at the sample, the rows share too few nodes for this to be worth going on with.
+    pub(super) fn groups_nothing(&self) -> bool {
+        self.rows == self.sample && self.table.len() as u64 * 100 > self.rows * MOST_NEW_PERCENT
+    }
+}
+
+/// The groups by key that partial groups are put into.
+pub(super) struct ByKey<'a> {
+    pub index: &'a mut HashMap<GroupKey, usize>,
+    pub table: &'a mut Vec<Group>,
+    pub reservation: &'a mut Reservation,
+}
+
+/// What a partial group of `aggs` aggregates costs, its place in the id order included.
+fn entry_bytes(aggs: usize) -> usize {
+    size_of::<Partial>()
+        + size_of::<(u64, usize)>()
+        + size_of::<usize>()
+        + aggs * (size_of::<Accumulator>() + size_of::<u64>())
+        + merge_bytes(aggs)
+}
+
+/// The part of [`entry_bytes`] that lasts until the merge ends: the node's place in the list of
+/// keys and in the table of the rows that set each `min`/`max`.
+fn merge_bytes(aggs: usize) -> usize {
+    size_of::<Vec<EvalCell>>() + size_of::<Vec<u64>>() + aggs * size_of::<u64>()
+}
+
+fn keys_bytes(keys: &[EvalCell]) -> Result<usize, TraverseError> {
+    keys.iter().try_fold(0usize, |bytes, cell| {
+        Ok(bytes.saturating_add(size_of::<EvalCell>() + cell_bytes(cell, 0)?))
+    })
+}
+
+impl Accumulator {
+    /// Takes in `other`, a fold of other rows of the same group. `earlier` says that what `other`
+    /// holds as its `min`/`max` arrived before what this one holds, which decides a tie as one fold
+    /// over all the rows would. Returns whether this one now holds `other`'s.
+    fn merge(
+        &mut self,
+        other: Accumulator,
+        earlier: bool,
+        db: DatabaseId,
+        reservation: &mut Reservation,
+    ) -> Result<bool, TraverseError> {
+        match (&mut self.state, other.state) {
+            (State::Count(n), State::Count(more)) => {
+                *n = n
+                    .checked_add(more)
+                    .ok_or(TraverseError::Arithmetic("count"))?;
+            }
+            (
+                State::Sum {
+                    int,
+                    float,
+                    saw_float,
+                },
+                State::Sum {
+                    int: more_int,
+                    float: more_float,
+                    saw_float: more_saw,
+                },
+            ) => {
+                *int = int.saturating_add(more_int);
+                *float += more_float;
+                *saw_float |= more_saw;
+            }
+            (
+                State::Avg { sum, count },
+                State::Avg {
+                    sum: more_sum,
+                    count: more,
+                },
+            ) => {
+                *sum += more_sum;
+                *count = count
+                    .checked_add(more)
+                    .ok_or(TraverseError::Arithmetic("avg"))?;
+            }
+            (State::Extreme(best), State::Extreme(Some(theirs))) => {
+                let takes = match best {
+                    None => true,
+                    Some(mine) => {
+                        let wanted = if self.kind == AggKind::Min {
+                            Ordering::Less
+                        } else {
+                            Ordering::Greater
+                        };
+                        let ord = order::total_cmp(&theirs, mine, db)?;
+                        ord == wanted
+                            || (ord.is_eq()
+                                && (ranks_before(&theirs, mine)
+                                    || (earlier && !ranks_before(mine, &theirs))))
+                    }
+                };
+                if takes {
+                    reservation.try_grow(cell_bytes(&theirs, 0)?)?;
+                    if let Some(old) = best.replace(theirs) {
+                        reservation.shrink(cell_bytes(&old, 0)?);
+                    }
+                }
+                return Ok(takes);
+            }
+            (State::Collect(items), State::Collect(more)) => {
+                for item in &more {
+                    reservation.try_grow(cell_bytes(item, 0)? + size_of::<EvalCell>())?;
+                }
+                items.extend(more);
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+}
+
+impl<P: ProfileSink> Aggregate<'_, P> {
+    /// The keys of the rows of `node`, read through the slot the key columns take it from.
+    fn keys_of(
+        &self,
+        slot: usize,
+        node: Option<NodeId>,
+        frame: &mut Frame,
+    ) -> Result<Vec<EvalCell>, TraverseError> {
+        let cell = node.map_or(EvalCell::Value(Value::Null), EvalCell::NodeRef);
+        frame.set_slot(slot, cell);
+        self.keys(frame)
+    }
+
+    /// Every partial group's keys, in the partial table's order, read in node id order. `None`
+    /// when the memory to hold them all is refused.
+    fn read_keys(
+        &self,
+        slot: usize,
+        partials: &mut Partials,
+        frame: &mut Frame,
+        ctx: &ExecCtx<'_, P>,
+    ) -> Result<Option<Vec<Vec<EvalCell>>>, TraverseError> {
+        ctx.check_control()?;
+        let mut by_id: Vec<usize> = (0..partials.table.len()).collect();
+        by_id.sort_unstable_by_key(|&at| partials.table[at].node);
+        ctx.check_control()?;
+        let mut keys = vec![Vec::new(); partials.table.len()];
+        let mut charged = 0;
+        for at in by_id {
+            ctx.check_control()?;
+            let cells = self.keys_of(slot, partials.table[at].node, frame)?;
+            let bytes = keys_bytes(&cells)?;
+            if !partials.grow(bytes) {
+                partials.charge.shrink(charged);
+                return Ok(None);
+            }
+            charged += bytes;
+            keys[at] = cells;
+        }
+        Ok(Some(keys))
+    }
+
+    /// Puts each partial group into the group of its keys, releasing its charge as it goes. With
+    /// no `keys` read beforehand, each node's are read as its turn comes.
+    fn merge_partials(
+        &self,
+        slot: usize,
+        partials: Partials,
+        mut keys: Option<Vec<Vec<EvalCell>>>,
+        frame: &mut Frame,
+        ctx: &ExecCtx<'_, P>,
+        by_key: ByKey<'_>,
+    ) -> Result<(), TraverseError> {
+        let ByKey {
+            index,
+            table,
+            reservation,
+        } = by_key;
+        let mut charge = partials.charge;
+        // For each group, the row that set each of its `min`/`max` values.
+        let mut since: Vec<Vec<u64>> = Vec::new();
+        for (at, partial) in partials.table.into_iter().enumerate() {
+            ctx.check_control()?;
+            let mut bytes = entry_bytes(partial.accs.len()) - merge_bytes(partial.accs.len());
+            for acc in &partial.accs {
+                if let State::Extreme(Some(cell)) = &acc.state {
+                    bytes += cell_bytes(cell, 0)?;
+                }
+            }
+            let cells = match &mut keys {
+                Some(keys) => {
+                    let cells = std::mem::take(&mut keys[at]);
+                    bytes += keys_bytes(&cells)?;
+                    cells
+                }
+                None => self.keys_of(slot, partial.node, frame)?,
+            };
+            charge.shrink(bytes);
+            let group = self.open(cells, index, table, reservation)?;
+            if since.len() <= group {
+                since.resize_with(group + 1, || vec![u64::MAX; partial.since.len()]);
+            }
+            for (i, other) in partial.accs.into_iter().enumerate() {
+                let row = partial.since.get(i).copied().unwrap_or_default();
+                let held = since[group].get(i).copied().unwrap_or_default();
+                let acc = &mut table[group].accs[i];
+                if acc.merge(other, row < held, self.db, reservation)? {
+                    since[group][i] = row;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Steps 3 and 4: the partial groups become the groups of a fold by key.
+    pub(super) fn flush(
+        &self,
+        slot: usize,
+        mut partials: Partials,
+        frame: &mut Frame,
+        ctx: &ExecCtx<'_, P>,
+        by_key: ByKey<'_>,
+    ) -> Result<(), TraverseError> {
+        let row_node = frame.get(slot).clone();
+        let keys = self.read_keys(slot, &mut partials, frame, ctx)?;
+        self.merge_partials(slot, partials, keys, frame, ctx, by_key)?;
+        frame.set_slot(slot, row_node);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use grax_core::{CancellationToken, DatabaseId, MemoryGovernor, NodeId, Value};
+
+    use super::{Aggregate, SAMPLE_ROWS};
+    use crate::aggregate::{AggColumn, AggKind, GroupColumn};
+    use crate::cell::EvalCell;
+    use crate::error::TraverseError;
+    use crate::exec::{Caps, ExecCtx, OpId, Operator};
+    use crate::frame::Frame;
+    use crate::profile::{NoProfile, ProfileSink};
+
+    type Row = (Option<u64>, EvalCell);
+
+    struct Rows<'r>(std::slice::Iter<'r, Row>);
+
+    impl<P: ProfileSink> Operator<P> for Rows<'_> {
+        fn next(&mut self, frame: &mut Frame, _: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
+            let Some((node, value)) = self.0.next() else {
+                return Ok(false);
+            };
+            let node = node.map_or(EvalCell::Value(Value::Null), |n| {
+                EvalCell::NodeRef(NodeId(n))
+            });
+            frame.set_slot(0, node);
+            frame.set_slot(1, value.clone());
+            Ok(true)
+        }
+    }
+
+    const EVERY: [AggKind; 7] = [
+        AggKind::CountStar,
+        AggKind::Count,
+        AggKind::Sum,
+        AggKind::Avg,
+        AggKind::Min,
+        AggKind::Max,
+        AggKind::Collect,
+    ];
+
+    /// The groups of `rows`, keyed by their node's number modulo 5, under `kinds`.
+    fn groups(
+        rows: &[Row],
+        kinds: &[AggKind],
+        by_node: Option<u64>,
+        cap: usize,
+    ) -> Result<Vec<String>, TraverseError> {
+        run(rows, kinds, by_node, cap, Watch::default())
+    }
+
+    /// What a test sees of a run, or does to it.
+    #[derive(Default)]
+    struct Watch {
+        /// Set when the rows go over to folding by key.
+        told: Rc<Cell<bool>>,
+        /// Cancelled by the first key read.
+        cancel: Option<CancellationToken>,
+    }
+
+    fn run(
+        rows: &[Row],
+        kinds: &[AggKind],
+        by_node: Option<u64>,
+        cap: usize,
+        watch: Watch,
+    ) -> Result<Vec<String>, TraverseError> {
+        let cancel = watch.cancel.clone();
+        let key = GroupColumn {
+            key: Box::new(move |frame: &Frame| {
+                if let Some(cancel) = &cancel {
+                    cancel.cancel();
+                }
+                Ok(match frame.get(0) {
+                    EvalCell::NodeRef(id) => EvalCell::Value(Value::Int((id.0 % 5) as i64)),
+                    _ => EvalCell::Value(Value::Null),
+                })
+            }),
+            out_slot: 2,
+        };
+        let aggs = kinds
+            .iter()
+            .enumerate()
+            .map(|(i, &kind)| AggColumn {
+                kind,
+                arg: (kind != AggKind::CountStar).then(|| {
+                    Box::new(|frame: &Frame| Ok(frame.get(1).clone()))
+                        as crate::pipe::ProjectFn<'static>
+                }),
+                out_slot: 3 + i,
+            })
+            .collect();
+        let input = Box::new(Rows(rows.iter()));
+        let mut op: Aggregate<'_, NoProfile> =
+            Aggregate::new(OpId(0), input, vec![key], aggs, DatabaseId(0));
+        if let Some(sample) = by_node {
+            op = op.grouping_by_node(0).telling_when_by_key(watch.told);
+            op.sample = sample;
+        }
+        let governor = MemoryGovernor::new(cap);
+        let profile = NoProfile;
+        let mut ctx = ExecCtx::new(&profile, &governor, Caps::default());
+        if let Some(cancel) = watch.cancel {
+            ctx = ctx.with_cancel(cancel);
+        }
+        let mut frame = Frame::new(3 + kinds.len(), 0);
+        let mut out = Vec::new();
+        let result = loop {
+            match op.next(&mut frame, &ctx) {
+                Ok(true) => out.push(format!(
+                    "{:?}",
+                    (2..3 + kinds.len())
+                        .map(|slot| frame.get(slot))
+                        .collect::<Vec<_>>()
+                )),
+                Ok(false) => break Ok(out),
+                Err(error) => break Err(error),
+            }
+        };
+        drop(op);
+        assert_eq!(governor.in_use(), 0);
+        result
+    }
+
+    /// Rows over 40 nodes and the null node, each node met many times and out of id order, with
+    /// values that tie without being the same.
+    fn rows() -> Vec<Row> {
+        let list = |x: Value| EvalCell::List(vec![EvalCell::Value(x)]);
+        let values = [
+            EvalCell::Value(Value::Int(1)),
+            EvalCell::Value(Value::Float(1.0)),
+            EvalCell::Value(Value::Float(0.5)),
+            EvalCell::Value(Value::Float(-0.0)),
+            EvalCell::Value(Value::Int(0)),
+            EvalCell::Value(Value::Null),
+            EvalCell::Value(Value::Str("a".into())),
+            list(Value::Int(1)),
+            list(Value::Float(1.0)),
+            EvalCell::Value(Value::Int(7)),
+        ];
+        (0..600usize)
+            .map(|i| {
+                let node = (i % 41 != 3).then_some((i * 17 % 40) as u64);
+                (node, values[(i * 7 + i / 11) % values.len()].clone())
+            })
+            .collect()
+    }
+
+    /// `collect` takes its items node by node, so it is compared only where no row moves.
+    fn ordered(kinds: &[AggKind]) -> Vec<AggKind> {
+        kinds
+            .iter()
+            .copied()
+            .filter(|k| *k != AggKind::Collect)
+            .collect()
+    }
+
+    #[test]
+    fn folding_by_node_gives_the_groups_of_folding_by_key() {
+        let rows = rows();
+        for skip in [0, 1, 7, 8, 9, 400] {
+            let rows = &rows[skip..];
+            let kinds = ordered(&EVERY);
+            let by_key = groups(rows, &kinds, None, 1 << 24).unwrap();
+            let by_node = groups(rows, &kinds, Some(SAMPLE_ROWS), 1 << 24).unwrap();
+            assert_eq!(by_node, by_key);
+            for kind in kinds {
+                let by_key = groups(rows, &[kind], None, 1 << 24).unwrap();
+                let by_node = groups(rows, &[kind], Some(SAMPLE_ROWS), 1 << 24).unwrap();
+                assert_eq!(by_node, by_key, "{kind:?}");
+            }
+        }
+        assert!(groups(&[], &EVERY, Some(SAMPLE_ROWS), 1 << 24)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn collect_merges_to_the_same_items_node_by_node() {
+        let rows: Vec<Row> = (0..30)
+            .map(|i| (Some(i / 3), EvalCell::Value(Value::Int(i as i64))))
+            .collect();
+        let by_key = groups(&rows, &[AggKind::Collect], None, 1 << 24).unwrap();
+        let by_node = groups(&rows, &[AggKind::Collect], Some(SAMPLE_ROWS), 1 << 24).unwrap();
+        assert_eq!(by_node, by_key);
+    }
+
+    #[test]
+    fn rows_that_share_no_node_are_folded_by_key_after_the_sample() {
+        let mut rows = rows();
+        for (i, row) in rows.iter_mut().enumerate().take(100) {
+            row.0 = Some(i as u64);
+        }
+        let kinds = ordered(&EVERY);
+        let by_key = groups(&rows, &kinds, None, 1 << 24).unwrap();
+        for sample in [1, 2, 64, 600, 601] {
+            assert_eq!(
+                groups(&rows, &kinds, Some(sample), 1 << 24).unwrap(),
+                by_key
+            );
+            let count = groups(&rows, &[], Some(sample), 1 << 24).unwrap();
+            assert_eq!(count, groups(&rows, &[], None, 1 << 24).unwrap());
+        }
+    }
+
+    #[test]
+    fn the_sample_gives_up_only_where_nearly_every_row_has_its_own_node() {
+        let gave_up = |nodes: u64, sample: u64| {
+            let rows: Vec<Row> = (0..200)
+                .map(|i| (Some(i % nodes), EvalCell::Value(Value::Int(1))))
+                .collect();
+            let watch = Watch::default();
+            let told = Rc::clone(&watch.told);
+            run(&rows, &[AggKind::Sum], Some(sample), 1 << 24, watch).unwrap();
+            told.get()
+        };
+        assert!(gave_up(200, 100));
+        assert!(gave_up(96, 100));
+        assert!(!gave_up(95, 100));
+        assert!(!gave_up(200, 201));
+    }
+
+    #[test]
+    fn a_cancel_while_the_keys_are_read_ends_the_statement() {
+        let watch = Watch {
+            cancel: Some(CancellationToken::new()),
+            ..Watch::default()
+        };
+        let result = run(
+            &rows(),
+            &[AggKind::Count],
+            Some(SAMPLE_ROWS),
+            1 << 24,
+            watch,
+        );
+        assert!(matches!(result, Err(TraverseError::Cancelled)));
+    }
+
+    #[test]
+    fn a_refused_partial_table_gives_way_to_folding_by_key() {
+        let rows = rows();
+        let kinds = ordered(&EVERY);
+        let expected = groups(&rows, &kinds, None, 1 << 24).unwrap();
+        let (mut both, mut only_key, mut only_node) = (0, 0, 0);
+        let mut worst = 0;
+        for cap in (500..40_000).step_by(97) {
+            let by_key = groups(&rows, &kinds, None, cap);
+            match (groups(&rows, &kinds, Some(SAMPLE_ROWS), cap), by_key) {
+                (Ok(got), by_key) => {
+                    assert_eq!(got, expected, "cap {cap}");
+                    if by_key.is_ok() {
+                        both += 1;
+                    } else {
+                        only_node += 1;
+                    }
+                }
+                (Err(_), Ok(_)) => {
+                    only_key += 1;
+                    worst = cap;
+                }
+                (Err(_), Err(_)) => {}
+            }
+        }
+        // Folding by node first refuses nothing that folding by key answers.
+        assert!(
+            both > 300 && only_key == 0,
+            "both {both} only_key {only_key} only_node {only_node} worst {worst}"
+        );
+    }
+}

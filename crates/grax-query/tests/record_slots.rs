@@ -168,19 +168,22 @@ fn a_node_reached_over_a_relationship_is_read_once_for_its_label_and_property() 
     let view = db.snapshot_read().unwrap();
     let governor = MemoryGovernor::new(1 << 20);
     let params = HashMap::new();
-    // The titles read are those whose properties the statement asks for.
-    for (src, titles_read) in [
+    // The titles read are those whose properties the statement asks for. Where the rows are grouped
+    // by their person, its key is read after all of them, so its record is asked for again.
+    for (src, titles_read, keys_read) in [
         (
             "MATCH (p:Person)-[:DIRECTED]->(t:Title) \
              WITH p.nconst AS person, count(*) AS titles, avg(t.averageRating) AS rating \
              RETURN count(*), sum(titles), max(titles), avg(rating)",
             10,
+            edges as u64,
         ),
         (
             "MATCH (p:Person)-[:ACTED_IN]->(t:Title) \
              WITH p.nconst AS person, count(*) AS credits \
              RETURN count(*) AS actors, sum(credits)",
             0,
+            edges as u64,
         ),
         (
             "MATCH (p:Person)-[:ACTED_IN]->(t:Title) \
@@ -188,14 +191,17 @@ fn a_node_reached_over_a_relationship_is_read_once_for_its_label_and_property() 
              WITH DISTINCT p.nconst AS person, t.tconst AS title \
              RETURN person, count(*) AS movies ORDER BY movies DESC, person LIMIT 20",
             10,
+            0,
         ),
         (
             "MATCH (p:Person)-[:ACTED_IN]->(t:Title) RETURN count(p.nconst)",
+            0,
             0,
         ),
         // A label tested in `WHERE` keeps the record too, and its name is looked up once.
         (
             "MATCH (p)-[:ACTED_IN]->(t:Title) WHERE p:Person RETURN count(p.nconst)",
+            0,
             0,
         ),
     ] {
@@ -232,7 +238,11 @@ fn a_node_reached_over_a_relationship_is_read_once_for_its_label_and_property() 
         }
         let reads = topology.read().node_reads_for_test() - before;
         let others = u64::from(src.contains("ACTED_IN"));
-        assert_eq!(reads, edges as u64 + others + titles_read, "{src}");
+        assert_eq!(
+            reads,
+            edges as u64 + others + titles_read + keys_read,
+            "{src}"
+        );
         let looked_up = u64::from(src.contains("WHERE p:Person"));
         assert_eq!(catalog.1.get(), looked_up, "{src}");
     }

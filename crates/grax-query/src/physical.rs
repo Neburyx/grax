@@ -357,6 +357,8 @@ pub enum PhysicalPlan {
         input: Box<PhysicalPlan>,
         items: Vec<AggregateItem>,
         distinct: bool,
+        /// Set by preparation where the rows can be folded by this slot's node first.
+        by_node: Option<Slot>,
         span: Span,
     },
     OrderBy {
@@ -591,6 +593,7 @@ fn lower_physical_plan(plan: LogicalPlan, index: &impl Index) -> PhysicalPlan {
             input: Box::new(lower_physical_plan(*input, index)),
             items,
             distinct,
+            by_node: None,
             span,
         },
         LogicalPlan::OrderBy { input, items, span } => PhysicalPlan::OrderBy {

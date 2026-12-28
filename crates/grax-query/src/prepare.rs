@@ -30,7 +30,7 @@ use crate::bind::{
 use crate::lexer::{lex, TokenKind};
 use crate::logical::lower_statement;
 use crate::optimize::{push_down_filters, select_seed_and_order};
-use crate::physical::{lower_physical, PhysicalParsedStatement};
+use crate::physical::{lower_physical, PhysicalParsedStatement, PhysicalStatement};
 use crate::statement::ParsedStatement;
 
 /// A failure while preparing an already-parsed statement over a selected view.
@@ -150,7 +150,12 @@ fn prepare<R: QueryReadProduct>(
     let pushed = push_down_filters(logical, &scopes);
     let seeded = select_seed_and_order(pushed, &carried, &stats, &catalog, &index)
         .map_err(PrepareError::Storage)?;
-    let physical = lower_physical(seeded, &index);
+    let mut physical = lower_physical(seeded, &index);
+    if !crate::execute::writes(&physical) {
+        if let PhysicalStatement::Query(query) = &mut physical.statement {
+            crate::node_grouping::mark(&mut query.segments, &scopes);
+        }
+    }
 
     Ok(PreparedStatement {
         physical,

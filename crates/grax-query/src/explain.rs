@@ -535,13 +535,18 @@ fn render_physical_plan(plan: &PhysicalPlan, next_id: &mut usize, caps: Caps) ->
             input,
             items,
             distinct,
+            by_node,
             ..
         } => {
             let id = next(next_id);
+            let mut args = vec![arg("distinct", distinct), arg("items", items)];
+            if by_node.is_some() {
+                args.push(public_arg("grouped_by", "node"));
+            }
             PlanNode {
                 id,
                 name: "Aggregate".to_string(),
-                args: vec![arg("distinct", distinct), arg("items", items)],
+                args,
                 children: vec![render_physical_plan(input, next_id, caps)],
             }
         }

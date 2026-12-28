@@ -7,12 +7,13 @@ use std::collections::BTreeMap;
 
 use grax_wire::{
     decode_cancel_request, decode_error_response, decode_health_response, decode_index_ddl_request,
-    decode_index_job, decode_index_list, decode_request, decode_response, decode_schema_response,
-    decode_terminal_envelope, from_json, to_json, WireCapabilityAdvertisement, WireCapabilityEntry,
-    WireCapabilityId, WireCapabilityMetadata, WireConditionObserved, WireError, WireHealthResponse,
-    WireMemoryPressure, WireReadiness, WireReadinessHold, WireReadinessReason, WireServiceState,
-    WireStorageHealth, WireStorageHealthState, WireVersion, MAX_CAPABILITY_ENTRIES,
-    MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES, MAX_CAPABILITY_METADATA_KEY_BYTES,
+    decode_index_job, decode_index_list, decode_readiness_response, decode_request,
+    decode_response, decode_schema_response, decode_terminal_envelope, from_json, to_json,
+    WireCapabilityAdvertisement, WireCapabilityEntry, WireCapabilityId, WireCapabilityMetadata,
+    WireConditionObserved, WireError, WireHealthResponse, WireMemoryPressure, WireReadiness,
+    WireReadinessHold, WireReadinessReason, WireServiceState, WireStorageHealth,
+    WireStorageHealthState, WireVersion, MAX_CAPABILITY_ENTRIES, MAX_CAPABILITY_ID_BYTES,
+    MAX_CAPABILITY_METADATA_ENTRIES, MAX_CAPABILITY_METADATA_KEY_BYTES,
     MAX_CAPABILITY_METADATA_VALUE_BYTES,
 };
 use serde_json::Value;
@@ -956,6 +957,62 @@ fn health_holds_are_strict() {
             holds
         };
         assert!(matches!(with(&holds), Err(WireError::Codec(_))), "{holds}");
+    }
+}
+
+/// `GET /ready`: every member is required, and it refuses what the health decoder refuses of the
+/// same members.
+#[test]
+fn readiness_documents_are_strict() {
+    let full = concat!(
+        r#"{"format_version":3,"readiness":"not_ready","reasons":["stalled"],"#,
+        r#""holds":[{"reason":"stalled","condition_observed":"absent","remaining_ms":1}],"#,
+        r#""generation":18446744073709551615}"#
+    );
+    let decode = |old: &str, new: &str| {
+        assert!(full.contains(old), "{old}");
+        decode_readiness_response(full.replacen(old, new, 1).as_bytes())
+    };
+    let document = decode_readiness_response(full.as_bytes()).unwrap();
+    assert_eq!(document.generation, u64::MAX);
+    assert_eq!(to_json(&document).unwrap(), full);
+
+    assert!(matches!(
+        decode(r#""format_version":3"#, r#""format_version":2"#),
+        Err(WireError::UnsupportedVersion)
+    ));
+    // An answer the reasons do not give, a hold of nothing listed, and a hold with no time left.
+    for (old, new) in [
+        (r#""not_ready""#, r#""ready""#),
+        (r#"["stalled"]"#, r#"["memory_pressure"]"#),
+        (r#"["stalled"]"#, r#"["stalled","stalled"]"#),
+        (r#""remaining_ms":1"#, r#""remaining_ms":0"#),
+    ] {
+        assert_eq!(decode(old, new), Err(WireError::InvalidMetadata), "{new}");
+    }
+    for (old, new) in [
+        (r#""readiness":"not_ready","#, ""),
+        (r#""reasons":["stalled"],"#, ""),
+        (r#""generation":18446744073709551615"#, r#""since":1"#),
+        (
+            r#""generation":18446744073709551615"#,
+            r#""generation":1,"state":"running""#,
+        ),
+        (
+            r#""generation":18446744073709551615"#,
+            r#""generation":18446744073709551616"#,
+        ),
+        (
+            r#""holds":[{"reason":"stalled","condition_observed":"absent","remaining_ms":1}],"#,
+            "",
+        ),
+        (r#"["stalled"]"#, r#"["compacting"]"#),
+        (r#""remaining_ms":1"#, r#""remaining_ms":1,"since":1"#),
+    ] {
+        assert!(
+            matches!(decode(old, new), Err(WireError::Codec(_))),
+            "{new}"
+        );
     }
 }
 

@@ -84,6 +84,65 @@ pub fn is_sha256(text: &str) -> bool {
 
 /// SHA-256 (FIPS 180-4) as lower-case hex.
 pub(super) fn sha256_hex(data: &[u8]) -> String {
+    let mut sha = Sha256::new();
+    sha.update(data);
+    hex(&sha.finish())
+}
+
+pub(super) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// SHA-256 of bytes given in pieces.
+pub(super) struct Sha256 {
+    state: [u32; 8],
+    /// The start of a block that is not yet whole.
+    block: [u8; 64],
+    bytes: u64,
+}
+
+impl Sha256 {
+    pub(super) fn new() -> Self {
+        Sha256 {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            block: [0; 64],
+            bytes: 0,
+        }
+    }
+
+    pub(super) fn update(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            let held = (self.bytes % 64) as usize;
+            let (now, rest) = data.split_at(data.len().min(64 - held));
+            self.block[held..held + now.len()].copy_from_slice(now);
+            self.bytes += now.len() as u64;
+            data = rest;
+            if held + now.len() == 64 {
+                compress(&mut self.state, &self.block);
+            }
+        }
+    }
+
+    pub(super) fn finish(mut self) -> [u8; 32] {
+        // A one bit, zeros, and the length in bits, up to a whole number of 64-byte blocks.
+        let bits = self.bytes * 8;
+        self.update(&[0x80]);
+        while self.bytes % 64 != 56 {
+            self.update(&[0]);
+        }
+        self.update(&bits.to_be_bytes());
+        let mut out = [0; 32];
+        for (out, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
+            *out = word.to_be_bytes();
+        }
+        out
+    }
+}
+
+fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
     const ROUND: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -96,58 +155,46 @@ pub(super) fn sha256_hex(data: &[u8]) -> String {
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
         0xc67178f2,
     ];
-    let mut state: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    // A one bit, zeros, and the length in bits, up to a whole number of 64-byte blocks.
-    let mut message = data.to_vec();
-    message.push(0x80);
-    message.resize((data.len() + 9).next_multiple_of(64) - 8, 0);
-    message.extend((data.len() as u64 * 8).to_be_bytes());
-    for block in message.as_chunks::<64>().0 {
-        let mut words = [0u32; 64];
-        for (word, &bytes) in words.iter_mut().zip(block.as_chunks::<4>().0) {
-            *word = u32::from_be_bytes(bytes);
-        }
-        for t in 16..64 {
-            let (x, y) = (words[t - 15], words[t - 2]);
-            let low = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
-            let high = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
-            words[t] = words[t - 16]
-                .wrapping_add(low)
-                .wrapping_add(words[t - 7])
-                .wrapping_add(high);
-        }
-        let mut v = state;
-        for (round, word) in ROUND.iter().zip(words) {
-            let [a, b, c, d, e, f, g, h] = v;
-            let sigma1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let choice = (e & f) ^ (!e & g);
-            let first = h
-                .wrapping_add(sigma1)
-                .wrapping_add(choice)
-                .wrapping_add(*round)
-                .wrapping_add(word);
-            let sigma0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let majority = (a & b) ^ (a & c) ^ (b & c);
-            let second = sigma0.wrapping_add(majority);
-            v = [
-                first.wrapping_add(second),
-                a,
-                b,
-                c,
-                d.wrapping_add(first),
-                e,
-                f,
-                g,
-            ];
-        }
-        for (word, added) in state.iter_mut().zip(v) {
-            *word = word.wrapping_add(added);
-        }
+    let mut words = [0u32; 64];
+    for (word, &bytes) in words.iter_mut().zip(block.as_chunks::<4>().0) {
+        *word = u32::from_be_bytes(bytes);
     }
-    state.iter().map(|word| format!("{word:08x}")).collect()
+    for t in 16..64 {
+        let (x, y) = (words[t - 15], words[t - 2]);
+        let low = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+        let high = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
+        words[t] = words[t - 16]
+            .wrapping_add(low)
+            .wrapping_add(words[t - 7])
+            .wrapping_add(high);
+    }
+    let mut v = *state;
+    for (round, word) in ROUND.iter().zip(words) {
+        let [a, b, c, d, e, f, g, h] = v;
+        let sigma1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let choice = (e & f) ^ (!e & g);
+        let first = h
+            .wrapping_add(sigma1)
+            .wrapping_add(choice)
+            .wrapping_add(*round)
+            .wrapping_add(word);
+        let sigma0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let majority = (a & b) ^ (a & c) ^ (b & c);
+        let second = sigma0.wrapping_add(majority);
+        v = [
+            first.wrapping_add(second),
+            a,
+            b,
+            c,
+            d.wrapping_add(first),
+            e,
+            f,
+            g,
+        ];
+    }
+    for (word, added) in state.iter_mut().zip(v) {
+        *word = word.wrapping_add(added);
+    }
 }
 
 #[cfg(test)]
@@ -192,6 +239,21 @@ mod tests {
     }
 
     #[test]
+    fn bytes_given_in_pieces_hash_as_one() {
+        let data: Vec<u8> = (0..200).collect();
+        for length in [0, 1, 55, 56, 63, 64, 65, 128, 200] {
+            let whole = sha256_hex(&data[..length]);
+            for piece in [1, 7, 64, 90] {
+                let mut sha = Sha256::new();
+                data[..length]
+                    .chunks(piece)
+                    .for_each(|part| sha.update(part));
+                assert_eq!(hex(&sha.finish()), whole, "{length} by {piece}");
+            }
+        }
+    }
+
+    #[test]
     fn a_missing_or_placeholder_identity_is_refused() {
         for value in ["", "  ", "0000", "00-00", "uninitialized"] {
             assert!(identify(&fixed(value, "b"), "s").is_err(), "{value:?}");
@@ -208,6 +270,7 @@ mod tests {
         let record = |machine, boot, session| {
             let mut record = crate::paired::record::tests::checked();
             record.host = Some(identify(&fixed(machine, boot), session).unwrap());
+            record.base_check.as_mut().unwrap().session = session.into();
             record
         };
         let theirs = |mut record: Record| {
@@ -216,7 +279,7 @@ mod tests {
             } else {
                 "redb"
             };
-            record.build.engine = other.into();
+            crate::paired::record::tests::as_engine(&mut record, other);
             record.write().unwrap()
         };
         let line = |machine, boot, session| theirs(record(machine, boot, session));

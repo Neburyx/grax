@@ -523,7 +523,8 @@ fn assert_parity(
 /// `Ok(None)`, ADR-060: "only ONLINE is offered to the planner"), so there is nothing to compare in
 /// that case -- Building's own per-mutation maintenance correctness is covered by slice 4/6c's
 /// dedicated tests, not duplicated here.
-fn assert_index_parity(db: &Database, model: &ModelGraph) -> Result<(), TestCaseError> {
+/// Returns whether there was an index to compare.
+fn assert_index_parity(db: &Database, model: &ModelGraph) -> Result<bool, TestCaseError> {
     let key = IndexKey {
         label: LabelId(TARGET_LABEL),
         prop: PropKeyId(TARGET_PROP),
@@ -537,7 +538,7 @@ fn assert_index_parity(db: &Database, model: &ModelGraph) -> Result<(), TestCase
     let Some(seek) = prop_seek(&view, key, &wide_open, None)
         .map_err(|e| TestCaseError::fail(format!("prop_seek: {e}")))?
     else {
-        return Ok(());
+        return Ok(false);
     };
     let seek_all: BTreeSet<u64> = seek
         .map(|r| r.map(|n| n.get()))
@@ -590,7 +591,25 @@ fn assert_index_parity(db: &Database, model: &ModelGraph) -> Result<(), TestCase
             sample_value
         );
     }
-    Ok(())
+    Ok(true)
+}
+
+/// Creates the target index if there is none and runs every due job to its end.
+fn bring_index_online(db: &Database) -> Result<(), TestCaseError> {
+    match db.create_index(LabelId(TARGET_LABEL), PropKeyId(TARGET_PROP)) {
+        Ok(_) | Err(StorageError::IndexAlreadyExists { .. }) => {}
+        Err(e) => return se(Err(e)),
+    }
+    se(db.reclaim_failed_generations())?;
+    loop {
+        let due = se(db.due_index_jobs())?;
+        if due.is_empty() {
+            return Ok(());
+        }
+        for job_id in due {
+            se(db.run_index_job_segment(job_id, INDEX_SEGMENT_BATCH))?;
+        }
+    }
 }
 
 proptest! {
@@ -616,6 +635,9 @@ proptest! {
             expected_seq += apply_op(db, &mut model, &live_nodes, &live_edges, op)?;
             assert_parity(db, &model, expected_seq)?;
         }
+        // Few random runs leave an index online, so end every run with one.
+        bring_index_online(db)?;
+        prop_assert!(assert_index_parity(db, &model)?, "the index was not compared");
 
         owned.close().unwrap();
     }

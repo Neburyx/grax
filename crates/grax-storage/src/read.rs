@@ -3,7 +3,8 @@
 use std::{marker::PhantomData, rc::Rc};
 
 use grax_core::{
-    DatabaseId, EdgeId, EdgeSnapshot, LabelId, NodeId, NodeSnapshot, RelTypeId, Reservation,
+    DatabaseId, EdgeId, EdgeSnapshot, LabelId, NodeId, NodeSnapshot, PropKeyId, RelTypeId,
+    Reservation, Value,
 };
 
 use crate::{
@@ -11,10 +12,12 @@ use crate::{
     kv::{
         codec::{Codec, CodecError, DecodedValue, LogicalValue},
         family::CfId,
+        owner::AscendingReads,
         point::PointRead,
         SelectedLocalRead,
     },
     record::{self, EdgeRecord, NodeRecord},
+    record_slots::RecordSlots,
     tables, CatalogRow, DictKind, Generation, IndexId, JobRecord, SnapshotLease, StorageError,
 };
 
@@ -27,12 +30,25 @@ use crate::{
 /// figures (stored bytes, live bytes, file counts) are read from the live engine and are outside
 /// that claim.
 pub struct SnapshotRead {
+    /// Before the lease: its iterator goes first.
+    run: AscendingReads,
     lease: SnapshotLease,
+    records: RecordSlots,
+}
+
+// Outside `SnapshotRead`, so that the count adds nothing to its size.
+#[cfg(any(test, feature = "fault-injection"))]
+thread_local! {
+    static NODE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 impl SnapshotRead {
     pub(crate) fn new(lease: SnapshotLease) -> Self {
-        Self { lease }
+        Self {
+            run: AscendingReads::default(),
+            lease,
+            records: RecordSlots::default(),
+        }
     }
 
     pub fn commit_seq(&self) -> Result<u64, StorageError> {
@@ -40,11 +56,11 @@ impl SnapshotRead {
     }
 
     pub fn node(&self, id: NodeId, db: DatabaseId) -> Result<Option<NodeSnapshot>, StorageError> {
-        read_node(&self.lease, id, db)
+        read_node(&self.held(), id, db)
     }
 
     pub fn edge(&self, id: EdgeId, db: DatabaseId) -> Result<Option<EdgeSnapshot>, StorageError> {
-        read_edge(&self.lease, id, db)
+        read_edge(&self.held(), id, db)
     }
 
     pub fn node_count(&self) -> Result<u64, StorageError> {
@@ -99,6 +115,117 @@ impl SnapshotRead {
 
     pub(crate) fn lease(&self) -> &SnapshotLease {
         &self.lease
+    }
+
+    /// The node scan that was being read has ended.
+    pub(crate) fn scan_ended(&self) {
+        self.run.close();
+    }
+
+    /// Whether an iterator is open for ascending node reads.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn record_iterator_open_for_test(&self) -> bool {
+        self.run.is_open()
+    }
+
+    /// The reader for a part of a node or relationship record, which keeps the record.
+    pub(crate) fn records(&self) -> Records<'_> {
+        Records {
+            read: self,
+            keep: true,
+        }
+    }
+
+    /// The reader for a whole record, which uses a kept one.
+    fn held(&self) -> Records<'_> {
+        Records {
+            read: self,
+            keep: false,
+        }
+    }
+
+    /// How many records the slots hold.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn records_held_for_test(&self) -> usize {
+        self.records.len()
+    }
+
+    /// How many node records, on this thread, the slots did not have and the engine was asked
+    /// for.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn node_reads_for_test(&self) -> u64 {
+        NODE_READS.get()
+    }
+
+    pub(crate) fn forget_records(&self) {
+        self.run.reset();
+        self.records.clear();
+    }
+}
+
+/// What the slots read from: the engine, with node records through the ascending run.
+struct Running<'a>(&'a SnapshotRead);
+
+impl PointRead for Running<'_> {
+    type Guard = <SnapshotLease as PointRead>::Guard;
+
+    fn point_get(
+        &self,
+        family: CfId,
+        key: LogicalValue<'_>,
+    ) -> Result<Option<Self::Guard>, StorageError> {
+        self.0.lease.point_get(family, key)
+    }
+
+    fn check_readable(&self) -> Result<(), StorageError> {
+        self.0.lease.check_readable()
+    }
+
+    fn inspect_point<T>(
+        &self,
+        family: CfId,
+        key: LogicalValue<'_>,
+        inspect: impl FnOnce(Option<&[u8]>) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        #[cfg(any(test, feature = "fault-injection"))]
+        if family == CfId::Nodes {
+            NODE_READS.set(NODE_READS.get() + 1);
+        }
+        match family {
+            CfId::Nodes => self.0.lease.inspect_ascending(&self.0.run, key, inspect),
+            _ => self.0.lease.inspect_point(family, key, inspect),
+        }
+    }
+}
+
+pub(crate) struct Records<'a> {
+    read: &'a SnapshotRead,
+    keep: bool,
+}
+
+impl PointRead for Records<'_> {
+    type Guard = <SnapshotLease as PointRead>::Guard;
+
+    fn point_get(
+        &self,
+        family: CfId,
+        key: LogicalValue<'_>,
+    ) -> Result<Option<Self::Guard>, StorageError> {
+        self.read.lease.point_get(family, key)
+    }
+
+    fn inspect_point<T>(
+        &self,
+        family: CfId,
+        key: LogicalValue<'_>,
+        inspect: impl FnOnce(Option<&[u8]>) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let (engine, slots) = (Running(self.read), &self.read.records);
+        if self.keep {
+            slots.inspect(&engine, family, key, inspect)
+        } else {
+            slots.lend(&engine, family, key, inspect)
+        }
     }
 }
 
@@ -366,6 +493,46 @@ pub(crate) fn read_edge(
     })
 }
 
+/// Whether a node has `label`: `None` when the node is absent.
+pub(crate) fn read_node_has_label(
+    reader: &impl PointRead,
+    id: NodeId,
+    label: LabelId,
+) -> Result<Option<bool>, StorageError> {
+    reader.inspect_point(CfId::Nodes, LogicalValue::U64(id.get()), |bytes| {
+        bytes
+            .map(|bytes| record::node_record_has_label(bytes, label))
+            .transpose()
+    })
+}
+
+/// One property of a node, decoding no other: `None` when the node is absent, `Some(None)` when it
+/// has no such property.
+pub(crate) fn read_node_property(
+    reader: &impl PointRead,
+    id: NodeId,
+    key: PropKeyId,
+) -> Result<Option<Option<Value>>, StorageError> {
+    reader.inspect_point(CfId::Nodes, LogicalValue::U64(id.get()), |bytes| {
+        bytes
+            .map(|bytes| record::node_record_property(bytes, key))
+            .transpose()
+    })
+}
+
+/// As [`read_node_property`], for an edge.
+pub(crate) fn read_edge_property(
+    reader: &impl PointRead,
+    id: EdgeId,
+    key: PropKeyId,
+) -> Result<Option<Option<Value>>, StorageError> {
+    reader.inspect_point(CfId::Edges, LogicalValue::U64(id.get()), |bytes| {
+        bytes
+            .map(|bytes| record::edge_record_property(bytes, key))
+            .transpose()
+    })
+}
+
 /// Nonallocating sibling of [`read_node`] (Phase 5 Slice 06b, converted Phase R Slice 5 sub-slice
 /// 5a): the same point fetch, but hands the producer-bounded guard bytes straight to
 /// [`crate::record::node_record_extra_bytes`] so no labels/props are ever allocated. `None` when
@@ -610,6 +777,26 @@ pub(crate) fn index_count(
 ) -> Result<u64, StorageError> {
     let key = tables::k_gen(index_id, generation);
     read_u64(reader, family, LogicalValue::Bytes(&key))
+}
+
+/// Read as bytes: a damaged count is only an estimate lost, not a reason to fail the store.
+pub(crate) fn index_value_count(
+    reader: &impl PointRead,
+    index_id: u32,
+    generation: u32,
+    order_key: &[u8],
+) -> Result<Option<u64>, StorageError> {
+    let key = [&tables::k_gen(index_id, generation)[..], order_key].concat();
+    reader.inspect_point(
+        CfId::StatIndexValueCount,
+        LogicalValue::Bytes(&key),
+        |bytes| {
+            Ok(bytes
+                .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+                .map(u64::from_be_bytes)
+                .filter(|count| *count > 0))
+        },
+    )
 }
 
 const fn dict_forward(kind: DictKind) -> CfId {

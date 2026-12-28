@@ -4021,7 +4021,7 @@ mod phase6b_gate {
 
         for excluded in [
             "a.key <> 2",
-            "a.key IN [1, 2]",
+            "a.key IN [1, a.key]",
             "a.key = 1 OR a.key = 2",
             "a.key IS NOT NULL",
             "a.key ENDS WITH '2'",

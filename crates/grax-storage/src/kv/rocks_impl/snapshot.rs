@@ -12,7 +12,8 @@ use crate::{
         family::CfId,
         point::PointRead,
         traversal::{
-            OwnedTraversal, SnapshotDiagnostics, SnapshotTraversal, TraversalBounds, TraversalEntry,
+            OwnedTraversal, SnapshotDiagnostics, SnapshotTraversal, TraversalBound,
+            TraversalBounds, TraversalEntry,
         },
     },
     StorageError,
@@ -22,7 +23,8 @@ use super::{
     bound_family, codec_error,
     lease::{LeasedIter, RocksSnapshotHandle},
     read::RocksValueGuard,
-    status::Site,
+    shared::{Share, Shared, SKIPPED},
+    status::{is_skip_limit, Site},
     traversal::Scan,
     RocksDatabaseOwner,
 };
@@ -121,7 +123,7 @@ impl<R> RocksSnapshot<R> {
         }
     }
 
-    fn handle(&self) -> &RocksSnapshotHandle {
+    pub(super) fn handle(&self) -> &RocksSnapshotHandle {
         self.handle
             .as_ref()
             .expect("snapshot handle accessed after release")
@@ -174,6 +176,10 @@ impl<R> PointRead for RocksSnapshot<R> {
         Ok(value.map(RocksValueGuard))
     }
 
+    fn check_readable(&self) -> Result<(), StorageError> {
+        self.handle().latch().forced_read()
+    }
+
     fn inspect_point<T>(
         &self,
         family: CfId,
@@ -194,10 +200,30 @@ pub(crate) struct RocksTraversal<R> {
     iter: Option<LeasedIter>,
     scan: Scan,
     retention: Option<R>,
+    /// Set while the rows come from an expansion's shared iterator.
+    sharing: Option<Box<Sharing>>,
+}
+
+/// One source's range, read through the shared iterator.
+struct Sharing {
+    share: Share,
+    shared: Option<Shared>,
+    lease: RocksSnapshotHandle,
+    family: CfId,
+    start: Vec<u8>,
+    end: Vec<u8>,
+    /// The last key yielded, empty before the first.
+    last: Vec<u8>,
 }
 
 impl<R> RocksTraversal<R> {
     fn release(&mut self) {
+        // One that ended or was left early is good for the next source; a failed one is gone.
+        if let Some(mut sharing) = self.sharing.take() {
+            if let Some(shared) = sharing.shared.take() {
+                sharing.share.give_back(shared);
+            }
+        }
         drop(self.iter.take());
         drop(self.retention.take());
         self.scan.finish();
@@ -206,6 +232,28 @@ impl<R> RocksTraversal<R> {
 
 impl<R> OwnedTraversal for RocksTraversal<R> {
     fn next_entry(&mut self) -> Result<Option<TraversalEntry<'_>>, StorageError> {
+        if self.sharing.is_some() {
+            match self.next_shared() {
+                Ok(Shown::Row) => {
+                    let sharing = self.sharing.as_mut().expect("still sharing");
+                    let shared = sharing.shared.as_mut().expect("kept for its row");
+                    return Ok(Some(shared.iter.current(&self.scan)));
+                }
+                Ok(Shown::End) => {
+                    self.release();
+                    return Ok(None);
+                }
+                // The rest of the source is read through the bounded iterator now open.
+                Ok(Shown::GaveUp) => {}
+                Err(error) => {
+                    if let Some(sharing) = self.sharing.as_mut() {
+                        sharing.shared = None;
+                    }
+                    self.release();
+                    return Err(error);
+                }
+            }
+        }
         let Some(iter) = self.iter.as_mut() else {
             return Ok(None);
         };
@@ -225,9 +273,111 @@ impl<R> OwnedTraversal for RocksTraversal<R> {
     }
 }
 
+/// What a move of the shared iterator came to.
+enum Shown {
+    Row,
+    End,
+    GaveUp,
+}
+
+impl<R> RocksTraversal<R> {
+    fn next_shared(&mut self) -> Result<Shown, StorageError> {
+        let sharing = self.sharing.as_mut().expect("sharing");
+        let latch = sharing.lease.latch();
+        #[cfg(test)]
+        crate::kv::read_fault::check(sharing.family)?;
+        latch.forced_read()?;
+        let shared = sharing.shared.as_mut().expect("present until release");
+        if sharing.last.is_empty() {
+            shared.position(&sharing.start);
+        } else {
+            shared.step();
+        }
+        let (last, end) = (&mut sharing.last, sharing.end.as_slice());
+        let row = shared.iter.with_iter(|iter| match iter.key() {
+            Some(key) if key <= end => {
+                last.clear();
+                last.extend_from_slice(key);
+                Ok(true)
+            }
+            Some(_) => Ok(false),
+            None => iter.status().map(|()| false),
+        });
+        match row {
+            Ok(true) => {
+                shared.read(&sharing.last);
+                Ok(Shown::Row)
+            }
+            Ok(false) => Ok(Shown::End),
+            Err(error) if is_skip_limit(&error.kind(), error.as_ref()) => {
+                sharing.share.gave_up();
+                sharing.shared = None;
+                let start = if sharing.last.is_empty() {
+                    TraversalBound::Included(LogicalValue::Bytes(&sharing.start))
+                } else {
+                    TraversalBound::Excluded(LogicalValue::Bytes(&sharing.last))
+                };
+                let end = TraversalBound::Included(LogicalValue::Bytes(&sharing.end));
+                let bounds = TraversalBounds { start, end };
+                let mut scan = Scan::new(sharing.family, bounds, Arc::clone(latch))?;
+                self.iter = Some(LeasedIter::open(&sharing.lease, sharing.family, &mut scan)?);
+                self.scan = scan;
+                self.sharing = None;
+                Ok(Shown::GaveUp)
+            }
+            Err(error) => Err(latch.engine_status(&error, Site::Read)),
+        }
+    }
+}
+
 impl<R> Drop for RocksTraversal<R> {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+impl<R: Clone + Send + 'static> RocksSnapshot<R> {
+    /// As `traverse` from `start` to `end`, both included, for one source of the expansion that
+    /// holds `share`. The sources after the first are read through one iterator.
+    pub(crate) fn traverse_shared(
+        &self,
+        share: &Share,
+        family: CfId,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<RocksTraversal<R>, StorageError> {
+        let bounds = TraversalBounds {
+            start: TraversalBound::Included(LogicalValue::Bytes(start)),
+            end: TraversalBound::Included(LogicalValue::Bytes(end)),
+        };
+        if !share.next_source() {
+            return self.traverse(family, bounds);
+        }
+        let handle = self.handle();
+        let unbounded = TraversalBounds::UNBOUNDED;
+        let mut scan = Scan::new(family, unbounded, Arc::clone(handle.latch()))?;
+        scan.skip_limit = SKIPPED;
+        let shared = match share.take(family, handle) {
+            Some(shared) => shared,
+            None => {
+                let iter = LeasedIter::open(handle, family, &mut scan)?;
+                Shared::new(iter, family, self.retention())
+            }
+        };
+        Ok(RocksTraversal {
+            iter: None,
+            scan,
+            retention: Some(self.retention()),
+            sharing: Some(Box::new(Sharing {
+                share: share.clone(),
+                shared: Some(shared),
+                lease: handle.share(),
+                family,
+                start: start.to_vec(),
+                end: end.to_vec(),
+                last: Vec::new(),
+            })),
+        })
     }
 }
 
@@ -251,6 +401,7 @@ impl<R: Clone + Send + 'static> SnapshotTraversal for RocksSnapshot<R> {
             iter: Some(iter),
             scan,
             retention: Some(self.retention()),
+            sharing: None,
         })
     }
 

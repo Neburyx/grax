@@ -6,7 +6,8 @@ use std::{collections::BTreeMap, io};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    drive::{Input, Phase},
+    drive::{Phase, Source},
+    fixture_run::Restore,
     identity::is_sha256,
     record::{Commits, Filter},
     settings::Requested,
@@ -22,8 +23,21 @@ pub struct Cell {
     /// False for a run under the sync filter, which answers sync calls without running them.
     pub disk_waits: bool,
     pub settings: Requested,
-    pub input: Input,
+    pub input: Source,
     pub phases: Vec<Phase>,
+    /// Set for the run that takes a chain's sizes, which has no phases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain: Option<ChainCell>,
+}
+
+/// What a chain takes beyond the input, whose `loaded` is the edges after the interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChainCell {
+    /// The edges of the base.
+    pub base: u64,
+    /// Of the selection of the edges to delete.
+    pub seed: u64,
 }
 
 /// What is asked to run.
@@ -65,6 +79,22 @@ pub struct Supplied {
     /// Where to publish the record; a measuring run needs it. Neither the file nor the one of
     /// the same name ending in `.part` may exist.
     pub record: Option<String>,
+    /// The side file a memory scenario's samples go to, which must not exist.
+    pub series: Option<String>,
+    /// The proof of the prepared store that a fixture run's store is a copy of.
+    pub base_proof: Option<String>,
+    /// What copying that store took.
+    pub restore: Option<Restore>,
+    /// Whether the runner lifts the memory cap once the run has said it ended.
+    pub cap_lifted: bool,
+    /// Where what `verify` printed of the base store is; a run needs it.
+    pub base_check: Option<String>,
+    /// Where the compaction step after a run publishes its record, and keeps the engine's log of
+    /// the step. Neither file may exist.
+    pub compaction_record: Option<String>,
+    pub compaction_engine_log: Option<String>,
+    /// The hash `tag-copy.sh` printed of its change to the tag's sources, for a chain's record.
+    pub tag_patch_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -88,6 +118,8 @@ pub struct GoAhead {
     expected_minutes: u64,
     disk_bytes: u64,
     stop_conditions: Vec<String>,
+    #[serde(default)]
+    tag_patch_sha256: Option<String>,
 }
 
 /// A program on which the sync filter has been proven.
@@ -108,6 +140,8 @@ pub struct Authorised {
     pub(super) expected_minutes: u64,
     pub(super) disk_bytes: u64,
     pub(super) stop_conditions: Vec<String>,
+    /// The change to the tag's sources that was agreed, for a chain on the old arm.
+    pub(super) tag_patch_sha256: Option<String>,
     /// Installed for a run without disk waits.
     pub(super) filter: Filter,
 }
@@ -117,6 +151,26 @@ pub enum Mode {
     /// Takes no figure.
     Check,
     Measure(Authorised),
+}
+
+/// Why the terms of an agreement do not cover `repetition`, if they do not.
+pub fn terms_lack(
+    repetition: u32,
+    repetitions: u32,
+    expected_minutes: u64,
+    disk_bytes: u64,
+    stop_conditions: &[String],
+) -> Option<&'static str> {
+    let stops =
+        !stop_conditions.is_empty() && stop_conditions.iter().all(|text| !text.trim().is_empty());
+    [
+        (repetition < repetitions, "the repetition is not covered"),
+        (expected_minutes > 0, "no expected time"),
+        (disk_bytes > 0, "no disk"),
+        (stops, "no stop conditions"),
+    ]
+    .into_iter()
+    .find_map(|(holds, reason)| (!holds).then_some(reason))
 }
 
 /// The go-ahead, if it covers the run. It needs nothing of the host, so it can be asked first.
@@ -134,25 +188,23 @@ pub fn covered(go_ahead: &str, run: &Run, arm: &str) -> Result<GoAhead, String> 
             "no listed cell is equal to the run's",
         ),
         (
-            run.repetition < go.repetitions,
-            "the repetition is not covered",
-        ),
-        (
             hash.is_some_and(|hash| is_sha256(hash) && *hash == run.binary_sha256),
             "the binary is not the one listed",
         ),
-        (go.expected_minutes > 0, "no expected time"),
-        (go.disk_bytes > 0, "no disk"),
-        (
-            !go.stop_conditions.is_empty()
-                && go
-                    .stop_conditions
-                    .iter()
-                    .all(|text| !text.trim().is_empty()),
-            "no stop conditions",
-        ),
     ];
-    if let Some((_, reason)) = rules.iter().find(|(holds, _)| !holds) {
+    let lacking = rules
+        .iter()
+        .find_map(|&(holds, reason)| (!holds).then_some(reason));
+    let lacking = lacking.or_else(|| {
+        terms_lack(
+            run.repetition,
+            go.repetitions,
+            go.expected_minutes,
+            go.disk_bytes,
+            &go.stop_conditions,
+        )
+    });
+    if let Some(reason) = lacking {
         return Err(format!("the go-ahead does not cover the run: {reason}"));
     }
     Ok(go)
@@ -190,13 +242,15 @@ pub fn authorise(
         expected_minutes: go.expected_minutes,
         disk_bytes: go.disk_bytes,
         stop_conditions: go.stop_conditions,
+        tag_patch_sha256: go.tag_patch_sha256,
         filter: filter.clone(),
     })
 }
 
 /// Whether the sync filter binds this process. `status` is what reading `/proc/self/status` gave.
-/// A bound filter counts as ours only when the launcher's report says it installed one and the
-/// status counts the filters the report does. Not being able to tell is an error.
+/// A bound filter counts as ours only when the launcher's report says it installed one, the status
+/// counts the filters the report does, and the report's process is this one, so that the report of
+/// another process under as many filters does not serve. Not being able to tell is an error.
 pub fn filter_state(
     launcher: Option<&Launcher>,
     status: io::Result<String>,
@@ -227,16 +281,23 @@ pub fn filter_state(
     }
     let report = read(&launcher.report)
         .map_err(|error| format!("no launcher report: {}: {error}", launcher.report))?;
-    let counts: Option<(u64, u64)> = report
-        .strip_prefix("syncfilter 1 seccomp_filters ")
-        .and_then(|rest| rest.strip_suffix('\n')?.split_once(' '))
-        .and_then(|(before, after)| Some((before.parse().ok()?, after.parse().ok()?)));
-    let installed = counts.filter(|&(before, after)| before.checked_add(1) == Some(after));
-    let Some((_, after)) = installed else {
+    let told: Option<(u64, u64, u32)> = report
+        .strip_prefix("syncfilter 2 seccomp_filters ")
+        .and_then(|rest| {
+            let (counts, pid) = rest.strip_suffix('\n')?.split_once(" pid ")?;
+            let (before, after) = counts.split_once(' ')?;
+            Some((before.parse().ok()?, after.parse().ok()?, pid.parse().ok()?))
+        });
+    let installed = told.filter(|&(before, after, _)| before.checked_add(1) == Some(after));
+    let Some((_, after, pid)) = installed else {
         return Err("the launcher's report does not say it installed the filter".into());
     };
     if mode != "2" || field("Seccomp_filters:") != Some(&after.to_string()) {
         return Err("the launcher's report is not of this process's filter".into());
+    }
+    // The launcher runs the program in its own place, so the two have one process id.
+    if field("Tgid:") != Some(&pid.to_string()) {
+        return Err("the launcher's report is of another process".into());
     }
     Ok(Filter {
         installed: true,
@@ -258,8 +319,9 @@ mod tests {
                 warm: true,
                 disk_waits: true,
                 settings: Requested::defaults(1 << 25),
-                input: crate::paired::drive::tests::input(),
+                input: crate::paired::drive::tests::input().into(),
                 phases: Vec::new(),
+                chain: None,
             },
             repetition: 1,
             runs: 1,
@@ -320,8 +382,8 @@ mod tests {
             |run: &mut Run| run.cell.settings.total_ceiling_bytes += 1,
             |run: &mut Run| run.cell.settings.write_buffer_percent += 1,
             |run: &mut Run| run.cell.settings.log_flush_trigger_bytes += 1,
-            |run: &mut Run| run.cell.input.edges += 1,
-            |run: &mut Run| run.cell.input.loaded += 1,
+            |run: &mut Run| run.cell.input.stream_mut().edges += 1,
+            |run: &mut Run| run.cell.input.stream_mut().loaded += 1,
             |run: &mut Run| {
                 run.cell.phases.push(Phase::Apply {
                     write_path: crate::paired::drive::WritePath::Ingest,
@@ -383,13 +445,14 @@ mod tests {
             sha256: hash.repeat(64),
         };
         let state = |named: Option<&Launcher>, mode: &str, count: &str, report: &str| {
-            let status = Ok(format!("Seccomp:\t{mode}\nSeccomp_filters:\t{count}\n"));
+            let status = format!("Tgid:\t100\nSeccomp:\t{mode}\nSeccomp_filters:\t{count}\n");
+            let status = Ok(status);
             filter_state(named, status, &|path| match path {
                 "report" => Ok(report.into()),
                 _ => Err(io::ErrorKind::NotFound.into()),
             })
         };
-        let good = "syncfilter 1 seccomp_filters 1 2\n";
+        let good = "syncfilter 2 seccomp_filters 1 2 pid 100\n";
         let ours = launcher("1");
         assert_eq!(state(Some(&ours), "2", "2", good), Ok(filter(true)));
         assert_eq!(state(None, "0", "0", ""), Ok(filter(false)));
@@ -398,9 +461,11 @@ mod tests {
             ("0", "0", good),
             ("1", "2", good),
             ("2", "3", good),
-            ("2", "2", "syncfilter 1 seccomp_filters 2 2\n"),
+            ("2", "2", "syncfilter 2 seccomp_filters 2 2 pid 100\n"),
+            ("2", "2", "syncfilter 1 seccomp_filters 1 2\n"),
             ("2", "2", "syncfilter 2 seccomp_filters 1 2\n"),
-            ("2", "2", "syncfilter 1 seccomp_filters 1 2"),
+            ("2", "2", "syncfilter 2 seccomp_filters 1 2 pid 100"),
+            ("2", "2", "syncfilter 2 seccomp_filters 1 2 pid \n"),
             ("2", "2", ""),
         ] {
             assert!(
@@ -408,6 +473,14 @@ mod tests {
                 "{mode} {count} {report:?}"
             );
         }
+        // All as it should be, but for the process.
+        for pid in ["99", "1000"] {
+            let report = format!("syncfilter 2 seccomp_filters 1 2 pid {pid}\n");
+            let refused = state(Some(&ours), "2", "2", &report).unwrap_err();
+            assert!(refused.contains("another process"), "{refused}");
+        }
+        let unnamed = Ok("Seccomp:\t2\nSeccomp_filters:\t2\n".into());
+        assert!(filter_state(Some(&ours), unnamed, &|_| Ok(good.into())).is_err());
         // A filter nobody reported, and a mode that cannot be told.
         for mode in ["1", "2", "9"] {
             assert!(state(None, mode, "1", "").is_err(), "{mode}");

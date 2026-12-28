@@ -146,10 +146,11 @@ database server on `127.0.0.1:8080`, for requests of its own page only. That che
 test tooling: a local program can forge the headers it reads, and it does not protect the database
 server's own port.
 
-The database server refuses a request that has an `Origin`, one addressed to a name other than
-`localhost` or an IP address, and a write that is not `application/json`, so a web page cannot use it
-through a browser. It has no authentication: anything else that can reach its port can read and
-change the database.
+The database server has no authentication. It refuses a request with an `Origin` header or one not
+addressed to an IP address or `localhost`, and over HTTP a method other than `GET` or `HEAD` without
+`Content-Type: application/json` ([request headers](../spec/wire-format.md#request-headers)), so a web
+page cannot change anything or read an answer. Any program that can connect can. Do not run it with
+data you cannot lose.
 
 ## Gate
 

@@ -5,6 +5,7 @@ use std::fmt;
 use std::path::Path;
 
 use grax::{BackupLimits, BackupReport, CancellationToken, Database};
+use grax_core::ErrorCode;
 use grax_storage::StorageError;
 
 use crate::operator::{OperationOutcome, Unstarted};
@@ -87,6 +88,15 @@ impl From<Unstarted> for BackupError {
     }
 }
 
+/// The code of the error a backup ended with, if it ended with one of storage's.
+pub(crate) fn code(backed: &Result<BackupReport, BackupError>) -> Option<ErrorCode> {
+    match backed {
+        Err(BackupError::LimitReached) => Some(StorageError::DeadlineExceeded.code()),
+        Err(BackupError::Failed(error)) => Some(error.code()),
+        _ => None,
+    }
+}
+
 /// Whether `label` names one new entry of the backup root, and nothing else. A leading dot is
 /// refused, so that no label is `.`, `..` or the name of one of storage's staging directories.
 pub(crate) fn valid_label(label: &str) -> bool {
@@ -102,6 +112,7 @@ pub(crate) fn valid_label(label: &str) -> bool {
 pub(crate) fn run(
     database: &Database,
     destination: &Path,
+    limits: BackupLimits,
     stop: &CancellationToken,
 ) -> (Result<BackupReport, BackupError>, OperationOutcome) {
     // Storage refuses such a destination too, but without a type to tell it by. A link is
@@ -112,7 +123,7 @@ pub(crate) fn run(
             OperationOutcome::Refused,
         );
     }
-    match database.backup_with_cancel(destination, BackupLimits::default(), stop) {
+    match database.backup_with_cancel(destination, limits, stop) {
         Ok(report) => (Ok(report), OperationOutcome::Completed),
         Err(grax::Error::Storage(StorageError::Cancelled)) => {
             (Err(BackupError::Cancelled), OperationOutcome::Stopped)

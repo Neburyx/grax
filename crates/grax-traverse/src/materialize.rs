@@ -53,7 +53,8 @@ impl<'t, P: ProfileSink + 't, R: QueryReadProduct> MaterializeResults<'t, P, R> 
     pub fn into_batch(mut self, ctx: &ExecCtx<'_, P>) -> Result<RowBatch, TraverseError> {
         let mut reservation = ctx.governor.try_reserve(MemoryOwner::OutputChannel, 0)?;
         let mut rows = Vec::new();
-        self.fill(ctx, &mut reservation, &mut rows, usize::MAX)?;
+        self.fill(ctx, &mut reservation, &mut rows, usize::MAX)
+            .map_err(|error| ctx.settle(error))?;
         Ok(RowBatch::from_reserved_rows(rows, reservation))
     }
 
@@ -69,7 +70,9 @@ impl<'t, P: ProfileSink + 't, R: QueryReadProduct> MaterializeResults<'t, P, R> 
         loop {
             let mut reservation = ctx.governor.try_reserve(MemoryOwner::OutputChannel, 0)?;
             let mut rows = Vec::new();
-            let ended = self.fill(ctx, &mut reservation, &mut rows, batch_rows.get())?;
+            let ended = self
+                .fill(ctx, &mut reservation, &mut rows, batch_rows.get())
+                .map_err(|error| ctx.settle(error))?;
             if !rows.is_empty() {
                 on_batch(RowBatch::from_reserved_rows(rows, reservation));
             }

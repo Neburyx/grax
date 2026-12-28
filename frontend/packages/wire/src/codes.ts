@@ -15,7 +15,7 @@ const PUBLIC = [
   ['WRITE_TOO_LARGE', 'The write exceeds the configured transaction limits.'],
   ['ARITHMETIC_OVERFLOW', 'Checked arithmetic overflowed.'],
   ['CAPACITY_ERROR', 'A persistent identifier or counter reached capacity.'],
-  ['CANCELLED', 'The operation was cancelled before commit.'],
+  ['CANCELLED', 'The operation was cancelled before it took effect.'],
   ['DEADLINE_EXCEEDED', 'The operation deadline expired before commit.'],
   ['BUSY', 'The database is busy; try again later.'],
   ['DATABASE_BUSY', 'The database is already open by another owner.'],

@@ -103,7 +103,7 @@ pub fn scan(root: &Path) -> Result<Scan, Violation> {
     files.sort();
 
     // The proof wants one possible parent, and a crate with a binary beside its library has two
-    // roots. A `main.rs` that declares no module is the parent of none.
+    // roots. A `main.rs` that declares no module kept in a file is the parent of none.
     let mut read = |path: &RepoPath| match fs::read_to_string(root.join(path.as_str())) {
         Ok(text) if path.as_str().ends_with("/src/main.rs") && declares_nothing(&text) => Ok(None),
         Ok(text) => Ok(Some(text)),
@@ -126,12 +126,16 @@ pub fn scan(root: &Path) -> Result<Scan, Violation> {
     Ok(scan)
 }
 
-/// Whether a file holds no module declaration, at any depth, and no macro that could write one.
+/// Whether a file declares no module kept in another file, at any depth, and holds no macro that
+/// could write such a declaration. An inline module is read into.
 fn declares_nothing(text: &str) -> bool {
     struct Declarations(bool);
     impl<'ast> Visit<'ast> for Declarations {
-        fn visit_item_mod(&mut self, _: &'ast syn::ItemMod) {
-            self.0 = true;
+        fn visit_item_mod(&mut self, module: &'ast syn::ItemMod) {
+            match module.content {
+                None => self.0 = true,
+                Some(_) => visit::visit_item_mod(self, module),
+            }
         }
 
         fn visit_item_macro(&mut self, _: &'ast syn::ItemMacro) {
@@ -522,7 +526,8 @@ mod tests {
         assert_eq!(
             others,
             [
-                "grax-bounded-log-writer",
+                "grax-bulk-verify",
+                "grax-import-worker",
                 "grax-index-scheduler",
                 "grax-log-closer",
                 "grax-log-writer",
@@ -531,12 +536,13 @@ mod tests {
                 "grax-readiness",
                 "grax-readiness-probe",
                 "grax-signals",
+                "grax-test-holds",
                 "grax-watchdog",
             ]
         );
 
         // The REPL is exempt from the scan above, and every thread it starts but the address
-        // lookup runs or renders a statement.
+        // lookup and the admin deadline runs or renders a statement.
         let mut files = Vec::new();
         sources(&root, "crates/grax-cli/src", &mut files).expect("the sources are listed");
         let mut cli = Scan::default();
@@ -555,7 +561,7 @@ mod tests {
             .collect();
         assert!(unnamed.is_empty(), "{unnamed:?}");
         let unsized_names: Vec<_> = cli.unsized_names.iter().map(String::as_str).collect();
-        assert_eq!(unsized_names, ["grax-resolve"]);
+        assert_eq!(unsized_names, ["grax-admin-deadline", "grax-resolve"]);
         assert!(cli.sized.contains("grax-main") && cli.sized.contains("grax-statement"));
     }
 
@@ -589,8 +595,9 @@ mod tests {
         assert_eq!(
             names,
             [
-                "grax-bounded-log-writer",
+                "grax-bulk-verify",
                 "grax-host-worker",
+                "grax-import-worker",
                 "grax-index-scheduler",
                 "grax-log-closer",
                 "grax-log-writer",
@@ -601,6 +608,7 @@ mod tests {
                 "grax-readiness-probe",
                 "grax-signals",
                 "grax-stream-producer",
+                "grax-test-holds",
                 "grax-watchdog",
                 "grax-writer",
             ]
@@ -717,6 +725,15 @@ mod tests {
             ("deep/src/lib.rs", "#[cfg(test)] mod shared;"),
             ("deep/src/main.rs", "fn main() { mod inner {} }"),
             ("deep/src/shared.rs", spawns),
+            ("filed/src/lib.rs", "#[cfg(test)] mod shared;"),
+            ("filed/src/main.rs", "fn main() {} mod inner { mod other; }"),
+            ("filed/src/shared.rs", spawns),
+            ("written/src/lib.rs", "#[cfg(test)] mod shared;"),
+            (
+                "written/src/main.rs",
+                "fn main() {} mod inner { declare!(); }",
+            ),
+            ("written/src/shared.rs", spawns),
         ] {
             let path = root.join("crates").join(path);
             fs::create_dir_all(path.parent().expect("a parent")).expect("directories");
@@ -740,7 +757,8 @@ mod tests {
                 "crates/added/src/deep/undeclared.rs",
                 "crates/added/src/shipped.rs",
                 "crates/both/src/shared.rs",
-                "crates/deep/src/shared.rs",
+                "crates/filed/src/shared.rs",
+                "crates/written/src/shared.rs",
             ]
         );
         assert_eq!(missing.expect_err("refused").path, "grax-cli");

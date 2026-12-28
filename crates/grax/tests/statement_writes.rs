@@ -233,7 +233,7 @@ fn a_statement_that_fails_after_a_write_stores_nothing() {
     for mode in MODES {
         let (_, seeded) = run_on_fresh(mode, &[SEED], "MATCH (n:P) RETURN n");
         for statement in [
-            "MATCH (a:P) SET a.x = 1 WITH a UNWIND a.n AS u RETURN u",
+            "MATCH (a:P) SET a.x = 1 WITH a UNWIND 'x' - a.n AS u RETURN u",
             "MATCH (a:P) SET a.x = 1 RETURN a LIMIT -1",
             // Refused while the statement is compiled, after its write clause.
             "MATCH (a:P) SET a.x = 1 WITH a MATCH (a)-[r:R*1..2 {n: 1}]->(b) RETURN b",

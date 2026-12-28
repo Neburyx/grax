@@ -9,7 +9,8 @@ mod phase5_config {
     use std::time::Duration;
 
     use grax::{DatabaseCapacity, Error, ErrorCode};
-    use grax_server::ServerConfig;
+    use grax_core::MemoryOwner;
+    use grax_server::{ExecutionService, ServerConfig};
     use grax_testkit::{
         OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
     };
@@ -457,6 +458,31 @@ mod phase5_config {
         db.close().unwrap();
     }
 
+    #[test]
+    fn a_default_database_funds_31_reads_at_once_and_a_started_service_reserves_no_log_memory() {
+        let cleanup = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("read-concurrency-funds").unwrap(),
+        );
+        let db = OwnedTemporaryDatabase::create(&cleanup, |path| grax::Database::create(path))
+            .expect("create default database");
+        let reads = |max_read_concurrency| ServerConfig {
+            max_read_concurrency,
+            ..ServerConfig::default()
+        };
+        let refused = ExecutionService::start(db.handle().clone(), reads(32));
+        assert!(
+            matches!(refused, Err(Error::InvalidServerConfig(_))),
+            "32 reads are funded"
+        );
+
+        let service = ExecutionService::start(db.handle().clone(), reads(31)).expect("31 reads");
+
+        let governor = db.handle().governor();
+        assert_eq!(governor.in_use_by(MemoryOwner::Logging), 0);
+        drop(service);
+        db.close().unwrap();
+    }
+
     // ---------------------------------------------------------------------------------------------
     // Slice 10a — intrinsic runtime bounds (checked BEFORE any capacity-dependent check)
     // ---------------------------------------------------------------------------------------------
@@ -583,6 +609,46 @@ mod phase5_config {
         match cfg.validate(&c) {
             Err(Error::InvalidServerConfig(msg)) => assert_eq!(msg, ZERO_INFLIGHT_REASON),
             other => panic!("expected the zero-inflight InvalidServerConfig, got {other:?}"),
+        }
+        assert_eq!(
+            cfg.validate(&c).unwrap_err().code(),
+            ErrorCode::InvalidConfiguration
+        );
+    }
+
+    #[test]
+    fn zero_max_batch_bytes_is_rejected() {
+        // No row fits in zero bytes, so every read would be refused as too large.
+        let cfg = ServerConfig {
+            max_batch_bytes: 0,
+            ..ServerConfig::default()
+        };
+        let c = cap(1024 * MIB, 256 * MIB, MIB, 128);
+        match cfg.validate(&c) {
+            Err(Error::InvalidServerConfig(msg)) => {
+                assert_eq!(msg, "max_batch_bytes must be greater than zero")
+            }
+            other => panic!("expected the zero-batch-bytes InvalidServerConfig, got {other:?}"),
+        }
+        assert_eq!(
+            cfg.validate(&c).unwrap_err().code(),
+            ErrorCode::InvalidConfiguration
+        );
+    }
+
+    #[test]
+    fn zero_slow_client_timeout_is_rejected() {
+        // Zero would cancel a read the first time its row channel is full, however fast the client.
+        let cfg = ServerConfig {
+            slow_client_timeout: Duration::ZERO,
+            ..ServerConfig::default()
+        };
+        let c = cap(1024 * MIB, 256 * MIB, MIB, 128);
+        match cfg.validate(&c) {
+            Err(Error::InvalidServerConfig(msg)) => {
+                assert_eq!(msg, "slow_client_timeout must be greater than zero")
+            }
+            other => panic!("expected the zero-slow-client-timeout refusal, got {other:?}"),
         }
         assert_eq!(
             cfg.validate(&c).unwrap_err().code(),

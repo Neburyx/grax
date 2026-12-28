@@ -795,8 +795,8 @@ impl<'t> Parser<'t> {
     /// position, and on every later iteration it is immediately after the previous segment's
     /// `WITH` — together, ADR-082's exact two reserved `UNWIND` positions, with no separate
     /// position-tracking state needed. `source` is parsed with the ordinary expression parser;
-    /// whether it is one of ADR-083's admitted shapes is a bind-time question this story does not
-    /// answer.
+    /// the binder refuses an aggregate in it; the parser does not
+    /// look.
     fn parse_segment_opening_unwind(&mut self) -> Result<Option<UnwindClause>, ParseError> {
         if !matches!(self.peek(), TokenKind::Unwind) {
             return Ok(None);

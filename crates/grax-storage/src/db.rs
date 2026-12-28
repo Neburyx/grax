@@ -19,11 +19,12 @@ use crate::kv::identity::{
 #[cfg(any(test, feature = "fault-injection"))]
 use crate::kv::lifecycle::MaintenanceOutcome;
 use crate::kv::lifecycle::{
-    database_physical_bytes, DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind,
+    database_physical_bytes, flush_parent, DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind,
     MeasurementAvailability, SelectedDatabaseLifecycle,
 };
 #[cfg(any(test, feature = "fault-injection"))]
 use crate::kv::owner::TableSettingsForTest;
+use crate::kv::owner::{AscendingReads, SharedIterator};
 use crate::kv::owner::{
     DatabaseOwner, InitializationSession, OpenObservation, SelectedDatabaseOwner,
     SelectedInitializationSession, SelectedSnapshot, StoreOptions,
@@ -36,6 +37,7 @@ use crate::kv::traversal::{
 use crate::kv::write::{CommitError, SelectedWriteSession, WriteSession};
 mod maintenance;
 
+use crate::bulk::BulkCounters;
 use crate::lock::{DatabaseAdmission, PathLock};
 #[cfg(any(test, feature = "fault-injection"))]
 use crate::maintenance::MaintenanceLimits;
@@ -58,7 +60,7 @@ use grax_core::{
     ActiveServiceClaim, CancellationToken, DatabaseId, Deadline, EdgeId, EdgeSnapshot, LabelId,
     MemoryGovernor, MemoryOwner, NodeId, NodeSnapshot, PropKeyId, RelTypeId, Reservation, Value,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 #[cfg(any(test, feature = "fault-injection"))]
 use std::sync::atomic::AtomicUsize;
@@ -349,21 +351,31 @@ pub struct CommitEffects {
 
 /// Consumes post-commit effects (`grax-storage` calls this once per successful `commit()`, while
 /// the `WriteGate` permit is still held).
+///
+/// No method may call into the database: the lane is held around each. A write, a compaction or a
+/// backup begun on the calling thread is refused, without waiting; a compaction begun while a
+/// compaction runs is refused as already running, and a sealed database answers a compaction or a
+/// backup as cancelled. What a method hands to another thread is not detected and waits for the
+/// lane, so the method must not wait for it. Nor may a method join or drop an index scheduler:
+/// the worker may be the calling thread, or waiting for the call to return.
 pub trait EffectsSink: Send + Sync {
+    /// Called after the commit is durable, on the committing thread. A write it begins is refused
+    /// with [`StorageError::InvalidArgument`] and changes nothing about that commit.
     fn consume(&self, effects: CommitEffects);
 
     /// Called by a compaction run on its own thread once it holds the write lane, so no
     /// [`consume`](Self::consume) runs until [`resume`](Self::resume). It must not fail, panic or
-    /// call into the database: a write would wait for the lane the run holds. No bound of the run
-    /// and no token of its caller covers it, so a sink with a worker of its own bounds its own
-    /// wait. The default does nothing.
+    /// call into the database (see the trait). No bound of the run and no token of its caller
+    /// covers this call, so a sink with a worker of its own bounds its own wait.
+    /// The default does nothing.
     fn quiesce(&self) {}
 
     /// Ends a [`quiesce`](Self::quiesce), on every way out of the run, a panic included. The run
-    /// still holds the write lane, so this must not call into the database either. It must not
-    /// fail or panic. If `quiesce` panics, no `resume` follows. A panic from `resume` reaches the
-    /// run's caller, with the lane, the scheduler pause and the claim still let go, unless the run
-    /// was already panicking, which aborts the process. The default does nothing.
+    /// still holds the write lane, so this must not call into the database either (see the
+    /// trait). It must not fail or panic. If `quiesce` panics, no `resume` follows. A panic from
+    /// `resume` reaches the run's caller, with the lane, the scheduler pause and the claim still
+    /// let go, unless the run was already panicking, which aborts the process. The default does
+    /// nothing.
     fn resume(&self) {}
 }
 
@@ -541,7 +553,7 @@ impl Default for MemoryConfig {
     }
 }
 
-fn store_options(
+pub(crate) fn store_options(
     memory: &MemoryConfig,
     recovery: &RecoveryConfig,
 ) -> Result<StoreOptions, StorageError> {
@@ -689,6 +701,25 @@ impl SegmentGate {
     }
 }
 
+/// **Test seam**: the in-segment barrier alone. It holds nothing of the database, so whoever keeps
+/// it does not keep the database from closing.
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
+pub struct SegmentGateForTest(Arc<SegmentGate>);
+
+#[cfg(any(test, feature = "fault-injection"))]
+impl SegmentGateForTest {
+    /// How many segments have blocked at the barrier.
+    pub fn arrivals(&self) -> u64 {
+        self.0.arrivals()
+    }
+
+    /// Disarm it and wake the blocked segment.
+    pub fn release(&self) {
+        self.0.release();
+    }
+}
+
 #[cfg(any(test, feature = "fault-injection"))]
 type GapHook = Box<dyn FnOnce(&Database) + Send>;
 
@@ -789,7 +820,7 @@ struct DatabaseInner {
     post_commit_wakes: AtomicU64,
     /// In-segment barrier for deterministic cross-crate tests (always present; `_for_test` naming
     /// signals test-only use). Unused in production paths.
-    seg_gate: SegmentGate,
+    seg_gate: Arc<SegmentGate>,
     /// Test seam: a barrier between the scheduler's discovery batches, which holds no write lane.
     #[cfg(any(test, feature = "fault-injection"))]
     batch_gate: SegmentGate,
@@ -878,7 +909,8 @@ pub type StoreRows = Vec<(&'static str, Vec<(Vec<u8>, Vec<u8>)>)>;
 impl Database {
     /// Create a new database, generating and persisting a fresh lineage UUID. It refuses a target
     /// that already exists, whatever its kind, with a typed refusal: it never replaces, truncates,
-    /// re-keys or adopts one.
+    /// re-keys or adopts one. If the folder that holds the new store cannot be flushed, the create
+    /// returns that error and leaves the store it made in place.
     pub fn create(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         Self::create_with_limits(path, WriteLimits::default())
     }
@@ -970,6 +1002,8 @@ impl Database {
         initialize_fresh_database(&owner, uuid)?;
         after_initialization(&owner)?;
         let path = admission.target().lock_identity().to_path_buf();
+        // The engine flushes the store's own directory, not the entry that names it.
+        flush_parent(&path)?;
         let path_lock = admission.into_path_lock();
 
         Ok(Self::assemble(
@@ -1871,7 +1905,7 @@ impl Database {
                 scheduler_gate: SchedulerGate::default(),
                 serving_claim: ActiveServiceClaim::new(),
                 post_commit_wakes: AtomicU64::new(0),
-                seg_gate: SegmentGate::new(),
+                seg_gate: Arc::new(SegmentGate::new()),
                 #[cfg(any(test, feature = "fault-injection"))]
                 batch_gate: SegmentGate::new(),
                 #[cfg(any(test, feature = "fault-injection"))]
@@ -1906,6 +1940,12 @@ impl Database {
     /// How many segments have blocked on the armed test barrier (observability for the unit tests).
     pub fn segment_gate_arrivals_for_test(&self) -> u64 {
         self.core.seg_gate.arrivals()
+    }
+
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn segment_gate_for_test(&self) -> SegmentGateForTest {
+        SegmentGateForTest(Arc::clone(&self.core.seg_gate))
     }
 
     /// How many discovery attempts the scheduler has made so far, whether the batch was collected or
@@ -2446,7 +2486,7 @@ impl Database {
             governor: &self.core.governor,
             limits: self.core.limits,
             effects_sink: self.core.effects_sink.as_ref(),
-            overlay: std::cell::RefCell::new(Vec::new()),
+            overlay: Default::default(),
             mutation_count: std::cell::Cell::new(0),
             byte_count: std::cell::Cell::new(0),
             poisoned: std::cell::RefCell::new(None),
@@ -2580,15 +2620,19 @@ impl Database {
         label: &str,
         prop: &str,
     ) -> Result<IndexRegistration, StorageError> {
-        let w = self.begin_write()?;
-        let registration = w.create_index_named_impl(label, prop)?;
-        // `registration` is captured from the write view above but is NOT visible to any caller until
-        // `commit()` returns `Ok`: a failed commit propagates via `?` here and drops it unread, so no
-        // job id or record ever escapes a non-durable transaction. The scheduler wake that
-        // `apply_create_index` flagged fires from inside `commit()` at the commit boundary — never
-        // here, and never before durable commit.
-        w.commit()?;
-        Ok(registration)
+        IndexStatement(self.begin_write()?).create(label, prop)
+    }
+
+    /// Takes the write lane for one `CREATE INDEX` or `DROP INDEX` that `cancel` or `deadline` can
+    /// refuse, both while it waits and before it commits, as [`Database::begin_write_controlled`]
+    /// does. The statement is planned through [`IndexStatement::view`] and then committed by it.
+    pub fn begin_index_statement(
+        &self,
+        cancel: &CancellationToken,
+        deadline: Option<Deadline>,
+    ) -> Result<IndexStatement<'_>, StorageError> {
+        self.begin_write_controlled(cancel, deadline)
+            .map(IndexStatement)
     }
 
     /// `DROP INDEX` on `(label, prop)` (P3 scope item 6, ADR-060): withdraws the logical mapping,
@@ -2648,12 +2692,7 @@ impl Database {
         label: &str,
         prop: &str,
     ) -> Result<IndexRegistration, StorageError> {
-        let w = self.begin_write()?;
-        let label_id = w.intern_label(label)?;
-        let prop_id = w.intern_propkey(prop)?;
-        let registration = w.drop_index_registered_impl(label_id, prop_id)?;
-        w.commit()?;
-        Ok(registration)
+        IndexStatement(self.begin_write()?).drop_index(label, prop)
     }
 
     /// Run one bounded segment of `job_id`'s backfill (`Create`) or cleanup (`Drop`) work (P3 scope
@@ -3481,10 +3520,12 @@ impl Database {
     /// longer raises a signal. A figure that could not be read is listed in `unverified`, never
     /// counted as clear. See [`crate::MemoryPressure`] for what the result does not show.
     pub fn memory_pressure(&self) -> Result<crate::MemoryPressure, StorageError> {
-        Ok(crate::pressure::classify(
-            &self.core.thresholds,
-            &self.memory_accounting()?,
-        ))
+        Ok(self.classify_pressure(&self.memory_accounting()?))
+    }
+
+    /// [`Database::memory_pressure`] of an accounting already read.
+    pub fn classify_pressure(&self, accounting: &crate::MemoryAccounting) -> crate::MemoryPressure {
+        crate::pressure::classify(&self.core.thresholds, accounting)
     }
 
     /// [`Database::memory_pressure`] with one engine property's answer replaced, as
@@ -3702,7 +3743,7 @@ impl Database {
     /// `ty = None` averages total edges over nodes; `Some(ty)` averages that type's edges. Reads
     /// both the node count and the edge/reltype count through **one** [`crate::SnapshotRead`] (not two
     /// independent fresh reads, which could straddle a concurrent commit and divide numbers that
-    /// never coexisted in any real snapshot) — see [`crate::StoreGraphStats::avg_degree`].
+    /// never coexisted in any real snapshot) — the rule [`crate::StoreGraphStats`] keeps too.
     pub fn avg_degree(&self, ty: Option<RelTypeId>) -> Result<f64, StorageError> {
         self.snapshot_read()?.avg_degree(ty)
     }
@@ -3788,6 +3829,29 @@ impl SnapshotLease {
     }
 }
 
+impl SnapshotLease {
+    /// A node record, through `run` when it can serve it.
+    pub(crate) fn inspect_ascending<T>(
+        &self,
+        run: &AscendingReads,
+        key: LogicalValue<'_>,
+        inspect: impl FnOnce(Option<&[u8]>) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        run.inspect(&self.snapshot, key, inspect)
+    }
+
+    /// The keys from `start` to `end` of `family`, for one source of an expansion.
+    pub(crate) fn traverse_shared(
+        &self,
+        share: &SharedIterator,
+        family: CfId,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<<Self as SnapshotTraversal>::Cursor, StorageError> {
+        self.snapshot.traverse_shared(share, family, start, end)
+    }
+}
+
 impl PointRead for SnapshotLease {
     type Guard = <SelectedSnapshot<Arc<SnapshotPin>> as PointRead>::Guard;
 
@@ -3797,6 +3861,10 @@ impl PointRead for SnapshotLease {
         key: LogicalValue<'_>,
     ) -> Result<Option<Self::Guard>, StorageError> {
         self.snapshot.point_get(family, key)
+    }
+
+    fn check_readable(&self) -> Result<(), StorageError> {
+        self.snapshot.check_readable()
     }
 
     fn inspect_point<T>(
@@ -3917,7 +3985,7 @@ impl crate::Storage for Database {
 
 // ---- meta / counter helpers ----------------------------------------------------------------
 
-fn codec_error(error: CodecError) -> StorageError {
+pub(crate) fn codec_error(error: CodecError) -> StorageError {
     StorageError::Codec(format!("{error:?}"))
 }
 
@@ -4143,7 +4211,7 @@ fn intern_neutral(
 /// Resolve the target of a create. A path that is itself a symlink the resolver cannot follow (a
 /// loop) is an existing target, so it gets the same typed refusal as one that resolves; any other
 /// resolution failure is reported unchanged.
-fn resolve_for_create(path: &Path) -> Result<DatabaseTarget, StorageError> {
+pub(crate) fn resolve_for_create(path: &Path) -> Result<DatabaseTarget, StorageError> {
     SelectedDatabaseLifecycle::resolve_target(path).map_err(
         |error| match std::fs::symlink_metadata(path) {
             Ok(metadata) if metadata.file_type().is_symlink() => refuse_unresolved_target(
@@ -4168,7 +4236,7 @@ fn initialize_fresh_database(
     for family in CfId::ALL {
         session.initialize_family(family)?;
     }
-    write_fresh_meta(&session, uuid)?;
+    write_fresh_meta(&session, uuid, 0, &BulkCounters::default())?;
     session.commit()
 }
 
@@ -4205,86 +4273,41 @@ fn validate_metadata_identity(
     }))
 }
 
-/// Write the fresh-database `meta` scalars (schema version, UUID, the selected engine's name, all
-/// counters at 0).
-fn write_fresh_meta(
+/// Write the `meta` scalars of a new database: schema version, UUID, the selected engine's name,
+/// `commit_seq` and the counters.
+pub(crate) fn write_fresh_meta(
     session: &impl InitializationSession,
     uuid: DatabaseId,
+    commit_seq: u64,
+    counters: &BulkCounters,
 ) -> Result<(), StorageError> {
-    session.logical_put(
-        CfId::Meta,
-        LogicalValue::Utf8(M_SCHEMA_VERSION),
-        LogicalValue::Bytes(&(SCHEMA_VERSION as u64).to_be_bytes()),
-    )?;
-    session.logical_put(
-        CfId::Meta,
-        LogicalValue::Utf8(M_UUID),
-        LogicalValue::Bytes(&uuid.0.to_be_bytes()),
-    )?;
-    session.logical_put(
-        CfId::Meta,
-        LogicalValue::Utf8(M_STORAGE_ENGINE),
-        LogicalValue::Bytes(
-            SelectedDatabaseLifecycle::ENGINE
-                .persisted_name()
-                .as_bytes(),
-        ),
-    )?;
-    session.logical_put(
-        CfId::Meta,
-        LogicalValue::Utf8(M_COMMIT_SEQ),
-        LogicalValue::Bytes(&0u64.to_be_bytes()),
-    )?;
-    session.logical_put(
-        CfId::Meta,
-        LogicalValue::Utf8(M_NEXT_NODE),
-        LogicalValue::Bytes(&0u64.to_be_bytes()),
-    )?;
-    session.logical_put(
-        CfId::Meta,
-        LogicalValue::Utf8(M_NEXT_EDGE),
-        LogicalValue::Bytes(&0u64.to_be_bytes()),
-    )?;
-    session.logical_put(
-        CfId::Meta,
-        LogicalValue::Utf8(M_NEXT_LABEL),
-        LogicalValue::Bytes(&0u64.to_be_bytes()),
-    )?;
-    session.logical_put(
-        CfId::Meta,
-        LogicalValue::Utf8(M_NEXT_RELTYPE),
-        LogicalValue::Bytes(&0u64.to_be_bytes()),
-    )?;
-    session.logical_put(
-        CfId::Meta,
-        LogicalValue::Utf8(M_NEXT_PROPKEY),
-        LogicalValue::Bytes(&0u64.to_be_bytes()),
-    )?;
-    session.logical_put(
-        CfId::Meta,
-        LogicalValue::Utf8(M_NEXT_INDEX),
-        LogicalValue::Bytes(&0u64.to_be_bytes()),
-    )?;
-    session.logical_put(
-        CfId::Meta,
-        LogicalValue::Utf8(M_NEXT_INDEX_JOB),
-        LogicalValue::Bytes(&0u64.to_be_bytes()),
-    )?;
-    session.logical_put(
-        CfId::Meta,
-        LogicalValue::Utf8(M_NODE_COUNT),
-        LogicalValue::Bytes(&0u64.to_be_bytes()),
-    )?;
-    session.logical_put(
-        CfId::Meta,
-        LogicalValue::Utf8(M_EDGE_COUNT),
-        LogicalValue::Bytes(&0u64.to_be_bytes()),
-    )?;
-    session.logical_put(
-        CfId::Meta,
-        LogicalValue::Utf8(M_EDGES_CREATED),
-        LogicalValue::Bytes(&0u64.to_be_bytes()),
-    )
+    let put = |name: &str, value: &[u8]| {
+        session.logical_put(
+            CfId::Meta,
+            LogicalValue::Utf8(name),
+            LogicalValue::Bytes(value),
+        )
+    };
+    put(M_SCHEMA_VERSION, &(SCHEMA_VERSION as u64).to_be_bytes())?;
+    put(M_UUID, &uuid.0.to_be_bytes())?;
+    let engine = SelectedDatabaseLifecycle::ENGINE.persisted_name();
+    put(M_STORAGE_ENGINE, engine.as_bytes())?;
+    for (name, value) in [
+        (M_COMMIT_SEQ, commit_seq),
+        (M_NEXT_NODE, counters.next_node),
+        (M_NEXT_EDGE, counters.next_edge),
+        (M_NEXT_LABEL, counters.next_label),
+        (M_NEXT_RELTYPE, counters.next_reltype),
+        (M_NEXT_PROPKEY, counters.next_propkey),
+        (M_NEXT_INDEX, counters.next_index),
+        (M_NEXT_INDEX_JOB, counters.next_index_job),
+        (M_NODE_COUNT, counters.node_count),
+        (M_EDGE_COUNT, counters.edge_count),
+        (M_EDGES_CREATED, counters.edges_created),
+    ] {
+        put(name, &value.to_be_bytes())?;
+    }
+    Ok(())
 }
 
 // ---- ownership ------------------------------------------------------------------------------
@@ -4297,7 +4320,7 @@ fn strip_nulls(mut props: PropMap) -> PropMap {
 }
 
 /// A random 128-bit lineage id from the OS CSPRNG (ADR-043 treats it as a collision-free identity).
-fn random_u128() -> Result<u128, StorageError> {
+pub(crate) fn random_u128() -> Result<u128, StorageError> {
     let mut buf = [0u8; 16];
     getrandom::getrandom(&mut buf).map_err(|e| StorageError::Io(format!("OS RNG: {e}")))?;
     Ok(u128::from_be_bytes(buf))
@@ -4620,9 +4643,9 @@ impl EdgeCounterAccumulator {
 /// per-edge, checking `current_txn_local_value.checked_add(1)` -- the value this transaction's own
 /// mutation batch currently reads back, which may already reflect this same transaction's own
 /// earlier uncommitted writes, not necessarily the durably-committed value. `Batch::create_edge`
-/// instead coalesces them into `counters` (an [`EdgeCounterAccumulator`]) with **three** distinct
+/// instead coalesces them into `counters` (an `EdgeCounterAccumulator`) with **three** distinct
 /// failure sites, not one, only the last of which is deferred: (1)
-/// [`EdgeCounterAccumulator::charge_new_key`]'s governor `try_grow`/`try_reserve` can refuse
+/// `EdgeCounterAccumulator::charge_new_key`'s governor `try_grow`/`try_reserve` can refuse
 /// immediately, per edge, on the first touch of a new key; (2)
 /// `EdgeCounterAccumulator::bump_degree`/`bump_reltype_count` check
 /// `in_memory_delta.checked_add(1)` immediately, per edge, inside this same `create_edge` call.
@@ -4745,7 +4768,80 @@ impl Batch<'_, '_> {
     }
 }
 
+/// Leaves gaps in the edge ids, so that a test can rebuild the survivors of deletions under the
+/// ids they had. In no default or product build.
+#[cfg(feature = "edge-id-skip")]
+mod edge_id_skip {
+    use super::*;
+
+    /// Moves the next edge id forward to `next`, so that no later edge gets a lower one.
+    fn batch_skip(tables: &mut impl MutationBatch, next: u64) -> Result<WriteCost, StorageError> {
+        if next < batch_read_u64(tables, CfId::Meta, LogicalValue::Utf8(M_NEXT_EDGE))? {
+            return Err(StorageError::InvalidArgument {
+                reason: "the next edge id only moves forward",
+            });
+        }
+        tables.blind_put(
+            CfId::Meta,
+            LogicalValue::Utf8(M_NEXT_EDGE),
+            LogicalValue::Bytes(&next.to_be_bytes()),
+        )?;
+        let mut cost = WriteCost::default();
+        cost.add(1, 8);
+        Ok(cost)
+    }
+
+    impl WriteTxn<'_> {
+        pub fn skip_edge_ids_to(&self, next: u64) -> Result<(), StorageError> {
+            self.check_not_poisoned()?;
+            let cost = batch_skip(&mut self.batch_core()?, next)?;
+            self.charge(cost)
+        }
+    }
+
+    impl Batch<'_, '_> {
+        pub fn skip_edge_ids_to(&mut self, next: u64) -> Result<(), StorageError> {
+            self.txn.check_not_poisoned()?;
+            let cost = batch_skip(&mut self.tables, next)?;
+            self.txn.charge(cost)
+        }
+    }
+}
+
 // ---- explicit write transaction -----------------------------------------------------------
+
+/// The write lane held for one index statement: nothing else can be written through it, so the
+/// statement commits alone. Dropping it releases the lane and stores nothing.
+pub struct IndexStatement<'db>(WriteTxn<'db>);
+
+impl IndexStatement<'_> {
+    /// The store as the statement finds it.
+    pub fn view(&self) -> LocalRead<'_> {
+        self.0.local_read()
+    }
+
+    /// [`Database::create_index_named`], in this transaction, which it commits.
+    pub fn create(self, label: &str, prop: &str) -> Result<IndexRegistration, StorageError> {
+        let registration = self.0.create_index_named_impl(label, prop)?;
+        // Not visible to any caller until `commit()` returns `Ok`: a failed commit drops it unread.
+        // The scheduler wake fires from inside `commit()`, never before the durable commit.
+        self.0.commit()?;
+        Ok(registration)
+    }
+
+    /// [`Database::drop_index_named`], in this transaction, which it commits.
+    pub fn drop_index(self, label: &str, prop: &str) -> Result<IndexRegistration, StorageError> {
+        let label_id = self.0.intern_label(label)?;
+        let prop_id = self.0.intern_propkey(prop)?;
+        let registration = self.0.drop_index_registered_impl(label_id, prop_id)?;
+        self.0.commit()?;
+        Ok(registration)
+    }
+}
+
+/// The names a transaction interned, each with its id and its place in the order of first
+/// interning.
+type NameOverlay = HashMap<(DictKind, String), (u32, usize)>;
 
 /// An explicit multi-statement write transaction (ADR-065). Holds the `WriteGate` permit and the
 /// selected write session; reads via [`WriteTxn::local_read`] observe uncommitted same-txn writes.
@@ -4763,7 +4859,7 @@ pub struct WriteTxn<'db> {
     effects_sink: &'db dyn EffectsSink,
     /// Names/ids interned in this txn, merged into the shared cache only after a successful
     /// commit (ADR-041) — never mutated on rollback/abort.
-    overlay: std::cell::RefCell<Vec<(DictKind, String, u32)>>,
+    overlay: std::cell::RefCell<NameOverlay>,
     /// Cumulative logical mutation/byte counts, checked against `limits` on every mutating call.
     mutation_count: std::cell::Cell<u64>,
     byte_count: std::cell::Cell<u64>,
@@ -4856,6 +4952,7 @@ impl<'db> WriteTxn<'db> {
     /// already covers every poison reason, including the ones
     /// [`crate::read::LocalRead::check_ingest_policy`] specifically matches on) — dictionary
     /// interning already calls `check_not_poisoned`, so the only piece it was missing is this one.
+    /// The edge deletes are refused too: they would lower counters the batch has yet to write.
     fn check_ingest_active(&self) -> Result<(), StorageError> {
         if self.ingest_active.get() {
             return Err(StorageError::BulkIngestActive);
@@ -5076,6 +5173,22 @@ impl<'db> WriteTxn<'db> {
         StoreCatalog::from_local(self.dict, self.local_read())
     }
 
+    /// The id of `name` without a read of the store: from the shared cache, or from this
+    /// transaction's own earlier call.
+    fn known_id(&self, kind: DictKind, name: &str) -> Option<u32> {
+        self.dict.get_id(kind, name).or_else(|| {
+            let overlay = self.overlay.borrow();
+            overlay.get(&(kind, name.to_owned())).map(|&(id, _)| id)
+        })
+    }
+
+    /// Holds `name` for publication after the commit. Only for a name `known_id` does not know.
+    fn record_name(&self, kind: DictKind, name: &str, id: u32) {
+        let mut overlay = self.overlay.borrow_mut();
+        let at = overlay.len();
+        overlay.insert((kind, name.to_owned()), (id, at));
+    }
+
     /// Intern a label name, allocating a fresh `LabelId` if unseen (cache fast path; falls back to
     /// / writes the durable dictionary tables; recorded in the overlay for post-commit publish).
     /// A new interning is charged against the write caps like any other mutation (governs the
@@ -5083,7 +5196,7 @@ impl<'db> WriteTxn<'db> {
     pub fn intern_label(&self, name: &str) -> Result<LabelId, StorageError> {
         self.check_ingest_active()?;
         self.check_not_poisoned()?;
-        if let Some(id) = self.dict.get_id(DictKind::Label, name) {
+        if let Some(id) = self.known_id(DictKind::Label, name) {
             return Ok(LabelId(id));
         }
         let session = self.session.as_ref().expect("write txn already finished");
@@ -5091,16 +5204,14 @@ impl<'db> WriteTxn<'db> {
             intern_neutral(session, CfId::LabelFwd, CfId::LabelRev, M_NEXT_LABEL, name)
         })?;
         self.charge(cost)?;
-        self.overlay
-            .borrow_mut()
-            .push((DictKind::Label, name.to_string(), id));
+        self.record_name(DictKind::Label, name, id);
         Ok(LabelId(id))
     }
     /// Intern a relationship-type name (same contract as [`WriteTxn::intern_label`]).
     pub fn intern_reltype(&self, name: &str) -> Result<RelTypeId, StorageError> {
         self.check_ingest_active()?;
         self.check_not_poisoned()?;
-        if let Some(id) = self.dict.get_id(DictKind::RelType, name) {
+        if let Some(id) = self.known_id(DictKind::RelType, name) {
             return Ok(RelTypeId(id));
         }
         let session = self.session.as_ref().expect("write txn already finished");
@@ -5114,16 +5225,14 @@ impl<'db> WriteTxn<'db> {
             )
         })?;
         self.charge(cost)?;
-        self.overlay
-            .borrow_mut()
-            .push((DictKind::RelType, name.to_string(), id));
+        self.record_name(DictKind::RelType, name, id);
         Ok(RelTypeId(id))
     }
     /// Intern a property-key name (same contract as [`WriteTxn::intern_label`]).
     pub fn intern_propkey(&self, name: &str) -> Result<PropKeyId, StorageError> {
         self.check_ingest_active()?;
         self.check_not_poisoned()?;
-        if let Some(id) = self.dict.get_id(DictKind::PropKey, name) {
+        if let Some(id) = self.known_id(DictKind::PropKey, name) {
             return Ok(PropKeyId(id));
         }
         let session = self.session.as_ref().expect("write txn already finished");
@@ -5137,9 +5246,7 @@ impl<'db> WriteTxn<'db> {
             )
         })?;
         self.charge(cost)?;
-        self.overlay
-            .borrow_mut()
-            .push((DictKind::PropKey, name.to_string(), id));
+        self.record_name(DictKind::PropKey, name, id);
         Ok(PropKeyId(id))
     }
 
@@ -5178,6 +5285,7 @@ impl<'db> WriteTxn<'db> {
         Ok(id)
     }
     pub fn delete_edge(&self, edge: EdgeId) -> Result<(), StorageError> {
+        self.check_ingest_active()?;
         self.check_not_poisoned()?;
         let mut tables = self.batch_core()?;
         let endpoints = batch_read_edge_rec(&tables, edge)?.map(|r| (r.src, r.dst));
@@ -5206,6 +5314,7 @@ impl<'db> WriteTxn<'db> {
     /// (`MemoryOwner::DetachStaging`) so an oversized scan surfaces as a resource error rather than
     /// an unbounded `Vec` — durability.md §5.
     pub fn detach_delete(&self, node: NodeId) -> Result<(), StorageError> {
+        self.check_ingest_active()?;
         self.check_not_poisoned()?;
         let mut tables = self.batch()?;
         let cost = self.all_or_nothing(|| {
@@ -5585,15 +5694,24 @@ impl<'db> WriteTxn<'db> {
         // crate-only test fault seam is caught, the affected entry invalidated, and its budget rolled
         // back) — so a skipped or catchably-failed publish leaves the cache safely behind durable
         // state and can never suppress the wake below or deny the caller its committed result.
-        for (kind, name, id) in self.overlay.borrow().iter() {
-            self.dict.publish(*kind, name, *id);
+        // Promised: names publish in the order the transaction first interned them.
+        let overlay = self.overlay.borrow();
+        let mut names: Vec<_> = overlay.iter().collect();
+        names.sort_unstable_by_key(|(_, &(_, at))| at);
+        for ((kind, name), &(id, _)) in names {
+            self.dict.publish(*kind, name, id);
         }
         let accum = self.effects.borrow();
-        self.effects_sink.consume(CommitEffects {
-            commit_seq: seq,
-            topology_keys: accum.topology_keys.clone(),
-            label_ids: accum.label_ids.clone(),
-        });
+        {
+            // The permit is still held, so a write from the sink on this thread would never be
+            // granted.
+            let _barred = self.core.gate.bar_current_thread();
+            self.effects_sink.consume(CommitEffects {
+                commit_seq: seq,
+                topology_keys: accum.topology_keys.clone(),
+                label_ids: accum.label_ids.clone(),
+            });
+        }
         // Strictly after a successful commit (Slice 02): if this txn created index-scheduler work
         // (a CREATE/DROP INDEX registration or a Building->Failed transition), publish a post-commit
         // wake. This is the one authoritative DDL/mutation commit boundary, so every write path —
@@ -5713,6 +5831,27 @@ impl Drop for WriteTxn<'_> {
 
 // ---- coordinator apply functions (operate on an open write txn; no commit) -----------------
 
+/// The record a new node is stored as: labels sorted and without doubles, no null properties.
+pub(crate) fn node_record(labels: &[LabelId], props: PropMap) -> NodeRecord {
+    let mut labels = labels.to_vec();
+    labels.sort_unstable_by_key(|l| l.get());
+    labels.dedup_by_key(|l| l.get());
+    NodeRecord {
+        labels,
+        props: strip_nulls(props),
+    }
+}
+
+/// The record a new edge is stored as.
+pub(crate) fn edge_record(src: NodeId, dst: NodeId, ty: RelTypeId, props: PropMap) -> EdgeRecord {
+    EdgeRecord {
+        src,
+        dst,
+        ty,
+        props: strip_nulls(props),
+    }
+}
+
 /// The one shared implementation for node creation, consumed by both ordinary
 /// `WriteTxn::create_node` and bulk `Batch::create_node` (Phase R Slice 5 sub-slice 5b Story 1) —
 /// same operation order, same cost tally, same maintenance dispatch, over the neutral
@@ -5723,10 +5862,8 @@ fn batch_apply_create_node(
     labels: &[LabelId],
     props: PropMap,
 ) -> Result<(NodeId, WriteCost), StorageError> {
-    let mut labels = labels.to_vec();
-    labels.sort_unstable_by_key(|l| l.get());
-    labels.dedup_by_key(|l| l.get());
-    let props = strip_nulls(props);
+    let rec = node_record(labels, props);
+    let (labels, props) = (&rec.labels, &rec.props);
 
     // Before the id is allocated, so that a refused create stages nothing.
     let pairs: Vec<(u32, u32, &Value)> = labels
@@ -5749,10 +5886,6 @@ fn batch_apply_create_node(
     batch_counter_inc_meta(tables, M_NODE_COUNT)?;
     cost.add(1, 8);
 
-    let rec = NodeRecord {
-        labels: labels.clone(),
-        props: props.clone(),
-    };
     let encoded = encode(&rec)?;
     cost.add(1, 8 + encoded.len() as u64);
     tables.blind_put(
@@ -5761,7 +5894,7 @@ fn batch_apply_create_node(
         LogicalValue::Bytes(&encoded),
     )?;
 
-    for l in &labels {
+    for l in labels {
         let key = k_label(l.get(), node_id);
         tables.blind_put(
             CfId::LabelIndex,
@@ -5770,12 +5903,12 @@ fn batch_apply_create_node(
         )?;
         cost.add(1, 12);
     }
-    for l in &labels {
+    for l in labels {
         batch_stat_inc_u32(tables, CfId::StatLabelCount, l.get())?;
         cost.add(1, 12);
     }
-    for l in &labels {
-        for (k, v) in &props {
+    for l in labels {
+        for (k, v) in props {
             cost.merge(batch_maintain_prop_index_entry(
                 tables,
                 l.get(),
@@ -5872,13 +6005,7 @@ fn batch_apply_create_edge(
     // The id, the live-edge count and the created count, charged together.
     cost.add(1, 24);
 
-    let rec = EdgeRecord {
-        src,
-        dst,
-        ty,
-        props: strip_nulls(props),
-    };
-    let encoded = encode(&rec)?;
+    let encoded = encode(&edge_record(src, dst, ty, props))?;
     cost.add(1, 8 + encoded.len() as u64);
     tables.blind_put(
         CfId::Edges,
@@ -6481,6 +6608,28 @@ fn read_node_rec_neutral(
     Ok(Some(decode(bytes)?))
 }
 
+/// What an index build reads at `node`: the key of its `prop` value, nothing if it has none, or
+/// the message that fails the build. That message is short, to fit the room
+/// [`create_segment_reserve`] keeps, and holds no decoder text. A read that fails in the engine is
+/// returned as the store's error.
+fn node_index_key(
+    reader: &impl PointRead,
+    node: u64,
+    prop: PropKeyId,
+) -> Result<Result<Option<Vec<u8>>, String>, StorageError> {
+    let problem = match read_node_rec_neutral(reader, NodeId(node)) {
+        Ok(Some(record)) => match record.props.get(&prop).map(order_key::encode).transpose() {
+            Ok(key) => return Ok(Ok(key)),
+            Err(error) => error.to_string(),
+        },
+        Ok(None) => "record is missing".to_owned(),
+        // Only a row's own bytes make a `Codec`: the engine's statuses never become one.
+        Err(StorageError::Codec(_)) => "record is unreadable".to_owned(),
+        Err(error) => return Err(error),
+    };
+    Ok(Err(format!("node {node}: {problem}")))
+}
+
 /// The neutral inverse-composition of Pass 2's deletion helpers (Phase R Slice 5 sub-slice 5b
 /// Story 5): identical governed preflight (governor-reserved dedup scan, distinct-edge cap, early
 /// stop, self-loop dedup via `HashSet`) over `BorrowingTraversal` instead of raw selected-engine
@@ -6521,7 +6670,7 @@ fn batch_apply_detach_delete(
                 .map_err(|_| StorageError::Corrupt("out_adj key not 20 bytes".to_owned()))?;
             let (_, e) = split_out(key);
             if edge_ids.insert(e) {
-                reservation.try_grow(8)?;
+                charge_id_set(&mut reservation, &edge_ids)?;
             }
             if edge_ids.len() as u64 > max_detach_relationships {
                 break;
@@ -6537,7 +6686,7 @@ fn batch_apply_detach_delete(
                 .map_err(|_| StorageError::Corrupt("in_adj key not 20 bytes".to_owned()))?;
             let (_, e) = split_out(key);
             if edge_ids.insert(e) {
-                reservation.try_grow(8)?;
+                charge_id_set(&mut reservation, &edge_ids)?;
             }
             if edge_ids.len() as u64 > max_detach_relationships {
                 break;
@@ -6552,13 +6701,44 @@ fn batch_apply_detach_delete(
             ),
         });
     }
-    drop(reservation); // preflight buffer no longer needed once we proceed to mutate
     let mut cost = WriteCost::default();
     for e in edge_ids {
-        cost.merge(batch_apply_delete_edge(tables, EdgeId(e))?);
+        // A row named this id, so a relationship with no record is damage, not a missing target.
+        let deleted = batch_apply_delete_edge(tables, EdgeId(e)).map_err(|error| match error {
+            StorageError::MissingEdge(edge) => StorageError::Corrupt(format!(
+                "node {node}: a relationship row names relationship {edge}, which has no record"
+            )),
+            other => other,
+        })?;
+        cost.merge(deleted);
     }
-    cost.merge(batch_apply_delete_node(tables, node)?);
+    drop(reservation); // the loop consumed the set; its table is freed
+
+    // Every relationship the rows named is gone, so a row still there disagrees with the rest of
+    // the store: asking for a detach-delete, which the plain delete's refusal does, cannot help.
+    let deleted = batch_apply_delete_node(tables, node).map_err(|error| match error {
+        StorageError::NodeHasEdges(node) => StorageError::Corrupt(format!(
+            "node {node}: a relationship row is left after its relationships were deleted"
+        )),
+        other => other,
+    })?;
+    cost.merge(deleted);
     Ok(cost)
+}
+
+/// Grows `reservation` to the size of `ids`' table: a power of two of buckets, at most seven eighths
+/// of them in use, each an id and a control byte.
+fn charge_id_set(
+    reservation: &mut Reservation,
+    ids: &std::collections::HashSet<u64>,
+) -> Result<(), StorageError> {
+    let buckets = (ids.capacity() * 8 / 7).next_power_of_two();
+    let bytes = buckets * (size_of::<u64>() + 1);
+    let more = bytes.saturating_sub(reservation.bytes());
+    if more > 0 {
+        reservation.try_grow(more)?;
+    }
+    Ok(())
 }
 
 /// The neutral label-mutation implementation (Phase R Slice 5 sub-slice 5b Story 6): idempotent
@@ -6660,9 +6840,7 @@ pub(crate) fn is_job_error(error: &StorageError) -> bool {
     match error {
         // Every `Codec` a segment can meet comes from a row's bytes or the adapter's own checks:
         // the engine's statuses never become one.
-        StorageError::Codec(_)
-        | StorageError::MissingNode(_)
-        | StorageError::IndexJobNotFound { .. } => true,
+        StorageError::Codec(_) | StorageError::IndexJobNotFound { .. } => true,
         StorageError::Corrupt(text) => {
             text.starts_with(CATALOG_ROW_MISSING)
                 || text.starts_with(DAMAGED_VALUE_COUNT)
@@ -7931,8 +8109,7 @@ fn run_create_segment(
         }
         let node = nodes[position];
         position += 1;
-        let rec = read_node_rec_neutral(tables, NodeId(node))?
-            .ok_or(StorageError::MissingNode(NodeId(node)))?;
+        let key = node_index_key(tables, node, job.prop)?;
         // A node is passed only if the progress rows at it still fit, else the segment ends at the
         // last node it could afford. The first node is charged exactly, not pre-judged.
         let advanced = watermark != row.watermark;
@@ -7947,7 +8124,7 @@ fn run_create_segment(
                 _ => false,
             })
         };
-        let Some(value) = rec.props.get(&job.prop) else {
+        let Some(key) = key.transpose() else {
             if advanced
                 && !budget.finalization_fits(create_rows_cost(row, job, node, None)?)
                 && stop_fits(budget, watermark)?
@@ -7958,7 +8135,7 @@ fn run_create_segment(
             watermark = Some(node);
             continue;
         };
-        match order_key::encode(value) {
+        match key {
             Ok(enc) => {
                 // The entry key is `8 + enc + 8` bytes and its value's count as many, both known
                 // before anything is written.
@@ -7998,8 +8175,8 @@ fn run_create_segment(
                     break;
                 }
             }
-            Err(e) => {
-                let error = Some(format!("node {node}: {e}"));
+            Err(failure) => {
+                let error = Some(failure);
                 if advanced
                     && !budget.finalization_fits(create_rows_cost(
                         row,
@@ -11673,6 +11850,105 @@ mod phase5_tests {
         owned.close().unwrap();
     }
 
+    /// However often a transaction interns a name, the shared cache is charged for it once.
+    #[test]
+    fn a_name_interned_again_in_one_transaction_is_cached_and_charged_once() {
+        let owned = owned_db("intern-repeated-name");
+        let db = owned.handle();
+        let w = db.begin_write().unwrap();
+        let first = w.intern_label("Person").unwrap();
+        for _ in 0..100 {
+            assert_eq!(w.intern_label("Person").unwrap(), first);
+            w.intern_reltype("KNOWS").unwrap();
+            w.intern_propkey("email").unwrap();
+        }
+        assert_eq!(w.overlay.borrow().len(), 3);
+        w.commit().unwrap();
+
+        let entries: usize = ["Person", "KNOWS", "email"]
+            .iter()
+            .map(|name| name.len() + 24)
+            .sum();
+        assert_eq!(db.dict_cache_used_bytes_for_test(), entries);
+        db.core.dict.publish(DictKind::Label, "Person", first.get());
+        assert_eq!(db.dict_cache_used_bytes_for_test(), entries);
+        owned.close().unwrap();
+    }
+
+    /// Names of every kind, each interned twice, reach the cache in the order first interned.
+    #[test]
+    fn interned_names_publish_in_the_order_they_were_first_interned() {
+        let owned = owned_db("intern-publish-order");
+        let db = owned.handle();
+        let w = db.begin_write().unwrap();
+        let mut first_interned = Vec::new();
+        for i in 0..20 {
+            let name = format!("name{i}");
+            let kind = [DictKind::PropKey, DictKind::Label, DictKind::RelType][i % 3];
+            for _ in 0..2 {
+                match kind {
+                    DictKind::Label => drop(w.intern_label(&name).unwrap()),
+                    DictKind::RelType => drop(w.intern_reltype(&name).unwrap()),
+                    DictKind::PropKey => drop(w.intern_propkey(&name).unwrap()),
+                }
+            }
+            first_interned.push((kind, name));
+        }
+        w.commit().unwrap();
+
+        assert_eq!(db.core.dict.published_for_test(), first_interned);
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn a_create_flushes_the_folder_that_holds_the_new_store() {
+        use crate::kv::lifecycle::FLUSHED_PARENTS_OF;
+        FLUSHED_PARENTS_OF.with_borrow_mut(Vec::clear);
+        let owned = owned_db("create-parent-flush");
+        let flushed = FLUSHED_PARENTS_OF.with_borrow(Clone::clone);
+        assert_eq!(flushed, [owned.handle().core.path.clone()]);
+        owned.close().unwrap();
+    }
+
+    /// The set of relationship ids is read while they are deleted, so its bytes stay charged.
+    #[test]
+    fn a_detach_delete_charges_its_id_set_while_it_deletes() {
+        const EDGES: usize = 100;
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("detach-id-set-charge").unwrap(),
+        );
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path).map(Arc::new))
+                .unwrap();
+        let db = owned.handle();
+        let hub = db.create_node(vec![], PropMap::new()).unwrap();
+        for _ in 0..EDGES {
+            let other = db.create_node(vec![], PropMap::new()).unwrap();
+            db.create_edge(hub, other, RelTypeId(1), PropMap::new())
+                .unwrap();
+        }
+
+        // The first read of an edge is the first delete's.
+        let held = Arc::new(AtomicU64::new(0));
+        let (seen, theirs) = (held.clone(), db.clone());
+        crate::kv::read_fault::arm(
+            CfId::Edges,
+            0,
+            StorageError::Io("planted read failure".to_owned()),
+            move || {
+                let bytes = theirs.governor().in_use_by(MemoryOwner::DetachStaging);
+                seen.store(bytes as u64, Ordering::Release);
+            },
+        );
+        let refused = db.detach_delete(hub);
+        crate::kv::read_fault::disarm();
+
+        assert!(matches!(refused, Err(StorageError::Io(_))), "{refused:?}");
+        // A hundred ids take a table of 128 buckets, each an id and a control byte.
+        assert!(held.load(Ordering::Acquire) >= 128 * 9, "{held:?}");
+        assert_eq!(db.governor().in_use_by(MemoryOwner::DetachStaging), 0);
+    }
+
     /// `index_ddl_rows_for_test` lists every row of both families, unfiltered, in the stored
     /// encodings: it agrees with what the typed reads report for each registered index, shows
     /// nothing before any registration, and is unchanged by a rejected duplicate registration.
@@ -12158,6 +12434,162 @@ mod identity_validator_tests {
         assert_eq!(
             validator_source_findings(&format!("{committed}{signature}")),
             ["signature occurs 2 times"]
+        );
+    }
+}
+
+/// A method of the type itself wins over a trait's, so this compiles only while neither type has
+/// the call.
+#[cfg(all(test, not(feature = "edge-id-skip")))]
+mod edge_id_skip_absent {
+    use super::{Batch, WriteTxn};
+
+    struct Absent;
+
+    trait NoCall {
+        fn skip_edge_ids_to(&self, _: u64) -> Absent {
+            Absent
+        }
+    }
+    impl NoCall for WriteTxn<'_> {}
+
+    trait NoBatchCall {
+        fn skip_edge_ids_to(&mut self, _: u64) -> Absent {
+            Absent
+        }
+    }
+    impl NoBatchCall for Batch<'_, '_> {}
+
+    fn witness(write: &WriteTxn<'_>, batch: &mut Batch<'_, '_>) {
+        let Absent = write.skip_edge_ids_to(0);
+        let Absent = batch.skip_edge_ids_to(0);
+    }
+
+    #[test]
+    fn a_build_without_the_feature_has_no_call_that_skips_edge_ids() {
+        let _: fn(&WriteTxn<'_>, &mut Batch<'_, '_>) = witness;
+    }
+}
+
+#[cfg(all(test, feature = "edge-id-skip"))]
+mod edge_id_skip_tests {
+    use super::*;
+
+    struct Store(std::path::PathBuf);
+
+    impl Store {
+        fn new(name: &str) -> Self {
+            let name = format!("grax-edge-id-skip-{name}-{}", std::process::id());
+            Store(std::env::temp_dir().join(name))
+        }
+    }
+
+    impl Drop for Store {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A store with one node and one relationship type, and no edge.
+    fn seeded(store: &Store) -> (Database, NodeId, RelTypeId) {
+        let database = Database::create(&store.0).unwrap();
+        let write = database.begin_write().unwrap();
+        let ty = write.intern_reltype("KNOWS").unwrap();
+        let node = write.create_node(vec![], PropMap::new()).unwrap();
+        write.commit().unwrap();
+        (database, node, ty)
+    }
+
+    fn refused(skip: Result<(), StorageError>) {
+        assert!(
+            matches!(
+                skip,
+                Err(StorageError::InvalidArgument {
+                    reason: "the next edge id only moves forward"
+                })
+            ),
+            "{skip:?}"
+        );
+    }
+
+    #[test]
+    fn a_plain_write_and_an_ingest_batch_move_the_next_edge_id_forward_only() {
+        let store = Store::new("forward");
+        let (database, node, ty) = seeded(&store);
+        let write = database.begin_write().unwrap();
+        let edge = || write.create_edge(node, node, ty, PropMap::new()).unwrap();
+        assert_eq!(edge(), EdgeId(0));
+        write.skip_edge_ids_to(5).unwrap();
+        refused(write.skip_edge_ids_to(4));
+        write.skip_edge_ids_to(5).unwrap();
+        assert_eq!(edge(), EdgeId(5));
+        refused(write.skip_edge_ids_to(5));
+        write
+            .ingest(|batch| {
+                batch.skip_edge_ids_to(9)?;
+                refused(batch.skip_edge_ids_to(8));
+                let first = batch.create_edge(node, node, ty, PropMap::new())?;
+                batch.skip_edge_ids_to(12)?;
+                let second = batch.create_edge(node, node, ty, PropMap::new())?;
+                assert_eq!((first, second), (EdgeId(9), EdgeId(12)));
+                batch.skip_edge_ids_to(20)
+            })
+            .unwrap();
+        write.commit().unwrap();
+        drop(database);
+
+        let database = Database::open(&store.0).unwrap();
+        assert_eq!(database.edge_count().unwrap(), 4);
+        for id in 0..20 {
+            let present = database.edge(EdgeId(id)).unwrap().is_some();
+            assert_eq!(present, [0, 5, 9, 12].contains(&id), "edge {id}");
+        }
+        let write = database.begin_write().unwrap();
+        let next = write.create_edge(node, node, ty, PropMap::new()).unwrap();
+        assert_eq!(next, EdgeId(20));
+    }
+
+    #[test]
+    fn a_skip_commits_alone_and_rolls_back_with_its_transaction() {
+        let store = Store::new("rollback");
+        let (database, node, ty) = seeded(&store);
+        let write = database.begin_write().unwrap();
+        write.skip_edge_ids_to(3).unwrap();
+        write.commit().unwrap();
+        let write = database.begin_write().unwrap();
+        write.skip_edge_ids_to(7).unwrap();
+        write.rollback();
+        let write = database.begin_write().unwrap();
+        let next = write.create_edge(node, node, ty, PropMap::new()).unwrap();
+        assert_eq!(next, EdgeId(3));
+    }
+
+    #[test]
+    fn a_skip_counts_against_the_write_limits() {
+        let store = Store::new("limits");
+        drop(seeded(&store));
+        let limits = WriteLimits {
+            max_write_mutations: 1,
+            ..WriteLimits::default()
+        };
+        let database = Database::open_with_limits(&store.0, limits).unwrap();
+        let write = database.begin_write().unwrap();
+        write.skip_edge_ids_to(1).unwrap();
+        too_large(write.skip_edge_ids_to(2));
+        too_large(write.commit().map(drop));
+
+        let write = database.begin_write().unwrap();
+        too_large(write.ingest(|batch| {
+            batch.skip_edge_ids_to(1)?;
+            batch.skip_edge_ids_to(2)
+        }));
+        too_large(write.commit().map(drop));
+    }
+
+    fn too_large(result: Result<(), StorageError>) {
+        assert!(
+            matches!(result, Err(StorageError::WriteTooLarge { .. })),
+            "{result:?}"
         );
     }
 }

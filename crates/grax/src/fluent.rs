@@ -15,7 +15,9 @@
 //! (forbidden by `#![forbid(unsafe_code)]` anyway).
 
 use grax_core::NodeId;
-use grax_query::{drive_plan_into_sink, ExecSink, ResultSet as CollectedResultSet};
+use grax_query::{
+    drive_plan_into_sink, ExecSink, ResultSet as CollectedResultSet, StatementRecords,
+};
 use grax_storage::SnapshotRead;
 use grax_topology::TopologyImpl;
 use grax_traverse::{Caps, Frame, NoProfile, Plan};
@@ -115,6 +117,8 @@ impl ReadTxn {
         // Seed a `Plan` against the held snapshot's topology and let the caller build it. The HRTB
         // on `build` confines the borrowed `Plan<'e>` to this call — it cannot escape holding a
         // borrow of `self`/the topology.
+        // Nothing the drive reads through stays held while the transaction lives on.
+        let _records = StatementRecords(self.read());
         let plan = Plan::from_ids(self.topo(), seed_ids, seed_slot);
         let plan = build(plan);
         let frame = Frame::new(total_slots, caps.max_path_len);
@@ -146,5 +150,58 @@ impl ReadTxn {
             columns,
             rows: batch.into_rows(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        cell::Cell,
+        panic::{catch_unwind, AssertUnwindSafe},
+    };
+
+    use grax_core::PropMap;
+    use grax_testkit::{
+        OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
+    };
+    use grax_traverse::TraverseError;
+
+    use crate::Database;
+
+    #[test]
+    fn a_fluent_read_holds_no_iterator_once_it_is_over() {
+        let target = TemporaryDatabaseTarget::reserve("fluent-guard").unwrap();
+        let authority = TemporaryCleanupAuthority::new(target);
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        let db = owned.handle();
+        let ids: Vec<_> = (0..8)
+            .map(|_| db.storage().create_node(vec![], PropMap::new()).unwrap())
+            .collect();
+        let tx = db.begin_read().unwrap();
+        // The sixth row ends the read with what `end` gives; `None` lets it finish.
+        for end in [None, Some(false), Some(true)] {
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                tx.fluent(ids.clone(), 0, 1, vec![0], vec!["n".into()], |plan| {
+                    let rows = Cell::new(0);
+                    plan.filter(Box::new(move |_| {
+                        rows.set(rows.get() + 1);
+                        match end {
+                            Some(panics) if rows.get() == 6 => {
+                                assert!(!panics, "unwinding");
+                                Err(TraverseError::Cap("test"))
+                            }
+                            _ => Ok(true),
+                        }
+                    }))
+                })
+            }));
+            match end {
+                None => assert_eq!(outcome.unwrap().unwrap().rows.len(), 8),
+                Some(false) => assert!(outcome.unwrap().is_err()),
+                Some(true) => assert!(outcome.is_err()),
+            }
+            assert!(!tx.read().record_iterator_open_for_test(), "{end:?}");
+        }
     }
 }

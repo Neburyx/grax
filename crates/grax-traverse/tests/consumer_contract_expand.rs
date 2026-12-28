@@ -362,7 +362,8 @@ enum VarTargetShape {
 /// `self.caps.max_path_len`, the target per `:3143-3151` (`Any => VarTarget::Any`, `Node(s) =>
 /// VarTarget::Node(s.0)`, `Set { .. } => VarTarget::Set(self.build_set(..)?)`), then
 /// `self.maybe_timed(id, Box::new(VarLengthExpand::new(id, child, self.topology, from.0, to.0,
-/// path_slot, *direction, rel_ty(rel_type), vmin, vmax, var_target)))`.
+/// path_slot, *direction, rel_ty(rel_type), vmin, vmax, var_target)))`, with `.unbounded()` on the
+/// operator when `max` is `None`.
 #[allow(clippy::too_many_arguments)]
 fn var_length_expand<'t, P: ProfileSink + 't, T: Topology + ?Sized>(
     timed: bool,
@@ -390,23 +391,23 @@ fn var_length_expand<'t, P: ProfileSink + 't, T: Topology + ?Sized>(
         VarTargetShape::Node(s) => VarTarget::Node(s.0),
         VarTargetShape::Set { ids } => VarTarget::Set(build_set(ids.clone(), governor)?),
     };
-    Ok(maybe_timed(
-        timed,
+    let mut walk = VarLengthExpand::new(
         id,
-        Box::new(VarLengthExpand::new(
-            id,
-            child,
-            topology,
-            from.0,
-            to.0,
-            path_slot,
-            *direction,
-            rel_ty(rel_type),
-            vmin,
-            vmax,
-            var_target,
-        )),
-    ))
+        child,
+        topology,
+        from.0,
+        to.0,
+        path_slot,
+        *direction,
+        rel_ty(rel_type),
+        vmin,
+        vmax,
+        var_target,
+    );
+    if max.is_none() {
+        walk = walk.unbounded();
+    }
+    Ok(maybe_timed(timed, id, Box::new(walk)))
 }
 
 /// scan(a), then `*min..max` outgoing onto `target`: the `PathRef` edges per row, per timed arm.

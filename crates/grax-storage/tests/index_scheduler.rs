@@ -288,17 +288,34 @@ fn scheduler_close_leaves_no_leaked_gate_and_a_subsequent_write_still_works() {
     let db = owned.handle();
     let label = LabelId(1);
     let prop = PropKeyId(1);
-    for i in 0..50u64 {
-        let mut props = Props::new();
-        props.insert(prop, Value::Int(i as i64));
-        db.create_node(vec![label], props).unwrap();
-    }
-    db.create_index(label, prop).unwrap();
+    // Many more segments than the worker can run before the close below reaches it.
+    let w = db.begin_write().unwrap();
+    w.ingest(|b| {
+        for i in 0..5_000u64 {
+            let mut props = Props::new();
+            props.insert(prop, Value::Int(i as i64));
+            b.create_node(vec![label], props)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    w.commit().unwrap();
+    let job = db.create_index(label, prop).unwrap();
 
     let scheduler = IndexScheduler::spawn_with_config(db.clone(), fast_config()).unwrap();
-    std::thread::sleep(Duration::from_millis(30)); // let it start working
+    assert!(wait_until(
+        || scheduler.segments_started() >= 1,
+        Duration::from_secs(10)
+    ));
     scheduler.close();
 
+    let view = db.snapshot_read().unwrap();
+    assert_ne!(
+        view.index_job(job.get()).unwrap().unwrap().status,
+        JobStatus::Online,
+        "the close must have interrupted the build"
+    );
+    drop(view);
     assert!(
         !db.write_txn_active(),
         "close must not leave a write handle registered"
@@ -918,6 +935,18 @@ fn coalesced_wakes_stay_healthy_no_hot_loop() {
     // The worker re-scans and re-parks; with no jobs it runs no segments and records no failures,
     // regardless of how many wakes were coalesced.
     assert!(wait_until(|| s.idle_waits() >= 2, Duration::from_secs(10)));
+    // A spinning worker passes the line above fastest; a parked one stops counting.
+    assert!(
+        wait_until(
+            || {
+                let before = s.idle_waits();
+                std::thread::sleep(Duration::from_millis(200));
+                s.idle_waits() == before
+            },
+            Duration::from_secs(10)
+        ),
+        "the worker never came to rest after the wakes"
+    );
     assert_eq!(
         s.segments_started(),
         0,

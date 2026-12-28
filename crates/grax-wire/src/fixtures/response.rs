@@ -7,7 +7,7 @@ use super::seed::checked;
 use super::{FixtureCase, FixtureFamily};
 use crate::proto::{self, row_batch, RowBatch, RunHeader};
 use crate::{
-    WireCell, WireIndexJobState, WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow,
+    WireCell, WireIndexJobState, WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow, WirePlanArg,
     WirePlanDocument, WirePlanNode, WirePlanProfile, WireQueryHandle, WireResponse,
     WireResponseBody, WireStats, WireTerminalBody, WireTerminalEnvelope, WireTerminalStats,
     WireVersion, WIRE_VERSION,
@@ -78,7 +78,20 @@ fn response_cases(cases: &mut Vec<FixtureCase>) {
             WireResponseBody::Plan { plan },
             true,
         ),
-        ("committed", handle, WireResponseBody::Committed, true),
+        (
+            "committed",
+            handle.clone(),
+            WireResponseBody::Committed,
+            true,
+        ),
+        (
+            "plan_with_args",
+            handle,
+            WireResponseBody::Plan {
+                plan: plan_with_args(),
+            },
+            true,
+        ),
     ];
     for (name, handle, body, twinned) in bodies {
         if twinned {
@@ -93,6 +106,22 @@ fn response_cases(cases: &mut Vec<FixtureCase>) {
             body,
         };
         cases.push(json_case(FixtureFamily::Response, name, &response));
+    }
+}
+
+/// A plan whose operator has an argument.
+fn plan_with_args() -> WirePlanDocument {
+    WirePlanDocument {
+        segments: vec![WirePlanNode {
+            id: 0,
+            name: "NodeByLabelScan".to_owned(),
+            args: vec![WirePlanArg {
+                name: "label".to_owned(),
+                value: "Person".to_owned(),
+            }],
+            children: Vec::new(),
+            profile: None,
+        }],
     }
 }
 

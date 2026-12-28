@@ -14,12 +14,14 @@ mod prop;
 
 pub use label::{label_seek, LabelSeek};
 pub use prop::{
-    prepare_prop_seek, prepare_selected_prop_seek, prop_seek, selected_index_status,
-    PrepareOutcome, PreparedPropSeek, PropIndex, PropSeek, RangeBound, SelectedIndexStatus,
+    prepare_encoded_eq_seek, prepare_prop_seek, prepare_selected_prop_seek, prop_seek,
+    selected_index_status, PrepareOutcome, PreparedPropSeek, PropIndex, PropSeek, RangeBound,
+    SelectedIndexStatus,
 };
 
 use grax_core::{LabelId, PropKeyId, Value};
 use grax_storage::{Generation, IndexId};
+use std::collections::HashMap;
 use std::ops::Bound;
 
 /// Index-layer errors.
@@ -66,10 +68,10 @@ pub struct SelectedIndex {
     pub generation: Generation,
 }
 
-/// A property-index seek predicate (P3 scope item 7). An index seek is a **candidate generator**
-/// (ADR-050) — `IndexSeekScan`, a later slice, re-applies the original `WHERE` predicate as a
-/// residual filter on whatever this yields, so `Predicate` only needs to describe a *range* over
-/// the index's total order, not full query-predicate semantics (no `!=`, no boolean combinators).
+/// A property-index seek predicate (P3 scope item 7). It describes a *range* over the index's
+/// total order, not full query-predicate semantics (no `!=`, no boolean combinators). A seek
+/// yields no entry its predicate is false for, so the executor may leave untested what the
+/// predicate proves; it tests every other filter as a residual.
 #[derive(Clone, Debug)]
 pub enum Predicate {
     /// Equality — `1` and `1.0` both match via `OrderKey`'s unified numeric domain.
@@ -93,8 +95,7 @@ pub enum EstimateBasis<'a> {
     Prefix,
 }
 
-/// Planner-facing index access. Seeks are **candidate generators** (residual filtering applies,
-/// ADR-050); stats never change answers (ADR-062).
+/// Planner-facing index access. Stats never change answers (ADR-062).
 pub trait Index {
     /// Estimated matching-row cardinality for planning (`None` when no index/stat is available).
     /// Predicate-aware: an `Eq` (concrete or, per
@@ -102,6 +103,18 @@ pub trait Index {
     /// its maintained distinct-value count; `Range`/`Prefix` (concrete or their corresponding
     /// value-free basis) use the total entry count. `None` remains a valid unavailable estimate.
     fn cardinality(&self, key: IndexKey, basis: EstimateBasis<'_>) -> Option<u64>;
+
+    /// The entries a seek for `predicate` would read, to choose between indexes. For `Eq` the
+    /// stored count of the value; otherwise the entries are counted, and the number is known only
+    /// when it is under `limit`. `None` when this is not known.
+    fn hits(&self, _key: IndexKey, _predicate: &Predicate, _limit: u64) -> Option<u64> {
+        None
+    }
+
+    /// The statement's parameter values, when the caller planning it holds them.
+    fn values(&self) -> Option<&HashMap<String, Value>> {
+        None
+    }
 
     /// The exact `Online` generation selected for `(label, prop)`, if one is planner-visible.
     fn selected_index(&self, key: IndexKey) -> Option<SelectedIndex>;

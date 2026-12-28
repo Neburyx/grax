@@ -126,6 +126,8 @@ const STREAMS: [string, string][] = [
 ];
 /** A clean end without a header is no answer, and the client refuses it. */
 const LEFT_OUT = ['control/terminal_clean.json'];
+/** The second document of a code, so it has no row of its own. */
+const WITH_PLAN = 'error/deadline_exceeded_with_partial_plan.json';
 
 /**
  * The server's envelope as the one record of a stream, which is how it ends a run that got no
@@ -155,6 +157,7 @@ it('has a case for every fixture of an end, and every code and reason of the wir
     ...STREAMS.map(([name]) => `control/${name}.ndjson`),
     ...REASONS.map(([reason]) => `control/terminal_reason_${reason}.json`),
     'control/terminal_error.json',
+    WITH_PLAN,
     ...LEFT_OUT,
   ];
   expect(tabled.sort()).toEqual(found.sort());
@@ -171,6 +174,15 @@ it.each(ERRORS)('tells the error %s as %s when reading, %s when writing', async 
   const text = name === 'invalid_argument' ? { text: TEXT } : {};
   expect(await ran('read', answer)).toStrictEqual({ kind, state: want[0] });
   expect(await ran('write', answer)).toStrictEqual({ kind, state: want[1], ...text });
+});
+
+it('tells a deadline that carries a partial plan as any deadline', async () => {
+  for (const mode of ['read', 'write'] as const) {
+    expect(await ran(mode, textOf(WITH_PLAN))).toStrictEqual({
+      kind: 'refused',
+      state: 'deadline',
+    });
+  }
 });
 
 it.each(STREAMS)('tells %s as %s in both modes', async (name, state) => {

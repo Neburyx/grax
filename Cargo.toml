@@ -1,8 +1,9 @@
 [workspace]
 resolver = "2"
 members = ["crates/*", "bench/graxbench", "xtask"]
-# Isolated workspaces: throwaway spikes and cargo-fuzz targets carry their own `[workspace]`/lockfile.
-exclude = ["spikes", "crates/grax-query/fuzz", "crates/grax-storage/fuzz"]
+# Isolated workspaces: throwaway spikes, cargo-fuzz targets and the store read-back program carry
+# their own `[workspace]`/lockfile.
+exclude = ["spikes", "crates/grax-query/fuzz", "crates/grax-storage/fuzz", "bench/readback-rocks"]
 
 [workspace.package]
 version = "0.1.0"
@@ -28,6 +29,8 @@ ouroboros = "=0.18.5"
 
 # Runtime / networking (features are opted into per crate)
 tokio = { version = "1", default-features = false }
+socket2 = "0.6.5"
+h2 = "0.4"
 tokio-stream = { version = "0.1", default-features = false, features = ["net"] }
 axum = { version = "0.8.9", default-features = false }
 tower = { version = "0.5", features = ["util"] }

@@ -1,0 +1,18 @@
+[package]
+name = "grax-import"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Grax offline import: reads Neo4j-style CSV files."
+
+[dependencies]
+grax-core.workspace = true
+grax-query = { path = "../grax-query", default-features = false }
+grax-storage = { path = "../grax-storage", default-features = false }
+grax-wire.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# The tests read every row of a closed database.
+grax-storage = { path = "../grax-storage", default-features = false, features = ["fault-injection"] }

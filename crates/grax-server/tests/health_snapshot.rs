@@ -17,8 +17,9 @@ use grax_server::{router, ExecutionService, GrpcAdapter, GrpcConfig, ServerConfi
 use grax_storage::{Database as StorageDatabase, FaultSite, FaultStatusKind, StallSignal};
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_wire::{
-    decode_health_response, proto, WireConditionObserved as Observed, WireHealthResponse,
-    WireMemoryPressure as Pressure, WireReadiness, WireReadinessReason as Reason, WireServiceState,
+    decode_health_response, decode_readiness_response, proto, WireConditionObserved as Observed,
+    WireHealthResponse, WireMemoryPressure as Pressure, WireReadiness,
+    WireReadinessReason as Reason, WireReadinessResponse, WireServiceState,
     WireStorageHealthState as State, WIRE_VERSION,
 };
 
@@ -49,8 +50,26 @@ async fn grpc_health(service: &Arc<ExecutionService>) -> WireHealthResponse {
         .expect("decode the gRPC health message")
 }
 
-/// Waits for a snapshot that `wanted` accepts, asks both transports while it stands and holds
-/// their answers equal in everything the snapshot and the build give. Returns the HTTP one.
+async fn http_ready(service: &Arc<ExecutionService>) -> (StatusCode, WireReadinessResponse) {
+    let request = Request::builder()
+        .method("GET")
+        .uri("/ready")
+        .header("host", "localhost")
+        .body(Body::empty())
+        .unwrap();
+    let response = router(service.clone(), 1_000_000)
+        .oneshot(request)
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let ready = decode_readiness_response(&bytes).expect("decode the readiness body");
+    (status, ready)
+}
+
+/// Waits for a snapshot that `wanted` accepts, asks both transports and `/ready` while it stands
+/// and holds their answers equal in everything the snapshot and the build give. Returns the HTTP
+/// one.
 async fn answer(
     service: &Arc<ExecutionService>,
     wanted: impl Fn(&ReadinessSnapshot) -> bool,
@@ -62,6 +81,7 @@ async fn answer(
         if wanted(&before) {
             let http = http_health(service).await;
             let grpc = grpc_health(service).await;
+            let (status, ready) = http_ready(service).await;
             if service.readiness().generation == before.generation {
                 assert_eq!(
                     (http.generation, grpc.generation),
@@ -74,6 +94,15 @@ async fn answer(
                 assert_eq!(http.readiness, grpc.readiness);
                 assert_eq!(http.reasons, grpc.reasons);
                 assert_eq!(http.holds, grpc.holds);
+                assert_eq!(ready.generation, before.generation);
+                assert_eq!(ready.readiness, http.readiness);
+                assert_eq!(ready.reasons, http.reasons);
+                assert_eq!(ready.holds, http.holds);
+                let expected = match ready.readiness {
+                    WireReadiness::NotReady => StatusCode::SERVICE_UNAVAILABLE,
+                    WireReadiness::Ready | WireReadiness::Degraded => StatusCode::OK,
+                };
+                assert_eq!(status, expected);
                 assert_eq!(http.memory_pressure, grpc.memory_pressure);
                 // The age is of each answer, not of the snapshot.
                 let without_age = |health: &WireHealthResponse| {

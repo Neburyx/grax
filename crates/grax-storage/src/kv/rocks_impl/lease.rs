@@ -163,6 +163,14 @@ impl RocksSnapshotHandle {
         }
     }
 
+    /// Another share of the same lease.
+    pub(super) fn share(&self) -> Self {
+        Self {
+            lease: Arc::clone(&self.lease),
+            _exclusive: PhantomData,
+        }
+    }
+
     pub(super) fn db(&self) -> &NativeDb {
         self.lease.db()
     }
@@ -269,11 +277,29 @@ impl LeasedIter {
         })
     }
 
+    /// Whether this iterator reads at `handle`'s snapshot.
+    pub(super) fn reads(&self, handle: &RocksSnapshotHandle) -> bool {
+        let inner = self.inner.as_ref();
+        let inner = inner.expect("the iterator is present until drop");
+        Arc::ptr_eq(inner.borrow_lease(), &handle.lease)
+    }
+
     pub(super) fn advance(&mut self, scan: &mut Scan) -> Result<bool, StorageError> {
         self.inner
             .as_mut()
             .expect("the iterator is present until drop")
             .with_iter_mut(|iter| scan.advance(iter))
+    }
+
+    /// Drives the iterator directly, for a caller that keeps its own place.
+    pub(super) fn with_iter<T>(
+        &mut self,
+        drive: impl FnOnce(&mut DBRawIteratorWithThreadMode<'_, NativeDb>) -> T,
+    ) -> T {
+        self.inner
+            .as_mut()
+            .expect("the iterator is present until drop")
+            .with_iter_mut(drive)
     }
 
     pub(super) fn current<'a>(&'a mut self, scan: &Scan) -> TraversalEntry<'a> {

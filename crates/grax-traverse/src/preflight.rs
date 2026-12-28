@@ -36,17 +36,9 @@ fn unbound() -> TraverseError {
     TraverseError::Dangling("unbound slot")
 }
 
-fn missing_node() -> TraverseError {
-    TraverseError::Dangling("node")
-}
-
-fn missing_edge() -> TraverseError {
-    TraverseError::Dangling("edge")
-}
-
 /// The exact `RowBatch::accounted_bytes_for` of `rows` once hydrated. Fails as hydration would: an
-/// unbound cell or a missing entity is `Dangling`, and nesting past the bound is
-/// `Cap("max_result_nesting_depth")`.
+/// unbound cell is `Dangling`, a missing entity `DanglingNode` or `DanglingEdge`, and nesting past
+/// the bound is `Cap("max_result_nesting_depth")`.
 pub fn preflight_rows_extra_bytes_product<R: QueryReadProduct>(
     rows: &[Vec<EvalCell>],
     read: &R,
@@ -76,10 +68,10 @@ pub(crate) fn cell_extra_bytes<R: QueryReadProduct>(
         }
         EvalCell::NodeRef(id) => read
             .peek_node_extra_bytes(*id, db)?
-            .ok_or_else(missing_node)?,
+            .ok_or(TraverseError::DanglingNode(*id))?,
         EvalCell::EdgeRef(id) => read
             .peek_edge_extra_bytes(*id, db)?
-            .ok_or_else(missing_edge)?,
+            .ok_or(TraverseError::DanglingEdge(*id))?,
         EvalCell::PathRef { nodes, edges } => nodes
             .len()
             .saturating_mul(size_of::<NodeId>())
@@ -171,13 +163,13 @@ pub(crate) fn hydrate_cell<P: ProfileSink, R: QueryReadProduct>(
             ResultCell::Value(value)
         }
         EvalCell::NodeRef(id) => {
-            let node = read.node(id, db)?.ok_or_else(missing_node)?;
+            let node = read.node(id, db)?.ok_or(TraverseError::DanglingNode(id))?;
             ctx.profile().record_work(op, 1);
             props_depth(&node.props, depth)?;
             ResultCell::Node(node)
         }
         EvalCell::EdgeRef(id) => {
-            let edge = read.edge(id, db)?.ok_or_else(missing_edge)?;
+            let edge = read.edge(id, db)?.ok_or(TraverseError::DanglingEdge(id))?;
             ctx.profile().record_work(op, 1);
             props_depth(&edge.props, depth)?;
             ResultCell::Edge(edge)
@@ -295,6 +287,8 @@ mod tests {
         match (a, b) {
             (TraverseError::Dangling(x), TraverseError::Dangling(y))
             | (TraverseError::Cap(x), TraverseError::Cap(y)) => x == y,
+            (TraverseError::DanglingNode(x), TraverseError::DanglingNode(y)) => x == y,
+            (TraverseError::DanglingEdge(x), TraverseError::DanglingEdge(y)) => x == y,
             _ => false,
         }
     }
@@ -370,25 +364,26 @@ mod tests {
         let missing_edge = EvalCell::EdgeRef(EdgeId(9_999));
         let mut nested_map = BTreeMap::new();
         nested_map.insert("e".to_owned(), missing_edge.clone());
+        let unbound = "dangling reference: unbound slot";
+        let node = "dangling reference: node";
+        let edge = "dangling reference: edge";
         let cases = [
-            (EvalCell::Empty, "unbound slot"),
-            (missing_node.clone(), "node"),
-            (missing_edge, "edge"),
+            (EvalCell::Empty, unbound),
+            (missing_node.clone(), node),
+            (missing_edge, edge),
             (
                 EvalCell::List(vec![EvalCell::Value(Value::Int(1)), missing_node]),
-                "node",
+                node,
             ),
-            (EvalCell::Map(nested_map), "edge"),
-            (EvalCell::List(vec![EvalCell::Empty]), "unbound slot"),
+            (EvalCell::Map(nested_map), edge),
+            (EvalCell::List(vec![EvalCell::Empty]), unbound),
         ];
-        for (cell, tag) in cases {
+        for (cell, text) in cases {
             let (sized, hydrated, in_use) = size_and_hydrate(&f, vec![vec![cell]]);
             let sized = sized.expect_err("preflight refuses");
             let hydrated = hydrated.expect_err("hydration refuses");
-            assert!(
-                matches!(&sized, TraverseError::Dangling(t) if *t == tag),
-                "{sized:?}"
-            );
+            assert_eq!(sized.to_string(), text);
+            assert_eq!(sized.code(), ErrorCode::InternalError);
             assert!(same_error(&sized, &hydrated), "{sized:?} vs {hydrated:?}");
             assert_eq!(in_use, 0, "the reservation is released on the error");
         }

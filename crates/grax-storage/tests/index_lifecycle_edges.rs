@@ -96,7 +96,10 @@ fn physical_entries(db: &Database, id: (IndexId, Generation)) -> usize {
             None,
         )
         .unwrap()
-        .count()
+        .fold(0, |count, entry| {
+            entry.unwrap();
+            count + 1
+        })
 }
 
 #[test]

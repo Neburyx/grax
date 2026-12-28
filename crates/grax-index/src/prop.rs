@@ -20,6 +20,8 @@
 use crate::{IndexError, IndexKey, Predicate, SelectedIndex};
 use grax_core::{MemoryGovernor, NodeId, Value};
 use grax_storage::{order_key, tables, IndexReadProduct, IndexState, SnapshotRead};
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::ops::Bound;
 
 /// One end of a physical `prop_index` byte range, owning its bytes (a [`Bound`] borrowing into a
@@ -179,7 +181,24 @@ fn prepared_outcome(lo: RangeEnd, hi: RangeEnd) -> PrepareOutcome {
     }
 }
 
+fn is_nan(value: &Value) -> bool {
+    matches!(value, Value::Float(number) if number.is_nan())
+}
+
+/// The range a seek reads never holds an entry the predicate is false for, so a caller may leave
+/// the predicate untested. `NaN` needs care: its key sorts above every number, but it equals
+/// nothing and compares with nothing.
 fn predicate_range(index_id: u32, generation: u32, predicate: &Predicate) -> PrepareOutcome {
+    let asks_nan = match predicate {
+        Predicate::Eq(v) => is_nan(v),
+        Predicate::Range { lo, hi } => [lo, hi]
+            .into_iter()
+            .any(|end| matches!(end, Bound::Included(v) | Bound::Excluded(v) if is_nan(v))),
+        Predicate::Prefix(_) => false,
+    };
+    if asks_nan {
+        return PrepareOutcome::ProvablyEmpty;
+    }
     match predicate {
         Predicate::Eq(v) => {
             let Ok(lo) = value_key(index_id, generation, v, 0) else {
@@ -218,6 +237,14 @@ fn predicate_range(index_id: u32, generation: u32, predicate: &Predicate) -> Pre
             };
             let hi_end = match hi {
                 Bound::Unbounded => match lo {
+                    // Numbers end before `NaN`, the last key of their domain.
+                    Bound::Included(Value::Int(_) | Value::Float(_))
+                    | Bound::Excluded(Value::Int(_) | Value::Float(_)) => {
+                        let Ok(nan) = order_key::encode(&Value::Float(f64::NAN)) else {
+                            unreachable!("NaN has a key");
+                        };
+                        RangeEnd::Excluded(type_boundary_key(index_id, generation, &nan))
+                    }
                     Bound::Included(v) | Bound::Excluded(v) => {
                         let Ok(boundary) = order_key::type_domain_upper(v) else {
                             return PrepareOutcome::ProvablyEmpty;
@@ -330,6 +357,18 @@ pub fn prepare_selected_prop_seek(
     )
 }
 
+/// [`prepare_selected_prop_seek`] for an equality with a value given by its [`order_key`] bytes.
+pub fn prepare_encoded_eq_seek(selected: SelectedIndex, encoded: &[u8]) -> PreparedPropSeek {
+    let key = |node| {
+        let (id, generation) = (selected.index_id.get(), selected.generation.get());
+        RangeEnd::Included(tables::k_prop_index(id, generation, encoded, node))
+    };
+    PreparedPropSeek {
+        lo: key(0),
+        hi: key(u64::MAX),
+    }
+}
+
 /// A property-index seek: yields every node id whose encoded value matches [`Predicate`], in
 /// ascending physical-key order (value-major, `NodeId`-minor within a tied value). Identity refs
 /// only — no hydration. `None` internally means the predicate was provably empty (see module docs);
@@ -399,6 +438,9 @@ pub fn prop_seek<'read, R: IndexReadProduct>(
     }
 }
 
+/// The index entries one `PropIndex` reads in all to count ranges and prefixes: some milliseconds.
+const COUNT_BUDGET: u64 = 100_000;
+
 /// The [`Index`](crate::Index) implementor backed by an explicit snapshot/local index-read product.
 /// `is_online` and `cardinality` are object-safe
 /// (`Option`/`bool`, no `impl Iterator`), unlike [`prop_seek`] — the same `dyn`-avoidance split
@@ -406,15 +448,63 @@ pub fn prop_seek<'read, R: IndexReadProduct>(
 /// `impl Iterator`).
 pub struct PropIndex<'a, R: IndexReadProduct> {
     view: &'a R,
+    values: Option<&'a HashMap<String, Value>>,
+    /// What is left of [`COUNT_BUDGET`].
+    budget: Cell<u64>,
 }
 
 impl<'a, R: IndexReadProduct> PropIndex<'a, R> {
     pub fn new(view: &'a R) -> Self {
-        Self { view }
+        Self {
+            view,
+            values: None,
+            budget: Cell::new(COUNT_BUDGET),
+        }
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_count_budget(self, entries: u64) -> Self {
+        self.budget.set(entries);
+        self
+    }
+
+    #[must_use]
+    pub fn with_values(mut self, values: Option<&'a HashMap<String, Value>>) -> Self {
+        self.values = values;
+        self
     }
 }
 
 impl<R: IndexReadProduct> crate::Index for PropIndex<'_, R> {
+    fn hits(&self, key: IndexKey, predicate: &Predicate, limit: u64) -> Option<u64> {
+        if let Predicate::Eq(value) = predicate {
+            let selected = selected_online_index(self.view, key).ok().flatten()?;
+            let (id, generation) = (selected.index_id.get(), selected.generation.get());
+            let Ok(encoded) = order_key::encode(value) else {
+                return Some(0);
+            };
+            return self.view.index_value_count(id, generation, &encoded).ok()?;
+        }
+        let limit = limit.min(self.budget.get());
+        if limit == 0 {
+            return None;
+        }
+        let entries = prop_seek(self.view, key, predicate, None).ok()??;
+        let mut found = 0;
+        let read = entries
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .try_for_each(|entry| entry.map(|_| found += 1));
+        // What was read before an entry failed counts too.
+        self.budget.set(self.budget.get() - found);
+        read.ok()?;
+        (found < limit).then_some(found)
+    }
+
+    fn values(&self) -> Option<&HashMap<String, Value>> {
+        self.values
+    }
+
     fn selected_index(&self, key: IndexKey) -> Option<SelectedIndex> {
         selected_online_index(self.view, key).ok().flatten()
     }

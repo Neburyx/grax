@@ -273,8 +273,8 @@ EXPECTED_MATRIX_METADATA = {
             "UnsupportedStatement,InvalidQuery,UnknownParameter,TypeError,ResourceLimit,Cancelled,"
             "DeadlineExceeded"
         ),
-        "scoping": "other_slot,no_shadowing,unwind_origin_through_bare_with",
-        "source_shapes": "parameter,nested_unwind_map_field",
+        "scoping": "other_slot,no_shadowing",
+        "source_shapes": "parameter,nested_unwind_map_field,list_literal,variable,expression",
     },
 }
 

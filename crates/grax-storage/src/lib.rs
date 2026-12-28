@@ -6,7 +6,9 @@
 #![forbid(unsafe_code)]
 
 mod backup;
+mod bulk;
 mod catalog;
+mod commit_mark;
 mod conformance;
 mod db;
 mod gate;
@@ -15,12 +17,14 @@ mod kv;
 mod lock;
 mod maintenance;
 mod memory_accounting;
+mod open_files;
 mod open_report;
 pub mod order_key;
 mod pressure;
 pub mod prop_index;
 mod read;
 mod record;
+mod record_slots;
 mod registry;
 mod scheduler;
 mod shutdown;
@@ -29,7 +33,21 @@ mod store_signals;
 pub mod tables;
 
 pub use backup::{BackupCost, BackupLimits, BackupReport};
+#[doc(hidden)]
+pub use bulk::largest_edge_record_bytes;
+#[doc(hidden)]
+pub use bulk::{bulk_work_folder, BulkCounters, BulkFailure, BulkLoad, BulkReport};
+#[doc(hidden)]
+pub use bulk::{
+    AdjacencyGroup, AdjacencyWriter, BulkIndex, BulkRows, DegreeWriter, EdgeWriter, IndexWriter,
+    LabelIndexWriter, LoopWriter, NodeWriter, PairWriter, RowsHandle, Stretch,
+};
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
+pub use bulk::{BulkHook, BulkStep};
 pub use catalog::{DictCache, DictKind, RefCatalog, StoreCatalog};
+#[doc(hidden)]
+pub use commit_mark::{watch_commits, CommitMark, CommitWatch};
 pub use conformance::{
     assess, resident_size, AssessOptions, ConformanceReport, ConformanceSample, EngineAbsence,
     EngineObservation, Finding, FindingKind, GovernorFigures, LifecycleOperation, Mismatch,
@@ -38,9 +56,13 @@ pub use conformance::{
 pub use db::index_summary::{
     CleanupBacklog, GenerationCounts, IndexSummary, IndexSummaryUnavailable, JobCounts,
 };
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
+pub use db::SegmentGateForTest;
 pub use db::{
-    Batch, CommitEffects, Database, EffectsSink, LifecycleMeasurements, MemoryConfig, ReadTxn,
-    RecoveryConfig, SegmentOutcome, SnapshotLease, SpaceReport, WriteLimits, WriteTxn,
+    Batch, CommitEffects, Database, EffectsSink, IndexStatement, LifecycleMeasurements,
+    MemoryConfig, ReadTxn, RecoveryConfig, SegmentOutcome, SnapshotLease, SpaceReport, WriteLimits,
+    WriteTxn,
 };
 pub use gate::{WriteGateTurns, WriteGateWaiters};
 pub use health::{StallSignal, StorageHealth, StorageHealthState, StoreReadCheck, StoreWriteCheck};
@@ -78,10 +100,18 @@ pub use kv::lifecycle::{BackupProbe, BackupStep, SpaceCheck, StepHook};
 pub use kv::owner::TableSettingsForTest;
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
+pub use kv::BulkEngineSettings;
+#[doc(hidden)]
+pub use kv::BULK_FILTER_KEYS;
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
 pub use kv::{
     closed_store_fingerprint, fabricate_refused_store, mutate_closed_store, RefusedStore,
     StoreEdit, StoreFingerprint,
 };
+#[doc(hidden)]
+#[cfg(any(test, feature = "fault-injection"))]
+pub use kv::{FamilyPart, FamilyWriter};
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
 pub use lock::path_is_claimed_for_test;
@@ -96,6 +126,8 @@ pub use memory_accounting::{
     MemoryAccounting, MemoryCategory, MemoryClass, MemoryClassName, NativeOverheadCondition,
     NativeOverheadEvidence, NativeOverheadFigure, SharedCacheFigures, WriteBufferFigures,
 };
+#[doc(hidden)]
+pub use open_files::{open_file_limits, open_file_shortfall, raise_open_file_limit};
 pub use open_report::{BudgetCheck, OpenPhase, OpenReport, OpenReportError, RecoveryBudget};
 pub use pressure::{
     MemoryPressure, PressureKind, PressureSignal, PressureState, PressureThresholds, Unverified,
@@ -105,6 +137,9 @@ pub use prop_index::{
     IndexRegistration, IndexState, JobKind, JobRecord, JobStatus,
 };
 pub use read::{LocalRead, SnapshotRead};
+/// The codec of stored records, for the work files of an import.
+#[doc(hidden)]
+pub use record::{decode_whole as decode_record, encode_onto as encode_record};
 pub use record::{EdgeRecord, NodeRecord};
 pub use registry::{TxnKind, TxnRegistry};
 #[cfg(any(test, feature = "fault-injection"))]
@@ -128,7 +163,7 @@ use crate::kv::{
 };
 use grax_core::{
     DatabaseId, EdgeId, EdgeSnapshot, LabelId, MemoryGovernor, MemoryOwner, NodeId, NodeSnapshot,
-    PropKeyId, RelTypeId, Reservation,
+    PropKeyId, RelTypeId, Reservation, Value,
 };
 
 /// Storage-layer errors.
@@ -259,7 +294,10 @@ pub enum StorageError {
     #[error("write too large: {reason}")]
     WriteTooLarge { reason: String },
     /// A request argument that can never be valid, whatever the store holds (for example a zero
-    /// segment size). Refused before anything is read or written.
+    /// segment size). Refused before anything is read or written. Also a write or a backup begun
+    /// from inside a method of the [`EffectsSink`], on the thread that called it, and a compaction
+    /// begun from its `consume`. A compaction begun from `quiesce` or `resume` is refused as
+    /// already running instead.
     #[error("invalid argument: {reason}")]
     InvalidArgument { reason: &'static str },
     /// An `Online` generation must remain exact (ADR-030): a `SET`/create that would make
@@ -475,6 +513,9 @@ impl From<crate::gate::GateError> for StorageError {
             crate::gate::GateError::DeadlineExceeded => StorageError::DeadlineExceeded,
             crate::gate::GateError::Cancelled => StorageError::Cancelled,
             crate::gate::GateError::Resource(r) => StorageError::Resource(r),
+            crate::gate::GateError::Reentrant => StorageError::InvalidArgument {
+                reason: "an effects sink must not write from inside consume, quiesce or resume",
+            },
         }
     }
 }
@@ -515,6 +556,16 @@ pub trait IndexReadProduct: index_read_private::Sealed + Sized {
         &self,
         label: u32,
         governor: Option<&MemoryGovernor>,
+    ) -> Result<Self::LabelCursor<'_>, StorageError> {
+        self.label_cursor_from(label, 0, governor)
+    }
+
+    /// The nodes of `label` with ids from `first` up.
+    fn label_cursor_from(
+        &self,
+        label: u32,
+        first: u64,
+        governor: Option<&MemoryGovernor>,
     ) -> Result<Self::LabelCursor<'_>, StorageError>;
 
     fn index_definition(
@@ -532,6 +583,14 @@ pub trait IndexReadProduct: index_read_private::Sealed + Sized {
     fn index_entry_count(&self, index_id: u32, generation: u32) -> Result<u64, StorageError>;
 
     fn index_distinct_count(&self, index_id: u32, generation: u32) -> Result<u64, StorageError>;
+
+    /// The entries an index holds under one encoded value; `None` when no usable count is stored.
+    fn index_value_count(
+        &self,
+        index_id: u32,
+        generation: u32,
+        order_key: &[u8],
+    ) -> Result<Option<u64>, StorageError>;
 
     fn prop_index_cursor(
         &self,
@@ -565,6 +624,25 @@ pub trait TopologyReadProduct: topology_read_private::Sealed + Sized {
         governor: Option<&MemoryGovernor>,
     ) -> Result<Self::AdjCursor<'_>, StorageError>;
 
+    /// As [`Self::out_cursor`] or [`Self::in_cursor`], for one source of an expansion that holds
+    /// `share` for this direction. A snapshot may read the sources after the first through one
+    /// iterator; a write transaction reads each as usual.
+    fn shared_cursor(
+        &self,
+        share: &mut AdjShare,
+        outgoing: bool,
+        node: u64,
+        ty: Option<u32>,
+        governor: Option<&MemoryGovernor>,
+    ) -> Result<Self::AdjCursor<'_>, StorageError> {
+        let _ = share;
+        if outgoing {
+            self.out_cursor(node, ty, governor)
+        } else {
+            self.in_cursor(node, ty, governor)
+        }
+    }
+
     fn pair(
         &self,
         a: u64,
@@ -572,6 +650,17 @@ pub trait TopologyReadProduct: topology_read_private::Sealed + Sized {
         ty: Option<u32>,
         outgoing: bool,
     ) -> Result<Vec<(u64, u32)>, StorageError>;
+
+    /// [`TopologyReadProduct::pair`] as a stream of `(edge, b, type)`, charged like an adjacency
+    /// cursor.
+    fn pair_cursor(
+        &self,
+        a: u64,
+        b: u64,
+        ty: Option<u32>,
+        outgoing: bool,
+        governor: Option<&MemoryGovernor>,
+    ) -> Result<Self::AdjCursor<'_>, StorageError>;
 
     fn degree(&self, node: u64, dir: u8, ty: Option<u32>) -> Result<u64, StorageError>;
 
@@ -613,6 +702,25 @@ pub trait QueryReadProduct:
 {
     fn node(&self, id: NodeId, db: DatabaseId) -> Result<Option<NodeSnapshot>, StorageError>;
     fn edge(&self, id: EdgeId, db: DatabaseId) -> Result<Option<EdgeSnapshot>, StorageError>;
+    /// Drops the records a read kept for the statement that is ending.
+    fn forget_records(&self);
+    /// A node scan has no more nodes: whatever was held open to follow it is let go.
+    fn scan_ended(&self);
+    /// Whether a node has `label`: `None` when the node is absent. A snapshot keeps the record
+    /// for the property reads that follow.
+    fn node_has_label(&self, id: NodeId, label: LabelId) -> Result<Option<bool>, StorageError>;
+    /// One property of a node: `None` when the node is absent, `Some(None)` when it has no such
+    /// property.
+    fn node_property(
+        &self,
+        id: NodeId,
+        key: PropKeyId,
+    ) -> Result<Option<Option<Value>>, StorageError>;
+    fn edge_property(
+        &self,
+        id: EdgeId,
+        key: PropKeyId,
+    ) -> Result<Option<Option<Value>>, StorageError>;
     fn peek_node_extra_bytes(
         &self,
         id: NodeId,
@@ -804,12 +912,13 @@ impl IndexReadProduct for SnapshotRead {
     type LabelCursor<'read> = LabelCursor;
     type PropIndexCursor<'read> = PropIndexCursor;
 
-    fn label_cursor(
+    fn label_cursor_from(
         &self,
         label: u32,
+        first: u64,
         governor: Option<&MemoryGovernor>,
     ) -> Result<LabelCursor, StorageError> {
-        snapshot_label_cursor(self.lease(), label, governor)
+        snapshot_label_cursor(self.lease(), label, first, governor)
     }
 
     fn index_definition(
@@ -846,6 +955,15 @@ impl IndexReadProduct for SnapshotRead {
         )
     }
 
+    fn index_value_count(
+        &self,
+        index_id: u32,
+        generation: u32,
+        order_key: &[u8],
+    ) -> Result<Option<u64>, StorageError> {
+        read::index_value_count(self.lease(), index_id, generation, order_key)
+    }
+
     fn prop_index_cursor(
         &self,
         lo: std::ops::Bound<&[u8]>,
@@ -866,13 +984,14 @@ impl IndexReadProduct for LocalRead<'_> {
     where
         Self: 'read;
 
-    fn label_cursor(
+    fn label_cursor_from(
         &self,
         label: u32,
+        first: u64,
         governor: Option<&MemoryGovernor>,
     ) -> Result<Self::LabelCursor<'_>, StorageError> {
         self.check_ingest_policy()?;
-        local_label_cursor(self, label, governor)
+        local_label_cursor(self, label, first, governor)
     }
 
     fn index_definition(
@@ -913,6 +1032,16 @@ impl IndexReadProduct for LocalRead<'_> {
         )
     }
 
+    fn index_value_count(
+        &self,
+        index_id: u32,
+        generation: u32,
+        order_key: &[u8],
+    ) -> Result<Option<u64>, StorageError> {
+        self.check_ingest_policy()?;
+        read::index_value_count(self.selected(), index_id, generation, order_key)
+    }
+
     fn prop_index_cursor(
         &self,
         lo: std::ops::Bound<&[u8]>,
@@ -926,6 +1055,32 @@ impl IndexReadProduct for LocalRead<'_> {
 
 impl TopologyReadProduct for SnapshotRead {
     type AdjCursor<'read> = AdjCursor;
+
+    fn shared_cursor(
+        &self,
+        share: &mut AdjShare,
+        outgoing: bool,
+        node: u64,
+        ty: Option<u32>,
+        governor: Option<&MemoryGovernor>,
+    ) -> Result<AdjCursor, StorageError> {
+        // For the iterator kept between sources, which the second source opens; each cursor
+        // charges itself besides.
+        let kept = if share.charge.is_none() && share.iterator.used() {
+            reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?
+        } else {
+            None
+        };
+        let charge = reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?;
+        let family = if outgoing { CfId::OutAdj } else { CfId::InAdj };
+        let lo = tables::k_out(node, ty.unwrap_or(0), 0);
+        let hi = tables::k_out(node, ty.unwrap_or(u32::MAX), u64::MAX);
+        let cursor = self
+            .lease()
+            .traverse_shared(&share.iterator, family, &lo, &hi)?;
+        share.charge = share.charge.take().or(kept);
+        Ok(AdjCursor::stream(cursor, charge, decode_adj_entry))
+    }
 
     fn out_cursor(
         &self,
@@ -953,6 +1108,17 @@ impl TopologyReadProduct for SnapshotRead {
         outgoing: bool,
     ) -> Result<Vec<(u64, u32)>, StorageError> {
         snapshot_pair(self.lease(), a, b, ty, outgoing)
+    }
+
+    fn pair_cursor(
+        &self,
+        a: u64,
+        b: u64,
+        ty: Option<u32>,
+        outgoing: bool,
+        governor: Option<&MemoryGovernor>,
+    ) -> Result<AdjCursor, StorageError> {
+        snapshot_pair_cursor(self.lease(), a, b, ty, outgoing, governor)
     }
 
     fn degree(&self, node: u64, dir: u8, ty: Option<u32>) -> Result<u64, StorageError> {
@@ -999,6 +1165,18 @@ impl TopologyReadProduct for LocalRead<'_> {
     ) -> Result<Vec<(u64, u32)>, StorageError> {
         self.check_ingest_policy()?;
         local_pair(self, a, b, ty, outgoing)
+    }
+
+    fn pair_cursor(
+        &self,
+        a: u64,
+        b: u64,
+        ty: Option<u32>,
+        outgoing: bool,
+        governor: Option<&MemoryGovernor>,
+    ) -> Result<Self::AdjCursor<'_>, StorageError> {
+        self.check_ingest_policy()?;
+        local_pair_cursor(self, a, b, ty, outgoing, governor)
     }
 
     fn degree(&self, node: u64, dir: u8, ty: Option<u32>) -> Result<u64, StorageError> {
@@ -1057,6 +1235,34 @@ impl QueryReadProduct for SnapshotRead {
         SnapshotRead::edge(self, id, db)
     }
 
+    fn forget_records(&self) {
+        SnapshotRead::forget_records(self);
+    }
+
+    fn scan_ended(&self) {
+        SnapshotRead::scan_ended(self);
+    }
+
+    fn node_has_label(&self, id: NodeId, label: LabelId) -> Result<Option<bool>, StorageError> {
+        read::read_node_has_label(&self.records(), id, label)
+    }
+
+    fn node_property(
+        &self,
+        id: NodeId,
+        key: PropKeyId,
+    ) -> Result<Option<Option<Value>>, StorageError> {
+        read::read_node_property(&self.records(), id, key)
+    }
+
+    fn edge_property(
+        &self,
+        id: EdgeId,
+        key: PropKeyId,
+    ) -> Result<Option<Option<Value>>, StorageError> {
+        read::read_edge_property(&self.records(), id, key)
+    }
+
     fn peek_node_extra_bytes(
         &self,
         id: NodeId,
@@ -1109,6 +1315,33 @@ impl QueryReadProduct for LocalRead<'_> {
 
     fn edge(&self, id: EdgeId, db: DatabaseId) -> Result<Option<EdgeSnapshot>, StorageError> {
         LocalRead::edge(self, id, db)
+    }
+
+    fn forget_records(&self) {}
+
+    fn scan_ended(&self) {}
+
+    fn node_has_label(&self, id: NodeId, label: LabelId) -> Result<Option<bool>, StorageError> {
+        self.check_ingest_policy()?;
+        read::read_node_has_label(self.selected(), id, label)
+    }
+
+    fn node_property(
+        &self,
+        id: NodeId,
+        key: PropKeyId,
+    ) -> Result<Option<Option<Value>>, StorageError> {
+        self.check_ingest_policy()?;
+        read::read_node_property(self.selected(), id, key)
+    }
+
+    fn edge_property(
+        &self,
+        id: EdgeId,
+        key: PropKeyId,
+    ) -> Result<Option<Option<Value>>, StorageError> {
+        self.check_ingest_policy()?;
+        read::read_edge_property(self.selected(), id, key)
     }
 
     fn peek_node_extra_bytes(
@@ -1197,7 +1430,7 @@ fn snapshot_adj_cursor(
             end: TraversalBound::Included(LogicalValue::Bytes(&hi)),
         },
     )?;
-    Ok(AdjCursor::stream(cursor, charge))
+    Ok(AdjCursor::stream(cursor, charge, decode_adj_entry))
 }
 
 fn local_adj_cursor<'read>(
@@ -1218,7 +1451,7 @@ fn local_adj_cursor<'read>(
             end: TraversalBound::Included(LogicalValue::Bytes(&hi)),
         },
     )?;
-    Ok(LocalAdjCursor::new(cursor, charge))
+    Ok(LocalAdjCursor::new(cursor, charge, decode_adj_entry))
 }
 
 fn pair_bounds(a: u64, b: u64, ty: Option<u32>) -> ([u8; 28], [u8; 28]) {
@@ -1226,6 +1459,74 @@ fn pair_bounds(a: u64, b: u64, ty: Option<u32>) -> ([u8; 28], [u8; 28]) {
         tables::k_pair(a, b, ty.unwrap_or(0), 0),
         tables::k_pair(a, b, ty.unwrap_or(u32::MAX), u64::MAX),
     )
+}
+
+/// An `OutPair` key is `(src, dst, type, edge)`; an outgoing lookup's other end is `dst`.
+fn decode_outgoing_pair_entry(entry: TraversalEntry<'_>) -> Result<(u64, u64, u32), StorageError> {
+    let kb: &[u8; 28] = fixed_key(CfId::OutPair, entry.key())?;
+    let other = u64::from_be_bytes(kb[8..16].try_into().unwrap());
+    let ty = u32::from_be_bytes(kb[16..20].try_into().unwrap());
+    let edge = u64::from_be_bytes(kb[20..28].try_into().unwrap());
+    Ok((edge, other, ty))
+}
+
+/// An incoming lookup scans `(b, a)`, so its other end is `src`.
+fn decode_incoming_pair_entry(entry: TraversalEntry<'_>) -> Result<(u64, u64, u32), StorageError> {
+    let kb: &[u8; 28] = fixed_key(CfId::OutPair, entry.key())?;
+    let other = u64::from_be_bytes(kb[0..8].try_into().unwrap());
+    let ty = u32::from_be_bytes(kb[16..20].try_into().unwrap());
+    let edge = u64::from_be_bytes(kb[20..28].try_into().unwrap());
+    Ok((edge, other, ty))
+}
+
+fn snapshot_pair_cursor(
+    lease: &SnapshotLease,
+    a: u64,
+    b: u64,
+    ty: Option<u32>,
+    outgoing: bool,
+    governor: Option<&MemoryGovernor>,
+) -> Result<AdjCursor, StorageError> {
+    let charge = reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?;
+    let (src, dst, decode): (_, _, AdjDecoder) = if outgoing {
+        (a, b, decode_outgoing_pair_entry)
+    } else {
+        (b, a, decode_incoming_pair_entry)
+    };
+    let (lo, hi) = pair_bounds(src, dst, ty);
+    let cursor = lease.traverse(
+        CfId::OutPair,
+        TraversalBounds {
+            start: TraversalBound::Included(LogicalValue::Bytes(&lo)),
+            end: TraversalBound::Included(LogicalValue::Bytes(&hi)),
+        },
+    )?;
+    Ok(AdjCursor::stream(cursor, charge, decode))
+}
+
+fn local_pair_cursor<'read>(
+    read: &'read LocalRead<'_>,
+    a: u64,
+    b: u64,
+    ty: Option<u32>,
+    outgoing: bool,
+    governor: Option<&MemoryGovernor>,
+) -> Result<LocalAdjCursor<'read>, StorageError> {
+    let charge = reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?;
+    let (src, dst, decode): (_, _, AdjDecoder) = if outgoing {
+        (a, b, decode_outgoing_pair_entry)
+    } else {
+        (b, a, decode_incoming_pair_entry)
+    };
+    let (lo, hi) = pair_bounds(src, dst, ty);
+    let cursor = read.selected().borrowing_traversal(
+        CfId::OutPair,
+        TraversalBounds {
+            start: TraversalBound::Included(LogicalValue::Bytes(&lo)),
+            end: TraversalBound::Included(LogicalValue::Bytes(&hi)),
+        },
+    )?;
+    Ok(LocalAdjCursor::new(cursor, charge, decode))
 }
 
 fn decode_pair_entry(entry: TraversalEntry<'_>) -> Result<(u64, u32), StorageError> {
@@ -1455,10 +1756,11 @@ fn local_self_loop_degree(
 fn snapshot_label_cursor(
     lease: &SnapshotLease,
     label: u32,
+    first: u64,
     governor: Option<&MemoryGovernor>,
 ) -> Result<LabelCursor, StorageError> {
     let charge = reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?;
-    let lo = tables::k_label(label, 0);
+    let lo = tables::k_label(label, first);
     let hi = tables::k_label(label, u64::MAX);
     let cursor = lease.traverse(
         CfId::LabelIndex,
@@ -1473,10 +1775,11 @@ fn snapshot_label_cursor(
 fn local_label_cursor<'read>(
     read: &'read LocalRead<'_>,
     label: u32,
+    first: u64,
     governor: Option<&MemoryGovernor>,
 ) -> Result<LocalLabelCursor<'read>, StorageError> {
     let charge = reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?;
-    let lo = tables::k_label(label, 0);
+    let lo = tables::k_label(label, first);
     let hi = tables::k_label(label, u64::MAX);
     let cursor = read.selected().borrowing_traversal(
         CfId::LabelIndex,
@@ -1679,12 +1982,33 @@ impl<'txn> LocalCursorCore<'txn> {
     }
 }
 
+/// What an expansion keeps from one source to the next, for one direction. Dropping it lets go
+/// of the iterator and its charge.
+#[derive(Default)]
+pub struct AdjShare {
+    iterator: kv::owner::SharedIterator,
+    charge: Option<Reservation>,
+}
+
+/// How an adjacency-shaped cursor reads one entry of its family into `(edge, other, type)`.
+type AdjDecoder = fn(TraversalEntry<'_>) -> Result<(u64, u64, u32), StorageError>;
+
 /// A transaction-local streaming adjacency cursor tied to one live write product.
-pub struct LocalAdjCursor<'txn>(LocalCursorCore<'txn>);
+pub struct LocalAdjCursor<'txn> {
+    core: LocalCursorCore<'txn>,
+    decode: AdjDecoder,
+}
 
 impl<'txn> LocalAdjCursor<'txn> {
-    fn new(cursor: SelectedLocalTraversal<'txn>, charge: Option<Reservation>) -> Self {
-        Self(LocalCursorCore::new(cursor, charge))
+    fn new(
+        cursor: SelectedLocalTraversal<'txn>,
+        charge: Option<Reservation>,
+        decode: AdjDecoder,
+    ) -> Self {
+        Self {
+            core: LocalCursorCore::new(cursor, charge),
+            decode,
+        }
     }
 }
 
@@ -1692,7 +2016,7 @@ impl Iterator for LocalAdjCursor<'_> {
     type Item = Result<(u64, u64, u32), StorageError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.0.next(decode_adj_entry)
+        self.core.next(self.decode)
     }
 }
 
@@ -1781,7 +2105,8 @@ impl OwnedCursorCore {
     }
 }
 
-/// A streaming cursor over a node's base-adjacency entries, yielding `(edge, other, type)`. On a
+/// A streaming cursor over a node's base-adjacency entries, or the pair entries joining two nodes,
+/// yielding `(edge, other, type)`. On a
 /// snapshot backing it is a live owned selected-engine range (no full materialization on the
 /// traversal hot path). Transaction-local products use the distinct lifetime-bound
 /// [`LocalAdjCursor`].
@@ -1799,12 +2124,18 @@ impl OwnedCursorCore {
 /// the slot occupied forever (fail **closed**).
 pub struct AdjCursor {
     inner: OwnedCursorCore,
+    decode: AdjDecoder,
 }
 
 impl AdjCursor {
-    fn stream(cursor: SelectedOwnedTraversal, charge: Option<Reservation>) -> Self {
+    fn stream(
+        cursor: SelectedOwnedTraversal,
+        charge: Option<Reservation>,
+        decode: AdjDecoder,
+    ) -> Self {
         AdjCursor {
             inner: OwnedCursorCore::new(cursor, charge),
+            decode,
         }
     }
 }
@@ -1813,7 +2144,7 @@ impl Iterator for AdjCursor {
     /// `(edge, other, type)` — `other` is `dst` for an outgoing cursor, `src` for an incoming one.
     type Item = Result<(u64, u64, u32), StorageError>;
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next(decode_adj_entry)
+        self.inner.next(self.decode)
     }
 }
 
@@ -2070,6 +2401,15 @@ pub trait GraphStats {
     /// when there are no live nodes.
     fn avg_degree(&self, ty: Option<RelTypeId>) -> Result<f64, StorageError>;
     fn max_degree_upper_bound(&self) -> Result<u64, StorageError>;
+    /// The relationships of `ty` (of every type if `None`) in the directions `dirs` (0 out, 1 in)
+    /// held by up to `limit` nodes of `label`: their sum, and the number of nodes looked at.
+    fn label_degrees(
+        &self,
+        label: LabelId,
+        ty: Option<RelTypeId>,
+        dirs: &[u8],
+        limit: usize,
+    ) -> Result<(u64, u64), StorageError>;
 }
 
 /// Record reads (node/edge records + properties). Uses concrete return types (no `Box<dyn>`); the

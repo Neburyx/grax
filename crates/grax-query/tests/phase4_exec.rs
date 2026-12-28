@@ -301,7 +301,7 @@ fn rel_property_residual_filters_on_the_edge() {
 #[test]
 fn relationship_uniqueness_holds_end_to_end() {
     // One undirected-usable edge a—b. A 2-hop `Both` walk from a must not return to a by reusing
-    // that same edge (ADR-040 whole-pattern uniqueness), so the pattern yields no rows.
+    // that same edge (ADR-040: a clause uses a relationship once), so the pattern yields no rows.
     let authority =
         TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("uniqueness").unwrap());
     let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
@@ -561,11 +561,11 @@ fn relationship_uniqueness_resets_across_a_with_boundary() {
 }
 
 #[test]
-fn index_seek_residual_prunes_a_stale_entry() {
-    // A stale index entry (value "Ada" pointing at a node actually named "Zoe") must be pruned by
-    // the ADR-050 residual re-filter: seeking name='Ada' yields the candidate, the residual re-reads
-    // the node's real name ("Zoe") and rejects it → 0 rows. Proves the seek is a candidate generator
-    // and the original predicate is always re-applied, never assumed satisfied.
+fn an_index_entry_is_believed_and_a_scan_reads_the_record() {
+    // A wrong index entry (value "Ada" pointing at a node actually named "Zoe"). The entry answers
+    // the predicate it was sought by, so the record is not read to test it again: the database is
+    // damaged, and the seek reports what the index says, as a label scan reports what the label
+    // index says.
     let authority =
         TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("index-stale").unwrap());
     let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
@@ -601,11 +601,13 @@ fn index_seek_residual_prunes_a_stale_entry() {
     w.commit().unwrap();
 
     let rs = run(db, "MATCH (a:Person {name: 'Ada'}) RETURN a");
-    assert!(
-        rs.rows.is_empty(),
-        "the residual must reject the stale entry (zoe is not named Ada); got {:?}",
-        rs.rows
+    assert_eq!(rs.rows.len(), 1, "the entry is believed; got {:?}", rs.rows);
+    // A filter the entry does not answer still reads the record.
+    let rs = run(
+        db,
+        "MATCH (a:Person {name: 'Ada'}) WHERE a.name ENDS WITH 'da' RETURN a",
     );
+    assert!(rs.rows.is_empty(), "got {:?}", rs.rows);
 
     drop(borrowed);
     owned.close().unwrap();
@@ -656,8 +658,8 @@ fn parameters_substitute_and_unknown_errors() {
 
 #[test]
 fn index_seek_path_returns_the_same_answer_as_a_scan() {
-    // With an online index on :Person(name), the planner picks an IndexSeekScan; the ADR-050
-    // residual re-filter must still return exactly the matching node — identical to a label scan.
+    // With an online index on :Person(name), the planner picks an IndexSeekScan, which must return
+    // exactly the matching node — identical to a label scan.
     let authority =
         TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("index-seek").unwrap());
     let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
@@ -1983,4 +1985,27 @@ fn skip_and_limit_take_parameters_and_constant_expressions() {
                    RETURN n";
         assert_eq!(rows(src), vec![40]);
     });
+}
+
+/// `LIMIT` under an aggregate ends without pulling its input again.
+#[test]
+fn a_limit_under_an_aggregate_counts_the_one_collected_row() {
+    let target = TemporaryDatabaseTarget::reserve("limit-under-aggregate").expect("reserve");
+    let authority = TemporaryCleanupAuthority::new(target);
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path))
+        .expect("create the database");
+    let db = owned.handle();
+    let s = schema(db);
+    for name in ["a", "b"] {
+        let name = (s.name, Value::Str(name.to_owned()));
+        db.create_node(vec![s.person], props(&[name]))
+            .expect("node");
+    }
+    for src in [
+        "MATCH (n) WITH collect(n.name) AS xs LIMIT 1 RETURN count(*)",
+        "MATCH (n) WITH collect(n.name) AS xs ORDER BY xs LIMIT 1 RETURN count(*)",
+    ] {
+        let rs = run_with(db, src, &HashMap::new(), Caps::default()).expect(src);
+        assert_eq!(format!("{:?}", rs.rows), "[[Value(Int(1))]]", "{src}");
+    }
 }

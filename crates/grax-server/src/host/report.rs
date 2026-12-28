@@ -7,7 +7,8 @@ use super::{open, ExitClass};
 use crate::host_log::LogOutcome;
 use crate::hosted::{LateClose, ReleaseStatus};
 use crate::{
-    AwaitedWrite, ListenerOutcome, LogOutcomes, ShutdownReport, ShutdownStatus, WritesAtShutdown,
+    AwaitedWrite, ListenerOutcome, LogOutcomes, OperationAtShutdown, ShutdownReport,
+    ShutdownStatus, WritesAtShutdown,
 };
 
 /// The longest a request id is printed, between its quotes.
@@ -16,7 +17,7 @@ const ID_LIMIT: usize = 128;
 /// A bound listener's protocol and how it ended, or `None` if the run lost track of it.
 pub(super) type Ended = (&'static str, Option<ListenerOutcome>);
 
-/// What became of each log: the late close's word where it ran.
+/// What became of the log: the late close's word where it ran.
 pub(super) fn log_outcomes(
     report: &ShutdownReport,
     late: Option<&LateClose>,
@@ -50,26 +51,32 @@ pub(super) fn lines(
             "event=listener protocol={protocol} outcome={ended}"
         ));
     }
+    if let Some(operation) = report.operation_at_shutdown() {
+        lines.push(operation_line(operation));
+    }
     if let Some(late) = late {
         let drain = late.reader_drain();
         let drain = drain.map_or_else(|| "already_run".to_owned(), |drain| open::variant(&drain));
         lines.push(format!("event=late_close reader_drain={drain}"));
     }
     let logs = log_outcomes(report, late);
-    for (log, outcome) in [
-        ("service", logs.map(|logs| logs.service)),
-        ("host", logs.map(|logs| logs.host)),
-    ] {
-        let outcome =
-            outcome.map_or_else(|| "unknown".to_owned(), |outcome| open::variant(&outcome));
-        lines.push(format!("event=log_close log={log} outcome={outcome}"));
-    }
+    let outcome = logs.map_or_else(|| "unknown".to_owned(), |logs| open::variant(&logs.host));
+    lines.push(format!("event=log_close log=host outcome={outcome}"));
     let writes = match late {
         Some(late) => late.writes(),
         None => report.writes_at_shutdown(),
     };
     lines.extend(write_lines(writes));
     lines
+}
+
+/// The operation that shutdown found running, as it stood when the report was made: a late close
+/// does not revise it.
+pub(super) fn operation_line(operation: OperationAtShutdown) -> String {
+    let kind = open::variant(&operation.kind);
+    let outcome = open::variant(&operation.outcome);
+    let waited = operation.waited.as_millis();
+    format!("event=operation kind={kind} outcome={outcome} waited_ms={waited}")
 }
 
 /// One line for each write the record holds and one that counts them, or one that says there is
@@ -131,11 +138,8 @@ pub(super) fn result(
     late: Option<&LateClose>,
     listeners: &[Ended],
 ) -> &'static str {
-    let logs_closed = log_outcomes(report, late).is_some_and(|logs| {
-        [logs.service, logs.host]
-            .into_iter()
-            .all(|log| log == LogOutcome::Completed)
-    });
+    let logs_closed =
+        log_outcomes(report, late).is_some_and(|logs| logs.host == LogOutcome::Completed);
     let listeners_stopped = listeners
         .iter()
         .all(|&(_, ended)| ended == Some(ListenerOutcome::Stopped));

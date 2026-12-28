@@ -76,6 +76,8 @@ export type ReadinessHold = {
   remainingMs: bigint;
 };
 
+export type Readiness = Pick<Health, 'readiness' | 'reasons' | 'holds' | 'generation'>;
+
 export type Health = {
   state: (typeof SERVICE_STATES)[number];
   activeReads: bigint;
@@ -203,6 +205,15 @@ function holdsOf(text: string, node: Node, listed: ReadinessReason[]): Readiness
     after = at;
     return { reason, conditionObserved, remainingMs };
   });
+}
+
+/** The `GET /ready` document: the readiness members of `Health`, each required. */
+export function decodeReadiness(text: string): Readiness {
+  const members = versioned(text, 'readiness', 'reasons', 'holds', 'generation');
+  const verdict = verdictOf(text, member(members, 'readiness'), member(members, 'reasons'));
+  const generation = unsigned(text, member(members, 'generation'), U64_MAX);
+  const holds = holdsOf(text, member(members, 'holds'), verdict.reasons);
+  return { ...verdict, holds, generation };
 }
 
 export function decodeHealth(text: string): Health {

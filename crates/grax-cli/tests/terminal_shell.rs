@@ -5780,3 +5780,99 @@ fn a_statement_over_a_bound_is_named_and_the_session_stays_usable() {
     authority.checked_cleanup().unwrap();
     let _ = std::fs::remove_file(history_path);
 }
+
+/// A server that accepts, reads the request and never answers. Each accepted request's first line is
+/// reported on the channel; the connections stay open until the test process ends.
+fn start_silent_server() -> (String, std::sync::mpsc::Receiver<String>) {
+    use std::io::BufRead as _;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let url = format!(
+        "http://{}",
+        listener.local_addr().expect("loopback address")
+    );
+    let (requests, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for mut stream in listener.incoming().flatten() {
+            let mut line = String::new();
+            let mut reader = std::io::BufReader::new(&mut stream);
+            let _ = reader.read_line(&mut line);
+            let line = line.trim_end().to_string();
+            held.push(stream);
+            if requests.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    (url, received)
+}
+
+#[test]
+fn terminal_sigint_ends_an_unanswered_administration_command() {
+    let (url, received) = start_silent_server();
+    let history_path = tmp("sigint-admin-history");
+    let script_path = tmp("sigint-admin-script");
+    std::fs::write(&script_path, ":schema\nRETURN 1;\n").unwrap();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_grax"));
+    command.args(["connect", &url]);
+    command.env("GRAX_HISTORY_FILE", &history_path);
+    let mut session = spawn_grax_pty(command);
+    session
+        .expect("grax> ")
+        .unwrap_or_else(|e| panic!("timed out waiting for the initial prompt: {e}"));
+    // Well under the response bound, so only Ctrl-C can have ended the command.
+    session.set_expect_timeout(Some(Duration::from_secs(10)));
+
+    let source = format!(":source {}", script_path.display());
+    for (line, path, name) in [
+        (":schema", "/schema", ":schema"),
+        (":indexes", "/indexes", ":indexes"),
+        (":index-job 7", "/index-jobs/7", ":index-job"),
+        (source.as_str(), "/schema", ":schema"),
+    ] {
+        session
+            .send_line(line)
+            .unwrap_or_else(|e| panic!("failed to send {line:?}: {e}"));
+        // Read the echo first: the line editor drains its output before the line is dispatched.
+        session
+            .expect("\r\n")
+            .unwrap_or_else(|e| panic!("no echo for {line:?}: {e}"));
+        let request = received
+            .recv_timeout(EXPECT_TIMEOUT)
+            .unwrap_or_else(|e| panic!("no request arrived for {line:?}: {e}"));
+        assert_eq!(request, format!("GET {path} HTTP/1.1"));
+        session
+            .send("\x03")
+            .unwrap_or_else(|e| panic!("failed to send Ctrl-C to {line:?}: {e}"));
+        let message = format!(
+            r"error: {name} failed: interrupted before {} answered; nothing was changed",
+            regex_escape(&url)
+        );
+        session
+            .expect(Regex(&message))
+            .unwrap_or_else(|e| panic!("Ctrl-C did not end {line:?}: {e}"));
+        session
+            .expect("grax> ")
+            .unwrap_or_else(|e| panic!("no prompt after interrupting {line:?}: {e}"));
+    }
+    // The interrupted script did not go on to its statement.
+    assert!(
+        received.try_recv().is_err(),
+        "an interrupted script must send nothing further"
+    );
+
+    session
+        .send_line(":quit")
+        .unwrap_or_else(|e| panic!("failed to send :quit: {e}"));
+    session
+        .expect(Eof)
+        .unwrap_or_else(|e| panic!("timed out waiting for exit: {e}"));
+    let _ = std::fs::remove_file(&history_path);
+    let _ = std::fs::remove_file(&script_path);
+}
+
+fn regex_escape(text: &str) -> String {
+    text.replace('.', r"\.")
+}

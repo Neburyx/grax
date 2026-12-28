@@ -30,6 +30,8 @@ mod querylog;
 mod redact;
 mod span;
 mod statement;
+mod statement_catalog;
+mod stored_count;
 
 pub use ast::{BinaryOp, Expr, ExprKind, UnaryOp};
 pub use bind::{
@@ -49,10 +51,10 @@ pub use capability::{
 };
 pub use ddl::{ddl_job_status, execute_create_index, execute_ddl, execute_drop_index, DdlOutcome};
 pub use dispatch::{
-    dispatch_parsed_statement, dispatch_statement, execute_dispatched_statement, execute_statement,
-    DispatchError, DispatchedStatement,
+    dispatch_parsed_statement, dispatch_parsed_statement_controlled, dispatch_statement,
+    execute_dispatched_statement, execute_statement, DispatchError, DispatchedStatement,
 };
-pub use eval::{eval, eval_predicate, EvalCtx};
+pub use eval::{eval, eval_predicate, EvalCtx, InSets};
 pub use execute::{
     drive_plan_into_sink, execute, execute_chunked_into_sink, execute_chunked_into_sink_logged,
     execute_chunked_into_sink_logged_product, execute_chunked_into_sink_product, execute_into_sink,
@@ -67,7 +69,7 @@ pub use execute::{
     execute_write_and_commit_logged_with, execute_write_and_commit_logged_with_entry,
     execute_write_and_commit_logged_with_fallible_entry, execute_write_and_commit_with,
     execute_write_logged, execute_write_logged_controlled, execute_write_logged_controlled_product,
-    execute_write_product, ChunkSink, ExecError, ExecSink, ResultSet,
+    execute_write_product, ChunkSink, ExecError, ExecSink, ResultSet, StatementRecords,
 };
 pub use explain::{render_plan, render_plan_logged, PlanArg, PlanDocument, PlanNode};
 // Re-export the traversal `Caps` construction so a downstream crate that only depends on `grax-query`
@@ -99,7 +101,8 @@ pub use physical::{
 };
 pub use prepare::{
     first_unbound_parameter, intern_names_matched_after_written, prepare_statement,
-    prepare_statement_with_product, prepare_write_statement, PrepareError, PreparedStatement,
+    prepare_statement_with_product, prepare_statement_with_values, prepare_write_statement,
+    prepare_write_statement_with_values, PrepareError, PreparedStatement,
 };
 pub use profile::{ProfileOutcome, ProfiledNode, ProfiledPlanDocument};
 pub use querylog::{log_query_panic, QueryLogCtx, QueryLogOpts};

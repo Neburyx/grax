@@ -3,7 +3,7 @@
 //! drives it to a [`ResultSet`].
 //!
 //! **What this slice covers:** the read path — `AllNodesScan`/`LabelScan`/`IndexSeekScan` seeds (the
-//! last over [`grax_index::prop_seek`] + the ADR-050 residual re-filter), `Expand`/`ExpandInto`/
+//! last over [`grax_index::prop_seek`] + a residual filter for what the seek does not prove), `Expand`/`ExpandInto`/
 //! `VarLengthExpand` (including ADR-067 bound-set closure), residual property/label filters and
 //! `WHERE` as [`grax_traverse::Filter`] keep-closures over the [`crate::eval`] evaluator, `SKIP`/
 //! `LIMIT`, non-aggregate/non-`DISTINCT` `RETURN`/`WITH` projection, the multi-segment `WITH`-fold
@@ -20,32 +20,35 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::ops::Bound;
+use std::rc::Rc;
 use std::time::Instant;
 
 use grax_core::cmp::{self, Trilean};
 use grax_core::{
     CancellationToken, DatabaseId, Deadline, LabelId, MemoryGovernor, MemoryOwner, NodeId,
-    PropKeyId, RelTypeId, ResourceLimit, Value,
+    PropKeyId, RelTypeId, Reservation, ResourceLimit, Value,
 };
 #[cfg(test)]
 use grax_index::prepare_prop_seek;
 use grax_index::{
-    prepare_selected_prop_seek, selected_index_status, IndexKey, Predicate, PrepareOutcome,
-    PreparedPropSeek, RangeBound, SelectedIndex, SelectedIndexStatus,
+    prepare_encoded_eq_seek, prepare_selected_prop_seek, selected_index_status, IndexKey,
+    Predicate, PrepareOutcome, PreparedPropSeek, PropSeek, RangeBound, SelectedIndex,
+    SelectedIndexStatus,
 };
 use grax_storage::{
-    Catalog, LocalRead, LocalTraversalReadProduct, QueryReadProduct, RefCatalog,
+    Catalog, IndexReadProduct, LocalRead, LocalTraversalReadProduct, QueryReadProduct, RefCatalog,
     TopologyReadProduct, WriteTxn,
 };
 use grax_topology::{StoreProductTopology, Topology};
 use grax_traverse::{
     map_write_error, AfterWrites, AggColumn, AggKind, Aggregate, AllNodesScan, AppliedSeekFn,
     ApplySeek, ApplyUnwind, BoundSet, Caps, CollectProfile, Create, CreateEdgeSpec, CreateNodeSpec,
-    Delete, Distinct, Eager, ExecCtx, Expand, ExpandInto, Filter, Frame, GroupColumn, IntoTarget,
-    LabelScan, Limit, MaterializeResults, NoProfile, NodesByIds, OpId, Operator,
-    Predicate as KeepFn, ProfileSink, Project, ProjectFn, Remove, RemoveItemSpec, ResultRow,
-    ScopeMark, SetItemSpec, SetProp, SingleRow, Skip, Sort, SortColumn, Timed, TraverseError,
-    UnwindSource, VarLengthExpand, VarTarget, WriteClause,
+    Delete, Distinct, Eager, ExecCtx, Expand, ExpandInto, Filter, Frame, GroupColumn, IndexSeek,
+    IntoTarget, ItemFn, LabelScan, Limit, MaterializeResults, NoProfile, NodesByIds, OpId,
+    Operator, Predicate as KeepFn, ProfileSink, Project, ProjectFn, Remove, RemoveItemSpec,
+    ResultRow, ScopeMark, SeekCandidates, SeekOpenFn, SetItemSpec, SetProp, SingleRow, Skip, Sort,
+    SortColumn, StoredCount, Timed, TotalFn, TraverseError, UnwindExpr, UnwindSource,
+    VarLengthExpand, VarTarget, WriteClause,
 };
 
 use crate::ast::{Expr, ExprKind};
@@ -54,10 +57,19 @@ use crate::bind::{
     BoundRemoveClause, BoundRemoveItem, BoundSetClause, BoundSetItem, BoundValueAnchorSource,
     NodeBinding, Slot,
 };
-use crate::eval::{eval, eval_predicate, EvalCtx};
+use crate::eval::{
+    eval, eval_predicate, pred_eq_cell, property_of, read_edge_prop, read_node_prop, EvalCtx,
+    InSets, ParameterSets,
+};
 use crate::explain::render_plan_with_caps;
 use crate::logical::AggregateItem;
-use crate::optimize::{SeekAtom, SeekSource, ValueSource};
+use crate::optimize::{
+    can_equal, list_source, match_pushed_in, Items, ListSource, SeekAtom, SeekSource, ValueSource,
+};
+use crate::optimize::{
+    match_pushed_equality, match_pushed_prefix, match_pushed_range, value_source_candidate,
+    Candidate, RangeAtomKind,
+};
 use crate::pattern::Direction as PatternDirection;
 use crate::physical::{
     PhysicalCloseTarget, PhysicalOp, PhysicalParsedStatement, PhysicalPlan, PhysicalStatement,
@@ -66,6 +78,8 @@ use crate::physical::{
 use crate::profile::{annotate, ProfileOutcome};
 use crate::querylog::{log_query, QueryLogCtx};
 use crate::statement::{OrderItem, ReturnItem};
+use crate::statement_catalog::StatementCatalog;
+use crate::stored_count::{skipped_operators, stored_total, Total};
 
 /// The tabular result of a read query: one column name per `RETURN` item, plus the produced rows
 /// (owned, snapshot-free [`grax_core::ResultCell`]s — `Send + 'static`, from `MaterializeResults`).
@@ -150,6 +164,20 @@ pub enum ExecError {
     /// A plan shape a later slice owns (see this module's top doc).
     #[error("unsupported in this slice: {0}")]
     Unsupported(&'static str),
+    /// A `MATCH` looks a node up by a value from `UNWIND` or `WITH`, and no online index serves it.
+    #[error(
+        "MATCH on a value from UNWIND or WITH needs an online index on {0}: create it with \
+         CREATE INDEX ON and wait until it is online"
+    )]
+    MissingIndex(String),
+    /// A sort key is written as an item, reads a variable renamed onto a name, and takes a
+    /// property, label or function result from a name that a computed item of the same clause hides
+    /// (`b AS a, a.k AS b ... ORDER BY b.k + a.k`), so neither the old nor the new names fit it.
+    #[error(
+        "ORDER BY mixes old and new names and reads '{0}', which this clause gives a computed \
+         value: give that item another alias"
+    )]
+    HiddenSortName(String),
     /// `CREATE INDEX`/`DROP INDEX` was attempted through a `WriteTxn`-mediated entrypoint
     /// (`execute_write`/`execute_write_and_commit`) instead of [`crate::execute_ddl`]. V1
     /// index DDL is auto-commit only —
@@ -175,7 +203,9 @@ impl ExecError {
         match self {
             ExecError::UnknownParameter(_) => grax_core::ErrorCode::UnknownParameter,
             ExecError::InvalidSkipLimit(_) => grax_core::ErrorCode::InvalidArgument,
-            ExecError::Unsupported(_) => grax_core::ErrorCode::UnsupportedStatement,
+            ExecError::Unsupported(_)
+            | ExecError::MissingIndex(_)
+            | ExecError::HiddenSortName(_) => grax_core::ErrorCode::UnsupportedStatement,
             ExecError::DdlRequiresAutoCommit => grax_core::ErrorCode::DdlRequiresAutoCommit,
             ExecError::Traverse(source) => source.code(),
             ExecError::Storage(source) => source.code(),
@@ -204,19 +234,25 @@ enum Check {
     },
     /// A pushed-down `WHERE` conjunct (self-contained — references its variables by name).
     Where { expr: Expr },
+    /// A `Where` conjunct that only tests the label of the node in `slot`, the label's id already
+    /// looked up. `expr` answers for anything else the slot holds.
+    WhereLabel {
+        slot: usize,
+        label: LabelId,
+        expr: Expr,
+    },
     /// A statically-unsatisfiable check (an un-interned inline property key). Unreachable in
     /// practice — `has_unknown_name` short-circuits such a pattern to `EmptyScan` before lowering —
     /// but kept total: this simply drops every row rather than assuming the short-circuit fired.
     Never,
 }
 
-/// Core-P6B sub-slice 1c: converts a [`grax_index::IndexError`] into a [`TraverseError`] for
-/// `ApplySeek`'s own per-row seek closure, which (unlike `compile_index_seek`, running at compile
-/// time inside a function returning [`ExecError`], which already has its own dedicated
-/// `ExecError::Index` variant) executes inside a `grax_traverse::Operator::next()` body and can only
-/// return `TraverseError` — a type `grax-traverse` owns and which must never gain a dependency on
-/// `grax-index`. `IndexError::
-/// Storage` converts losslessly via the identical `StorageError` both error types already wrap.
+/// Converts a [`grax_index::IndexError`] into a [`TraverseError`]: in `ApplySeek`'s per-row
+/// closure, in the driving [`IndexSeek`]'s open and reads, and for the errors of `build_set`'s
+/// iterator (its open uses `?` directly). An `Operator::next()` body can only return
+/// `TraverseError`, a type `grax-traverse` owns and which must never gain a dependency on
+/// `grax-index`. `IndexError::Storage` converts losslessly via the identical `StorageError` both
+/// error types already wrap.
 /// `IndexError::Encoding` (a corrupted on-disk index — effectively unreachable in correct operation)
 /// reuses `TraverseError::Dangling`'s own already-documented "impossible invariant, classify as
 /// `InternalError`" bucket rather than inventing a new variant (and a new cross-layer dependency)
@@ -232,32 +268,37 @@ fn correlated_value<R: QueryReadProduct>(
     source: &BoundValueAnchorSource,
     frame: &Frame,
     view: &R,
+    catalog: &dyn Catalog,
     db: DatabaseId,
+    writing: bool,
 ) -> Result<Option<Value>, TraverseError> {
     let value = match source {
         BoundValueAnchorSource::OtherSlot(slot) => match frame.get(slot.0) {
             grax_traverse::EvalCell::Value(value) => Some(value.clone()),
             _ => None,
         },
-        BoundValueAnchorSource::OtherField { slot, field } => match frame.get(slot.0) {
-            grax_traverse::EvalCell::Value(Value::Map(values)) => values.get(field).cloned(),
-            grax_traverse::EvalCell::Map(values) => match values.get(field) {
-                Some(grax_traverse::EvalCell::Value(value)) => Some(value.clone()),
+        BoundValueAnchorSource::OtherField { slot, field } => {
+            match property_of(frame.get(slot.0), field, view, catalog, db, writing)? {
+                grax_traverse::EvalCell::Value(value) => Some(value),
                 _ => None,
-            },
-            _ => None,
-        },
+            }
+        }
         BoundValueAnchorSource::NodeProperty { slot, property } => {
-            let BoundPropKey::Known(property) = property else {
+            let cell = frame.get(slot.0);
+            let grax_traverse::EvalCell::NodeRef(node) = cell else {
                 return Ok(None);
             };
-            let grax_traverse::EvalCell::NodeRef(node) = frame.get(slot.0) else {
-                return Ok(None);
-            };
-            let snapshot = view
-                .node(*node, db)?
-                .ok_or(TraverseError::Dangling("node"))?;
-            snapshot.props.get(property).cloned()
+            match property {
+                BoundPropKey::Known(property) => view
+                    .node_property(*node, *property)?
+                    .ok_or(TraverseError::DanglingNode(*node))?,
+                BoundPropKey::Unknown(name) => {
+                    match property_of(cell, name, view, catalog, db, writing)? {
+                        grax_traverse::EvalCell::Value(value) => Some(value),
+                        _ => None,
+                    }
+                }
+            }
         }
     };
     Ok(value.filter(|value| !matches!(value, Value::Null)))
@@ -267,11 +308,13 @@ fn correlated_equality_value<R: QueryReadProduct>(
     sources: &[BoundValueAnchorSource],
     frame: &Frame,
     view: &R,
+    catalog: &dyn Catalog,
     db: DatabaseId,
+    writing: bool,
 ) -> Result<Option<Value>, TraverseError> {
     let mut equality = None;
     for source in sources {
-        let Some(value) = correlated_value(source, frame, view, db)? else {
+        let Some(value) = correlated_value(source, frame, view, catalog, db, writing)? else {
             return Ok(None);
         };
         match &equality {
@@ -316,13 +359,130 @@ pub(crate) fn parameter_resolution_count() -> u32 {
 /// bytes but no cursor; empty is a predicate fact; fallback means the selected index cannot safely
 /// supply candidates and the caller must enumerate the key's label instead.
 enum ResolvedSeek {
-    Prepared(PreparedPropSeek),
+    /// With the predicate the range was made from: every node the seek yields satisfies it.
+    Prepared(PreparedPropSeek, Predicate),
+    /// One seek for each value of a list.
+    Each(Rc<Sought>),
     ProvablyEmpty,
     ScanFallback,
 }
 
-enum ResolvedAtom {
+/// What holds of every node a seek yields.
+enum Proof {
+    Matches(Predicate),
+    /// The property equals one of the values of a list.
+    OneOf(Rc<Sought>),
+}
+
+/// The values of a list that are sought, each once and in index order, by their keys.
+struct Sought {
+    selected: SelectedIndex,
+    from: ListSource,
+    keys: Vec<Box<[u8]>>,
+    /// Held as long as the keys are.
+    _charge: Option<Reservation>,
+}
+
+/// What preparing a list answers to; the planner has none of it.
+#[derive(Default)]
+struct Limits<'a> {
+    governor: Option<&'a MemoryGovernor>,
+    cancel: Option<&'a CancellationToken>,
+    deadline: Option<Deadline>,
+}
+
+impl Limits<'_> {
+    fn check(&self) -> Result<(), TraverseError> {
+        if self.cancel.is_some_and(|c| c.is_cancelled()) {
+            return Err(TraverseError::Cancelled);
+        }
+        if self.deadline.is_some_and(|d| d.is_expired()) {
+            return Err(TraverseError::DeadlineExceeded);
+        }
+        Ok(())
+    }
+}
+
+impl ResolvedSeek {
+    /// What holds of every node the seek yields. A fallback scan proves nothing, and an empty
+    /// seek yields none.
+    fn proof(&self) -> Option<Proof> {
+        match self {
+            Self::Prepared(_, answered) => Some(Proof::Matches(answered.clone())),
+            Self::Each(sought) => Some(Proof::OneOf(sought.clone())),
+            Self::ProvablyEmpty | Self::ScanFallback => None,
+        }
+    }
+}
+
+/// What a filter asks of the sought property.
+#[derive(Clone, Copy, PartialEq)]
+enum Asked {
+    Eq,
+    Prefix,
+    Range(RangeAtomKind),
+    In,
+}
+
+/// Whether every value the seek yields is in the list `asked`: the list sought is that list, or
+/// the one value sought is in it. Another list is left to the filter rather than encoded again.
+fn list_proven(proof: &Proof, asked: &Expr, params: &HashMap<String, Value>) -> bool {
+    let Some(asked) = list_source(asked) else {
+        return false;
+    };
+    match proof {
+        Proof::OneOf(sought) => sought.from.same_as(&asked),
+        Proof::Matches(Predicate::Eq(sought)) => asked.values(params).is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| cmp::pred_eq(sought, item) == Trilean::True)
+        }),
+        Proof::Matches(_) => false,
+    }
+}
+
+/// Whether every value that satisfies `seek` also satisfies `asked` of `value`, so that the test
+/// cannot drop a row. `false` when in doubt: the filter then stays.
+fn seek_implies(proof: &Proof, asked: Asked, value: &Value) -> bool {
+    let seek = match proof {
+        Proof::Matches(seek) => seek,
+        Proof::OneOf(sought) => {
+            return matches!(asked, Asked::Eq)
+                && sought.keys.len() == 1
+                && grax_storage::order_key::encode(value).is_ok_and(|key| *key == *sought.keys[0]);
+        }
+    };
+    match (seek, asked) {
+        (Predicate::Eq(sought), Asked::Eq) => cmp::pred_eq(sought, value) == Trilean::True,
+        (Predicate::Prefix(sought), Asked::Prefix) => {
+            matches!(value, Value::Str(prefix) if sought.starts_with(prefix.as_str()))
+        }
+        (Predicate::Range { lo, hi }, Asked::Range(kind)) => {
+            // The seek's end on the same side must be at least as tight.
+            let (end, inclusive, inside) = match kind {
+                RangeAtomKind::Lower { inclusive } => (lo, inclusive, std::cmp::Ordering::Greater),
+                RangeAtomKind::Upper { inclusive } => (hi, inclusive, std::cmp::Ordering::Less),
+            };
+            let (bound, bound_included) = match end {
+                Bound::Included(bound) => (bound, true),
+                Bound::Excluded(bound) => (bound, false),
+                Bound::Unbounded => return false,
+            };
+            if !valid_range_bound(value) || range_domain(bound) != range_domain(value) {
+                return false;
+            }
+            match cmp::total_cmp(bound, value) {
+                std::cmp::Ordering::Equal => inclusive || !bound_included,
+                order => order == inside,
+            }
+        }
+        _ => false,
+    }
+}
+
+enum ResolvedAtom<'a> {
     Eq(Value),
+    In(&'a ListSource),
     Prefix(Value),
     Lower {
         atom_index: usize,
@@ -353,20 +513,150 @@ fn resolve_seek_source<R: QueryReadProduct>(
     cache: &ParamCache,
     view: &R,
     key: IndexKey,
-) -> Result<ResolvedSeek, grax_index::IndexError> {
-    resolve_seek_source_with(source, params, cache, |predicate| {
-        prepare_prop_seek(view, key, predicate)
+) -> Result<ResolvedSeek, ExecError> {
+    resolve_seek_source_with(
+        source,
+        params,
+        cache,
+        |predicate| prepare_prop_seek(view, key, predicate),
+        |from, items| match grax_index::Index::selected_index(
+            &grax_index::PropIndex::new(view),
+            key,
+        ) {
+            Some(selected) => seek_each(from, items, selected, &Limits::default()),
+            None => Ok(ResolvedSeek::ScanFallback),
+        },
+    )
+}
+
+/// What execution will do for `source`, as far as the planner can tell.
+pub(crate) enum PlannedSeek {
+    Seek(Predicate),
+    /// One seek for each value of a list.
+    Each,
+    /// Nothing can match.
+    Empty,
+    /// The label is scanned, the index not being able to hold the bounds.
+    Scan,
+}
+
+/// [`PlannedSeek`] under the parameter values the planner holds; `None` when a value is not known.
+pub(crate) fn planned_seek(
+    source: &SeekSource,
+    params: &HashMap<String, Value>,
+    selected: SelectedIndex,
+) -> Option<PlannedSeek> {
+    let SeekSource::Conjuncts(atoms) = source;
+    let known = atoms.iter().all(|atom| {
+        let value = match atom {
+            SeekAtom::In(list) => return list.values(params).is_some(),
+            SeekAtom::Eq(value)
+            | SeekAtom::Prefix(value)
+            | SeekAtom::Lower { value, .. }
+            | SeekAtom::Upper { value, .. } => value,
+        };
+        match value {
+            ValueSource::Literal(_) => true,
+            ValueSource::Parameter(name) => params.contains_key(name),
+            ValueSource::Correlated(_) => false,
+        }
+    });
+    if !known {
+        return None;
+    }
+    // A list is priced by the planner itself; its values are not encoded here.
+    if atoms.iter().any(|atom| matches!(atom, SeekAtom::In(_))) {
+        return Some(PlannedSeek::Each);
+    }
+    let resolved = resolve_seek_source_with(
+        source,
+        params,
+        &ParamCache::default(),
+        |predicate| Ok(Some(prepare_selected_prop_seek(selected, predicate))),
+        |_, _| unreachable!("no list is left to seek"),
+    )
+    .ok()?;
+    Some(match resolved {
+        ResolvedSeek::Prepared(_, asked) => PlannedSeek::Seek(asked),
+        ResolvedSeek::Each(_) => PlannedSeek::Each,
+        ResolvedSeek::ProvablyEmpty => PlannedSeek::Empty,
+        ResolvedSeek::ScanFallback => PlannedSeek::Scan,
     })
 }
 
-fn resolve_seek_source_with<F>(
+/// The bytes charged for each value of a list that is sought, beside the bytes of its text.
+const SOUGHT_VALUE_BYTES: usize = 64;
+/// Left free when a list is charged, for the cursor the first seek opens.
+const FIRST_CURSOR_BYTES: usize = 16 * 1024;
+/// Values encoded between two looks at cancellation and the deadline.
+const VALUES_PER_CHECK: usize = 1024;
+
+/// The keys to seek for one list. A list that does not fit in the statement's memory is not
+/// sought.
+fn seek_each(
+    from: &ListSource,
+    items: Items<'_>,
+    selected: SelectedIndex,
+    limits: &Limits<'_>,
+) -> Result<ResolvedSeek, ExecError> {
+    limits.check()?;
+    let bytes = items.iter().fold(0_usize, |bytes, item| {
+        let text = match item {
+            // A zero byte is two in a key.
+            Value::Str(text) => text.len() + text.bytes().filter(|&b| b == 0).count(),
+            _ => 0,
+        };
+        bytes
+            .saturating_add(SOUGHT_VALUE_BYTES)
+            .saturating_add(text)
+    });
+    let charge = match limits.governor {
+        Some(governor) => {
+            let charge = governor.try_reserve(MemoryOwner::Query, bytes);
+            match (
+                charge,
+                governor.try_reserve(MemoryOwner::Query, FIRST_CURSOR_BYTES),
+            ) {
+                (Ok(charge), Ok(_)) => Some(charge),
+                _ => return Ok(ResolvedSeek::ScanFallback),
+            }
+        }
+        None => None,
+    };
+    let mut keys = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        if i % VALUES_PER_CHECK == 0 {
+            limits.check()?;
+        }
+        // A value with no key is in no index, as for `=`.
+        if can_equal(item) {
+            let key = grax_storage::order_key::encode(item).ok();
+            keys.extend(key.map(Vec::into_boxed_slice));
+        }
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    if keys.is_empty() {
+        return Ok(ResolvedSeek::ProvablyEmpty);
+    }
+    Ok(ResolvedSeek::Each(Rc::new(Sought {
+        selected,
+        from: from.clone(),
+        keys,
+        _charge: charge,
+    })))
+}
+
+fn resolve_seek_source_with<F, L>(
     source: &SeekSource,
     params: &HashMap<String, Value>,
     cache: &ParamCache,
     mut prepare: F,
-) -> Result<ResolvedSeek, grax_index::IndexError>
+    seek_list: L,
+) -> Result<ResolvedSeek, ExecError>
 where
     F: FnMut(&Predicate) -> Result<Option<PrepareOutcome>, grax_index::IndexError>,
+    L: Fn(&ListSource, Items<'_>) -> Result<ResolvedSeek, ExecError>,
 {
     let SeekSource::Conjuncts(atoms) = source;
     let resolved: Vec<ResolvedAtom> = atoms
@@ -377,6 +667,7 @@ where
             SeekAtom::Prefix(source) => {
                 ResolvedAtom::Prefix(resolve_value_source(source, params, cache))
             }
+            SeekAtom::In(list) => ResolvedAtom::In(list),
             SeekAtom::Lower { value, inclusive } => ResolvedAtom::Lower {
                 atom_index,
                 value: resolve_value_source(value, params, cache),
@@ -392,8 +683,10 @@ where
 
     let mut equality: Option<Value> = None;
     let mut prefix: Option<String> = None;
+    let mut lists = Vec::new();
     for atom in &resolved {
         match atom {
+            ResolvedAtom::In(list) => lists.push(*list),
             ResolvedAtom::Eq(value) => match &equality {
                 Some(first) if cmp::total_cmp(first, value).is_ne() => {
                     return Ok(ResolvedSeek::ProvablyEmpty);
@@ -417,6 +710,18 @@ where
                     return Ok(ResolvedSeek::ProvablyEmpty);
                 }
             }
+        }
+    }
+
+    // An equality wins over a list, and the shortest list is the one the planner priced.
+    if equality.is_none() && !lists.is_empty() {
+        let shortest = lists
+            .iter()
+            .filter_map(|&list| list.values(params).map(|items| (list, items)))
+            .filter(|(_, items)| items.seekable())
+            .min_by_key(|(_, items)| items.len());
+        if let Some((list, items)) = shortest {
+            return seek_list(list, items);
         }
     }
 
@@ -471,7 +776,7 @@ where
         };
         match prepare(&predicate)? {
             Some(PrepareOutcome::Prepared(prepared)) => {
-                return Ok(ResolvedSeek::Prepared(prepared));
+                return Ok(ResolvedSeek::Prepared(prepared, predicate));
             }
             Some(PrepareOutcome::ProvablyEmpty) => return Ok(ResolvedSeek::ProvablyEmpty),
             None => return Ok(ResolvedSeek::ScanFallback),
@@ -496,6 +801,71 @@ where
     }
 }
 
+/// The candidates of one seek after another, one cursor open at a time.
+struct EachSeek<'read, R: IndexReadProduct + 'read> {
+    view: &'read R,
+    sought: Rc<Sought>,
+    next: usize,
+    open: Option<PropSeek<'read, R>>,
+    governor: MemoryGovernor,
+    cancel: Option<CancellationToken>,
+    deadline: Option<Deadline>,
+}
+
+impl<'read, R: IndexReadProduct + 'read> EachSeek<'read, R> {
+    fn open_next(&mut self) -> Result<bool, TraverseError> {
+        let Some(key) = self.sought.keys.get(self.next) else {
+            return Ok(false);
+        };
+        self.next += 1;
+        // Values no node has yield nothing, so the caller does not see them pass.
+        Limits {
+            governor: None,
+            cancel: self.cancel.as_ref(),
+            deadline: self.deadline,
+        }
+        .check()?;
+        let seek = prepare_encoded_eq_seek(self.sought.selected, key);
+        let open = seek.open(self.view, Some(&self.governor));
+        self.open = Some(open.map_err(index_error_to_traverse)?);
+        Ok(true)
+    }
+
+    /// The same seeks from the first, for the next input row.
+    fn restarted(&self) -> Self {
+        Self {
+            view: self.view,
+            sought: self.sought.clone(),
+            next: 0,
+            open: None,
+            governor: self.governor.clone(),
+            cancel: self.cancel.clone(),
+            deadline: self.deadline,
+        }
+    }
+}
+
+impl<'read, R: IndexReadProduct + 'read> Iterator for EachSeek<'read, R> {
+    type Item = Result<NodeId, TraverseError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(found) = self.open.as_mut().and_then(Iterator::next) {
+                return Some(found.map_err(index_error_to_traverse));
+            }
+            self.open = None;
+            match self.open_next() {
+                Ok(true) => {}
+                Ok(false) => return None,
+                Err(error) => {
+                    self.next = self.sought.keys.len();
+                    return Some(Err(error));
+                }
+            }
+        }
+    }
+}
+
 /// Resolve one ordinary seek against the exact generation retained by planning, then apply the
 /// execution snapshot's once-only lifecycle disposition. Predicate/value folding still occurs for
 /// an unavailable target so statement parameters keep their established once-per-execution
@@ -506,23 +876,19 @@ fn resolve_selected_seek_source<R: QueryReadProduct>(
     cache: &ParamCache,
     view: &R,
     selected: SelectedIndex,
-) -> Result<ResolvedSeek, grax_index::IndexError> {
+    limits: &Limits<'_>,
+) -> Result<ResolvedSeek, ExecError> {
     let status = selected_index_status(view, selected)?;
-    let resolved = resolve_seek_source_against_selected(source, params, cache, selected)?;
+    let resolved = resolve_seek_source_with(
+        source,
+        params,
+        cache,
+        |predicate| Ok(Some(prepare_selected_prop_seek(selected, predicate))),
+        |from, items| seek_each(from, items, selected, limits),
+    )?;
     Ok(match status {
         SelectedIndexStatus::Usable => resolved,
         SelectedIndexStatus::Unavailable => ResolvedSeek::ScanFallback,
-    })
-}
-
-fn resolve_seek_source_against_selected(
-    source: &SeekSource,
-    params: &HashMap<String, Value>,
-    cache: &ParamCache,
-    selected: SelectedIndex,
-) -> Result<ResolvedSeek, grax_index::IndexError> {
-    resolve_seek_source_with(source, params, cache, |predicate| {
-        Ok(Some(prepare_selected_prop_seek(selected, predicate)))
     })
 }
 
@@ -1066,7 +1432,9 @@ where
     // One shared cache across both compiles below, so a statement parameter is resolved from
     // `params` at most once for this whole execution -- never once per compile (`ParamCache`'s own
     // doc).
+    let _records = StatementRecords(read);
     let param_cache = ParamCache::default();
+    let names = StatementCatalog::new(catalog, writes(physical));
 
     let n_ops = {
         let dummy = NoProfile;
@@ -1075,7 +1443,7 @@ where
             scopes,
             read,
             topology,
-            catalog,
+            &names,
             params,
             &param_cache,
             db,
@@ -1099,7 +1467,7 @@ where
         scopes,
         read,
         topology,
-        catalog,
+        &names,
         params,
         &param_cache,
         db,
@@ -2044,9 +2412,13 @@ where
         rel_count: 0,
         incoming: None,
         writes: Vec::new(),
+        writing: writes(physical),
+        parameter_sets: ParameterSets::default(),
         cur_scope: &EMPTY_SCOPE,
         next_scope: None,
+        sorted_items: Vec::new(),
         terminal: false,
+        ends_in_delete: false,
         outputs: Vec::new(),
         columns: Vec::new(),
         timed,
@@ -2060,6 +2432,7 @@ where
         cx.cur_scope = &scopes[i];
         cx.next_scope = scopes.get(i + 1);
         cx.terminal = i + 1 == n;
+        cx.ends_in_delete = cx.terminal && matches!(seg, PhysicalPlan::Delete { .. });
         prev = Some(cx.compile_plan(seg)?);
     }
     let mut root = prev.expect("a query has at least one segment");
@@ -2277,13 +2650,15 @@ where
 {
     // One compile per call, so a call-local cache is sufficient here (see `ParamCache`'s own doc —
     // cross-compile sharing only matters for `execute_profile_inner`'s two independent compiles).
+    let _records = StatementRecords(read);
     let param_cache = ParamCache::default();
+    let names = StatementCatalog::new(catalog, writes(physical));
     let compiled = compile_query_product(
         physical,
         scopes,
         read,
         topology,
-        catalog,
+        &names,
         params,
         &param_cache,
         db,
@@ -2432,13 +2807,15 @@ where
     // `write: None` — streaming is strictly read-only (see this function's doc); a write clause or DDL
     // takes `compile_query`'s typed deferral without mutation. One
     // compile per call, so a call-local cache is sufficient (see `ParamCache`'s own doc).
+    let _records = StatementRecords(read);
     let param_cache = ParamCache::default();
+    let names = StatementCatalog::new(catalog, writes(physical));
     let compiled = compile_query_product(
         physical,
         scopes,
         read,
         topology,
-        catalog,
+        &names,
         params,
         &param_cache,
         db,
@@ -2685,8 +3062,8 @@ where
     governor: &'t MemoryGovernor,
     caps: Caps,
     /// The same sink `ExecCtx` drives the compiled tree with — needed here too because the
-    /// index-seek/build-set candidate count (`Compiler::compile_index_seek`/`build_set`) is worked
-    /// out entirely at compile time, before any operator exists to record it from inside `next()`.
+    /// build-set candidate count (`Compiler::build_set`) is worked out entirely at compile time,
+    /// before the id of the expansion operator that consumes the set is allocated.
     /// Lifetime `'p`, independent of `'t` — see [`compile_query`]'s doc on why.
     profile: &'p P,
     /// `Some` only when compiling via [`execute_write`] — the handle a write-clause `PhysicalPlan`
@@ -2710,9 +3087,17 @@ where
     incoming: Option<BoxedOp<'t, P>>,
     /// Every write clause compiled so far, in clause order. See [`Compiler::write_clause`].
     writes: Vec<WriteClause<'t, P>>,
+    /// Whether the statement has a write clause, in any part.
+    writing: bool,
+    parameter_sets: ParameterSets,
     cur_scope: &'t BTreeMap<String, Slot>,
     next_scope: Option<&'t BTreeMap<String, Slot>>,
+    /// The sort keys of the projection being compiled that sort by the item written as they are.
+    sorted_items: Vec<Expr>,
     terminal: bool,
+    /// The statement ends in a `DELETE` whose node is still to be compiled, so nothing reads after
+    /// it and it records nothing.
+    ends_in_delete: bool,
     /// Set while compiling the terminal `RETURN` projection: the fresh output slots
     /// `MaterializeResults` hydrates, and their column names.
     outputs: Vec<usize>,
@@ -2822,12 +3207,20 @@ where
                 ..
             } => {
                 let group = self.begin_node();
-                let child = self.compile_plan(input)?;
-                let (op, slots) = self.compile_aggregate(group, child, items)?;
+                // A later segment's rows each drive its pattern again.
+                let total = stored_total(input, items).filter(|_| self.incoming.is_none());
+                let (op, slots) = match total {
+                    Some(total) => self.compile_stored_count(group, total, items)?,
+                    None => {
+                        let child = self.compile_plan(input)?;
+                        self.compile_aggregate(group, child, items)?
+                    }
+                };
                 Ok(self.maybe_distinct(group, op, *distinct, slots))
             }
             PhysicalPlan::OrderBy { input, items, .. } => {
                 let group = self.begin_node();
+                self.sorted_items = keys_sorting_by_an_item(input, items);
                 let child = self.compile_plan(input)?;
                 self.compile_order_by(group, child, input, items)
             }
@@ -2871,11 +3264,36 @@ where
             }
             PhysicalPlan::Delete { input, clause, .. } => {
                 let group = self.begin_node();
+                // Taken before the input is compiled: a `DELETE` under this one is not the last.
+                let last = std::mem::take(&mut self.ends_in_delete);
                 let child = self.compile_plan(input)?;
-                let op = self.compile_delete(group, child, clause)?;
+                let op = self.compile_delete(group, child, clause, last)?;
                 Ok(self.write_clause(op))
             }
         }
+    }
+
+    /// `:Label(property)` for each pair, as `CREATE INDEX ON` takes it.
+    fn index_names(&self, pairs: &[(BoundLabel, BoundPropKey)]) -> Result<String, ExecError> {
+        let mut names = Vec::with_capacity(pairs.len());
+        for (label, property) in pairs {
+            let label = match label {
+                BoundLabel::Known(id) => self.catalog.label_name(*id)?,
+                BoundLabel::Unknown(name) => Some(name.clone()),
+            };
+            let property = match property {
+                BoundPropKey::Known(id) => self.catalog.propkey_name(*id)?,
+                BoundPropKey::Unknown(name) => Some(name.clone()),
+            };
+            let (Some(label), Some(property)) = (label, property) else {
+                return Err(TraverseError::Dangling("name").into());
+            };
+            let name = format!(":{label}({property})");
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        Ok(names.join(" or "))
     }
 
     /// The one place a write clause enters the plan. Whatever is compiled above it, the
@@ -2887,8 +3305,11 @@ where
         Box::new(write)
     }
 
-    /// A seek whose candidates are collected during compilation reads the store before any write
-    /// has run. The planner puts none after a write clause; a plan that has one is refused.
+    /// Each write exhausts or drops its driving cursors before changing the graph, because it first
+    /// drains its input. Compiling a write may intern its new names before that. This check covers
+    /// the driving seek and `build_set`, which the planner puts before every write clause; a plan
+    /// with one after a write clause is refused. `ApplySeek` compiles its applied side apart and
+    /// opens it row by row, so after a write clause it reads what was written.
     fn refuse_seek_after_write(&self) -> Result<(), ExecError> {
         if self.writes.is_empty() {
             return Ok(());
@@ -2953,7 +3374,13 @@ where
             // Admitted at bind time (Core-P6B ADR-082, axis A or axis B), but this slice owns
             // admission only — refuse before compiling any child or reaching mutation, exactly like
             // the existing DDL-via-non-DDL-entrypoint precedent (`ddl.rs`).
-            PhysicalOp::Unsupported { reason, .. } => Err(ExecError::Unsupported(reason)),
+            PhysicalOp::Unsupported {
+                reason, unindexed, ..
+            } => Err(if unindexed.is_empty() {
+                ExecError::Unsupported(reason)
+            } else {
+                ExecError::MissingIndex(self.index_names(unindexed)?)
+            }),
             // Core-P6B sub-slice 4b Pass 6 (R12): the admitted generator becomes executable.
             // `child` is `None` for a leading generator and `Some(Unit)` post-`WITH`, and `Unit`'s
             // own arm supplies the real carried stream out of `incoming` -- so the driving child is
@@ -2974,12 +3401,9 @@ where
                     Some(c) => Some(self.compile_op(c)?),
                     None => None,
                 };
-                let source = self.lower_unwind_source(source)?;
                 let id = self.fresh_id_for(group);
-                Ok(self.maybe_timed(
-                    id,
-                    Box::new(ApplyUnwind::new(id, child, source, self.params, slot.0)),
-                ))
+                let unwind = self.lower_unwind(id, child, source, slot.0)?;
+                Ok(self.maybe_timed(id, Box::new(unwind)))
             }
             PhysicalOp::ResidualFilter {
                 child,
@@ -3033,8 +3457,15 @@ where
                 ..
             } => {
                 let group = self.begin_node();
-                let src = self.compile_index_seek(group, *key, *selected, seek, slot.0)?;
-                let checks = self.node_checks(slot.0, residual_labels, prop_filters, pushed_where);
+                let (src, proof) = self.compile_index_seek(group, *key, *selected, seek, slot.0)?;
+                let checks = self.seek_checks(
+                    slot.0,
+                    residual_labels,
+                    *key,
+                    proof.as_ref(),
+                    prop_filters,
+                    pushed_where,
+                );
                 Ok(self.wrap_checks(group, src, checks))
             }
             // Core-P6B ADR-078/sub-slice 1c: `applied` is destructured directly, never compiled via
@@ -3067,6 +3498,7 @@ where
                 to_prop_filters,
                 to_pushed_where,
                 to_labels,
+                clause,
                 ..
             } => {
                 let group = self.begin_node();
@@ -3076,16 +3508,19 @@ where
                 let id = self.fresh_id_for(group);
                 let op: BoxedOp<'t, P> = self.maybe_timed(
                     id,
-                    Box::new(Expand::new(
-                        id,
-                        child,
-                        self.topology,
-                        from.0,
-                        to.0,
-                        edge_slot,
-                        *direction,
-                        rel_ty(rel_type),
-                    )),
+                    Box::new(
+                        Expand::new(
+                            id,
+                            child,
+                            self.topology,
+                            from.0,
+                            to.0,
+                            edge_slot,
+                            *direction,
+                            rel_ty(rel_type),
+                        )
+                        .in_clause(*clause),
+                    ),
                 );
                 let mut checks =
                     self.node_checks(to.0, to_labels, to_prop_filters, to_pushed_where);
@@ -3104,46 +3539,56 @@ where
                 to_prop_filters,
                 to_pushed_where,
                 to_labels,
+                clause,
                 ..
             } => {
                 let group = self.begin_node();
                 let child = self.compile_op(child)?;
                 let edge_slot = self.edge_slot(*edge);
                 self.rel_count += 1;
-                let (into_target, node_slot) = match target {
-                    PhysicalCloseTarget::Slot(s) => (IntoTarget::Node(s.0), s.0),
+                let (into_target, node_slot, set_proof) = match target {
+                    PhysicalCloseTarget::Slot(s) => (IntoTarget::Node(s.0), s.0, None),
                     PhysicalCloseTarget::BuildSet {
                         key,
                         selected,
                         seek,
                         to_slot,
                     } => {
-                        let set = self.build_set(group, *key, *selected, seek)?;
+                        let (set, proof) = self.build_set(group, *key, *selected, seek)?;
                         (
                             IntoTarget::Set {
                                 set,
                                 to_slot: to_slot.0,
                             },
                             to_slot.0,
+                            Some((*key, proof)),
                         )
                     }
                 };
                 let id = self.fresh_id_for(group);
                 let op: BoxedOp<'t, P> = self.maybe_timed(
                     id,
-                    Box::new(ExpandInto::new(
-                        id,
-                        child,
-                        self.topology,
-                        from.0,
-                        edge_slot,
-                        *direction,
-                        rel_ty(rel_type),
-                        into_target,
-                    )),
+                    Box::new(
+                        ExpandInto::new(
+                            id,
+                            child,
+                            self.topology,
+                            from.0,
+                            edge_slot,
+                            *direction,
+                            rel_ty(rel_type),
+                            into_target,
+                        )
+                        .in_clause(*clause),
+                    ),
                 );
-                let mut checks =
-                    self.node_checks(node_slot, to_labels, to_prop_filters, to_pushed_where);
+                let mut checks = self.target_checks(
+                    node_slot,
+                    to_labels,
+                    set_proof,
+                    to_prop_filters,
+                    to_pushed_where,
+                );
                 checks.extend(self.edge_checks(edge_slot, edge_prop_filters, edge_pushed_where));
                 Ok(self.wrap_checks(group, op, checks))
             }
@@ -3163,6 +3608,7 @@ where
                 to_prop_filters,
                 to_pushed_where,
                 to_labels,
+                clause,
                 ..
             } => {
                 if !edge_prop_filters.is_empty() || !edge_pushed_where.is_empty() {
@@ -3179,6 +3625,7 @@ where
                     Some(m) => (*m).max(0) as usize,
                     None => self.caps.max_path_len,
                 };
+                let mut set_proof = None;
                 let var_target = match target {
                     PhysicalVarTarget::Any => VarTarget::Any,
                     PhysicalVarTarget::Node(s) => VarTarget::Node(s.0),
@@ -3186,26 +3633,38 @@ where
                         key,
                         selected,
                         seek,
-                    } => VarTarget::Set(self.build_set(group, *key, *selected, seek)?),
+                    } => {
+                        let (set, proof) = self.build_set(group, *key, *selected, seek)?;
+                        set_proof = Some((*key, proof));
+                        VarTarget::Set(set)
+                    }
                 };
                 let id = self.fresh_id_for(group);
-                let op: BoxedOp<'t, P> = self.maybe_timed(
+                let mut walk = VarLengthExpand::new(
                     id,
-                    Box::new(VarLengthExpand::new(
-                        id,
-                        child,
-                        self.topology,
-                        from.0,
-                        to.0,
-                        path_slot,
-                        *direction,
-                        rel_ty(rel_type),
-                        vmin,
-                        vmax,
-                        var_target,
-                    )),
+                    child,
+                    self.topology,
+                    from.0,
+                    to.0,
+                    path_slot,
+                    *direction,
+                    rel_ty(rel_type),
+                    vmin,
+                    vmax,
+                    var_target,
+                )
+                .in_clause(*clause);
+                if max.is_none() {
+                    walk = walk.unbounded();
+                }
+                let op: BoxedOp<'t, P> = self.maybe_timed(id, Box::new(walk));
+                let checks = self.target_checks(
+                    to.0,
+                    to_labels,
+                    set_proof,
+                    to_prop_filters,
+                    to_pushed_where,
                 );
-                let checks = self.node_checks(to.0, to_labels, to_prop_filters, to_pushed_where);
                 let op = self.wrap_checks(group, op, checks);
                 let Some(edge_slot) = edge else {
                     return Ok(op);
@@ -3283,10 +3742,14 @@ where
                     .flatten();
                 if let Some(sources) = correlated_sources {
                     let status = selected_index_status(view, selected)?;
+                    let catalog = self.catalog;
                     let db = self.db;
+                    let writing = self.writing;
                     let seek: AppliedSeekFn<'t, P> =
                         Box::new(move |frame, ctx: &ExecCtx<'_, P>| {
-                            let Some(value) = correlated_equality_value(&sources, frame, view, db)?
+                            let Some(value) = correlated_equality_value(
+                                &sources, frame, view, catalog, db, writing,
+                            )?
                             else {
                                 return Ok(
                                     Box::new(std::iter::empty()) as Box<dyn Iterator<Item = _>>
@@ -3333,10 +3796,20 @@ where
                     self.param_cache,
                     self.view,
                     selected,
+                    &self.limits(),
                 )?;
+                let proof = resolved.proof();
+                let each = match &resolved {
+                    ResolvedSeek::Each(sought) => Some(self.each_seek(sought.clone())),
+                    _ => None,
+                };
                 let seek: AppliedSeekFn<'t, P> =
                     Box::new(move |_frame, ctx: &ExecCtx<'_, P>| match &resolved {
-                        ResolvedSeek::Prepared(prepared) => {
+                        ResolvedSeek::Each(_) => {
+                            let each = each.as_ref().expect("made with the seeks");
+                            Ok(Box::new(each.restarted()) as Box<dyn Iterator<Item = _>>)
+                        }
+                        ResolvedSeek::Prepared(prepared, _) => {
                             match prepared.open(view, Some(ctx.governor)) {
                                 Ok(seek) => {
                                     let iter = seek.map(|r| r.map_err(index_error_to_traverse));
@@ -3354,7 +3827,14 @@ where
                             Ok(Box::new(iter) as Box<dyn Iterator<Item = _>>)
                         }
                     });
-                let checks = self.node_checks(slot.0, residual_labels, prop_filters, pushed_where);
+                let checks = self.seek_checks(
+                    slot.0,
+                    residual_labels,
+                    key,
+                    proof.as_ref(),
+                    prop_filters,
+                    pushed_where,
+                );
                 (slot.0, seek, checks)
             }
             PhysicalOp::LabelScan {
@@ -3396,17 +3876,34 @@ where
         })
     }
 
-    /// An `IndexSeekScan` compiles to a `NodesByIds` over the eagerly-collected seek candidates
-    /// (ADR-050: the seek is a *candidate generator*; the caller re-applies the original predicate
-    /// as a residual — done by `node_checks`, since the seek's `prop_filters` entry is retained).
-    /// If the index is no longer `Online` at execution time, fall back to a `LabelScan` on the key's
-    /// label (the residual predicate still prunes) — conservatively slower, never wrong (ADR-068).
+    fn each_seek(&self, sought: Rc<Sought>) -> EachSeek<'t, R> {
+        EachSeek {
+            view: self.view,
+            sought,
+            next: 0,
+            open: None,
+            governor: self.governor.clone(),
+            cancel: self.cancel.clone(),
+            deadline: self.deadline,
+        }
+    }
+
+    fn limits(&self) -> Limits<'_> {
+        Limits {
+            governor: Some(self.governor),
+            cancel: self.cancel.as_ref(),
+            deadline: self.deadline,
+        }
+    }
+
+    /// An `IndexSeekScan` compiles to an [`IndexSeek`] over the seek's candidates, with what the
+    /// seek proves of them; the caller tests the rest as a residual ([`Self::seek_checks`]). If the
+    /// index is no longer `Online` at execution time, fall back to a `LabelScan` on the key's label,
+    /// which proves nothing, so every filter is tested — conservatively slower, never wrong
+    /// (ADR-068).
     ///
-    /// The seek's candidate collection happens **here**, eagerly, before any operator in the tree
-    /// exists — so "index candidates examined" (ADR-064's db-hit) is recorded directly against the
-    /// `NodesByIds` id this call is about to allocate, not via a hook inside some operator's
-    /// `next()` the way `Expand`'s adjacency-entry work is (there is no such hook to call: by the
-    /// time `NodesByIds::next` runs, the candidates are already a plain, already-filtered `Vec`).
+    /// The index and its bounds are resolved here; the cursor is opened and read only as the plan is
+    /// pulled, so each candidate examined is one unit of work (ADR-064's "db-hit") as it is read.
     fn compile_index_seek(
         &mut self,
         group: usize,
@@ -3414,33 +3911,49 @@ where
         selected: SelectedIndex,
         seek: &SeekSource,
         slot: usize,
-    ) -> Result<BoxedOp<'t, P>, ExecError> {
+    ) -> Result<(BoxedOp<'t, P>, Option<Proof>), ExecError> {
         debug_assert_eq!(key, selected.key);
         self.refuse_seek_after_write()?;
-        match resolve_selected_seek_source(
+        let resolved = resolve_selected_seek_source(
             seek,
             self.params,
             self.param_cache,
             self.view,
             selected,
-        )? {
-            ResolvedSeek::Prepared(prepared) => {
-                let seek = prepared.open(self.view, Some(self.governor))?;
-                let ids = seek.collect::<Result<Vec<_>, _>>()?;
+            &self.limits(),
+        )?;
+        let proof = resolved.proof();
+        let op: BoxedOp<'t, P> = match resolved {
+            ResolvedSeek::Each(sought) => {
+                let each = self.each_seek(sought);
+                let open: SeekOpenFn<'t, P> =
+                    Box::new(move |_: &ExecCtx<'_, P>| Ok(Box::new(each) as SeekCandidates<'t>));
                 let id = self.fresh_id_for(group);
-                self.profile.record_work(id, ids.len() as u64);
-                Ok(self.maybe_timed(id, Box::new(NodesByIds::new(id, ids, slot))))
+                self.maybe_timed(id, Box::new(IndexSeek::new(id, slot, open)))
+            }
+            ResolvedSeek::Prepared(prepared, _) => {
+                let view = self.view;
+                let open: SeekOpenFn<'t, P> = Box::new(move |ctx: &ExecCtx<'_, P>| {
+                    let cursor = prepared
+                        .open(view, Some(ctx.governor))
+                        .map_err(index_error_to_traverse)?;
+                    let candidates = cursor.map(|r| r.map_err(index_error_to_traverse));
+                    Ok(Box::new(candidates) as SeekCandidates<'t>)
+                });
+                let id = self.fresh_id_for(group);
+                self.maybe_timed(id, Box::new(IndexSeek::new(id, slot, open)))
             }
             ResolvedSeek::ProvablyEmpty => {
                 let id = self.fresh_id_for(group);
                 self.profile.record_work(id, 0);
-                Ok(self.maybe_timed(id, Box::new(NodesByIds::new(id, Vec::new(), slot))))
+                self.maybe_timed(id, Box::new(NodesByIds::new(id, Vec::new(), slot)))
             }
             ResolvedSeek::ScanFallback => {
                 let id = self.fresh_id_for(group);
-                Ok(self.maybe_timed(id, Box::new(LabelScan::new(id, self.view, key.label, slot))))
+                self.maybe_timed(id, Box::new(LabelScan::new(id, self.view, key.label, slot)))
             }
-        }
+        };
+        Ok((op, proof))
     }
 
     /// Build the ADR-067 bound set (memory-governed) from an index seek's candidates. If the index
@@ -3454,14 +3967,14 @@ where
     /// Charges the candidate count as work against `group`'s own eventual `ExpandInto`/
     /// `VarLengthExpand` id — this build happens *before* that id is allocated, so it is recorded via
     /// a synthetic id reserved in `group` right here rather than threading the not-yet-existent id
-    /// backward (mirroring `compile_index_seek`'s direct-record approach, just one call earlier).
+    /// backward.
     fn build_set(
         &mut self,
         group: usize,
         key: IndexKey,
         selected: SelectedIndex,
         seek: &SeekSource,
-    ) -> Result<BoundSet, ExecError> {
+    ) -> Result<(BoundSet, Option<Proof>), ExecError> {
         debug_assert_eq!(key, selected.key);
 
         // A build set is consumed during compilation, before the normal drive `ExecCtx` exists.
@@ -3478,15 +3991,19 @@ where
         control.check_control()?;
         self.refuse_seek_after_write()?;
 
+        let resolved = resolve_selected_seek_source(
+            seek,
+            self.params,
+            self.param_cache,
+            self.view,
+            selected,
+            &self.limits(),
+        )?;
+        let proof = resolved.proof();
         let candidates: Box<dyn Iterator<Item = Result<NodeId, TraverseError>> + '_> =
-            match resolve_selected_seek_source(
-                seek,
-                self.params,
-                self.param_cache,
-                self.view,
-                selected,
-            )? {
-                ResolvedSeek::Prepared(prepared) => Box::new(
+            match resolved {
+                ResolvedSeek::Each(sought) => Box::new(self.each_seek(sought)),
+                ResolvedSeek::Prepared(prepared, _) => Box::new(
                     prepared
                         .open(self.view, Some(self.governor))?
                         .map(|result| result.map_err(index_error_to_traverse)),
@@ -3543,7 +4060,7 @@ where
         let set = BoundSet::build(ids, self.governor)?;
         let build_id = self.fresh_id_for(group);
         self.profile.record_work(build_id, examined as u64);
-        Ok(set)
+        Ok((set, proof))
     }
 
     fn edge_slot(&mut self, edge: Option<Slot>) -> usize {
@@ -3575,9 +4092,121 @@ where
             }
         }
         for w in pushed_where {
-            checks.push(Check::Where { expr: w.clone() });
+            checks.push(match self.tested_label(slot, w) {
+                Some(label) => Check::WhereLabel {
+                    slot,
+                    label,
+                    expr: w.clone(),
+                },
+                None => Check::Where { expr: w.clone() },
+            });
         }
         checks
+    }
+
+    /// [`Self::node_checks`] for a node taken from an index seek on `key`, without what `proof`
+    /// already answers: an inline property or a `WHERE` conjunct on the sought property that
+    /// every entry read satisfies. With nothing left, the node is not read for the test.
+    ///
+    /// The entry is believed, as a label scan believes its own index: a node whose record is
+    /// damaged or does not match the entry is not noticed here, only by a later read of it.
+    fn seek_checks(
+        &self,
+        slot: usize,
+        labels: &[LabelId],
+        key: IndexKey,
+        proof: Option<&Proof>,
+        prop_filters: &[(BoundPropKey, Expr)],
+        pushed_where: &[Expr],
+    ) -> Vec<Check> {
+        let Some(proof) = proof else {
+            return self.node_checks(slot, labels, prop_filters, pushed_where);
+        };
+        let implied = |asked, value: &Expr| {
+            if asked == Asked::In {
+                return list_proven(proof, value, self.params);
+            }
+            let value = match value_source_candidate(value) {
+                Some(Candidate::Literal(value)) => Some(value),
+                Some(Candidate::Parameter(name)) => self.params.get(name),
+                None => None,
+            };
+            value.is_some_and(|value| seek_implies(proof, asked, value))
+        };
+        let prop_filters: Vec<_> = prop_filters
+            .iter()
+            .filter(|(prop, value)| {
+                *prop != BoundPropKey::Known(key.prop) || !implied(Asked::Eq, value)
+            })
+            .cloned()
+            .collect();
+        let pushed_where: Vec<_> = pushed_where
+            .iter()
+            .filter(|conjunct| {
+                let Some((name, value, asked)) = match_pushed_equality(conjunct)
+                    .map(|(name, value)| (name, value, Asked::Eq))
+                    .or_else(|| {
+                        match_pushed_prefix(conjunct)
+                            .map(|(name, value)| (name, value, Asked::Prefix))
+                    })
+                    .or_else(|| {
+                        match_pushed_in(conjunct).map(|(name, list)| (name, list, Asked::In))
+                    })
+                    .or_else(|| {
+                        match_pushed_range(conjunct)
+                            .map(|(name, value, kind)| (name, value, Asked::Range(kind)))
+                    })
+                else {
+                    return true;
+                };
+                // A lookup that fails keeps the filter, which then reports it.
+                self.catalog.propkey_id(name).ok().flatten() != Some(key.prop)
+                    || !implied(asked, value)
+            })
+            .cloned()
+            .collect();
+        self.node_checks(slot, labels, &prop_filters, &pushed_where)
+    }
+
+    /// The checks on a relationship's far node. A node that is in a set built from an index, or
+    /// from the scan that stands in for it, has the key's label.
+    fn target_checks(
+        &self,
+        slot: usize,
+        labels: &[LabelId],
+        set: Option<(IndexKey, Option<Proof>)>,
+        prop_filters: &[(BoundPropKey, Expr)],
+        pushed_where: &[Expr],
+    ) -> Vec<Check> {
+        let Some((key, proof)) = set else {
+            return self.node_checks(slot, labels, prop_filters, pushed_where);
+        };
+        let labels: Vec<_> = labels.iter().copied().filter(|&l| l != key.label).collect();
+        self.seek_checks(
+            slot,
+            &labels,
+            key,
+            proof.as_ref(),
+            prop_filters,
+            pushed_where,
+        )
+    }
+
+    /// The label `expr` asks of the node in `slot`, when that is all it asks. A statement that
+    /// writes may create the name while it runs, so it looks the name up at each row; so does a
+    /// name not found here, or one whose lookup fails, which [`eval`](crate::eval) then reports.
+    fn tested_label(&self, slot: usize, expr: &Expr) -> Option<LabelId> {
+        let ExprKind::LabelTest(base, labels) = &expr.kind else {
+            return None;
+        };
+        let (false, ExprKind::Variable(name), [label]) = (self.writing, &base.kind, &labels[..])
+        else {
+            return None;
+        };
+        if self.cur_scope.get(name)?.0 != slot {
+            return None;
+        }
+        self.catalog.label_id(label).ok().flatten()
     }
 
     fn edge_checks(
@@ -3620,37 +4249,85 @@ where
         self.maybe_timed(id, Box::new(Filter::new(id, op, keep)))
     }
 
-    /// Lower an ADR-083-admitted bound `UNWIND` source into `grax-traverse`'s own traversal-level
-    /// representation. Total over exactly the two shapes `crate::bind`'s own `bind_unwind_source`
-    /// admits: a bare `$name`, or `<var>.<key>` over a bare UNWIND-origin variable. The lowering
-    /// lives here, not in `grax-traverse`, because that crate sits below this one and cannot depend
-    /// on the AST -- it reimplements the shape destructuring, never calls into it.
+    /// The generator for an `UNWIND` of `source` into `slot`. A parameter, a variable and a
+    /// property of a map are read in place; anything else is computed, and fails as a value
+    /// carried on does.
     ///
-    /// The nested case resolves its base slot from [`Self::cur_scope`], the segment's own
-    /// post-`UNWIND`-augmented name scope, because [`UnwindSource::Property`] needs the slot at
-    /// *compile* time whereas `crate::eval` resolves variables per row at run time. Provenance is
-    /// already guaranteed upstream: the binder only admits a nested source whose base is one of its
-    /// own recorded UNWIND-origin slots.
-    ///
-    /// Both fallback arms are structurally unreachable -- every other shape was rejected at bind
-    /// time -- so they refuse rather than panic, matching [`Self::write_txn`]'s own
-    /// deflect-don't-panic discipline for a state the binder is supposed to make impossible.
-    fn lower_unwind_source(&self, source: &Expr) -> Result<UnwindSource, ExecError> {
-        let unresolved = || ExecError::Unsupported(crate::logical::APPLY_UNWIND_SOURCE_UNRESOLVED);
-        match &source.kind {
-            ExprKind::Parameter(name) => Ok(UnwindSource::Parameter(name.clone())),
+    /// A variable resolves to its slot through [`Self::cur_scope`] at compile time; a name the
+    /// binder admitted is always there, so the refusal is structurally unreachable.
+    fn lower_unwind(
+        &self,
+        id: OpId,
+        child: Option<BoxedOp<'t, P>>,
+        source: &Expr,
+        slot: usize,
+    ) -> Result<ApplyUnwind<'t, P>, ExecError> {
+        let slot_of = |name: &str| {
+            self.cur_scope
+                .get(name)
+                .map(|slot| slot.0)
+                .ok_or(ExecError::Unsupported(
+                    crate::logical::APPLY_UNWIND_SOURCE_UNRESOLVED,
+                ))
+        };
+        let read = |child, source| ApplyUnwind::new(id, child, source, self.params, slot);
+        let computed = |child, source| ApplyUnwind::computed(id, child, source, self.params, slot);
+        Ok(match &source.kind {
+            ExprKind::Parameter(name) => read(child, UnwindSource::Parameter(name.clone())),
+            ExprKind::Variable(name) => read(child, UnwindSource::Slot(slot_of(name)?)),
             ExprKind::PropertyAccess(base, key) => match &base.kind {
-                ExprKind::Variable(name) => match self.cur_scope.get(name) {
-                    Some(slot) => Ok(UnwindSource::Property {
-                        slot: slot.0,
+                ExprKind::Variable(name) => {
+                    let property = UnwindSource::Property {
+                        slot: slot_of(name)?,
                         key: key.clone(),
-                    }),
-                    None => Err(unresolved()),
-                },
-                _ => Err(unresolved()),
+                    };
+                    read(child, property).or_else(self.carried_fn(source.clone()))
+                }
+                _ => computed(child, UnwindExpr::Value(self.carried_fn(source.clone()))),
             },
-            _ => Err(unresolved()),
-        }
+            ExprKind::ListLiteral(items) => {
+                let list = UnwindExpr::List {
+                    len: items.len(),
+                    item: self.item_of(items.clone()),
+                };
+                computed(child, list)
+            }
+            _ => computed(child, UnwindExpr::Value(self.carried_fn(source.clone()))),
+        })
+    }
+
+    /// Where one compiled closure keeps the lists of `IN` that it hashes.
+    fn in_sets(&self) -> InSets {
+        InSets::new(
+            self.governor.clone(),
+            self.cancel.clone(),
+            self.deadline,
+            self.parameter_sets.clone(),
+        )
+    }
+
+    /// [`Compiler::carried_fn`] over the items of a written list.
+    fn item_of(&self, items: Vec<Expr>) -> ItemFn<'t> {
+        let view = self.view;
+        let catalog = self.catalog;
+        let params = self.params;
+        let scope = self.cur_scope;
+        let db = self.db;
+        let writing = self.writing;
+        let in_sets = self.in_sets();
+        Box::new(move |index, frame: &Frame| {
+            let ectx = EvalCtx {
+                view,
+                catalog,
+                params,
+                scope,
+                db,
+                strict: writing,
+                strict_properties: writing,
+                in_sets: Some(&in_sets),
+            };
+            eval(&items[index], frame, &ectx)
+        })
     }
 
     /// A [`KeepFn`] closure evaluating all `checks` over the shared frame + the read snapshot.
@@ -3660,6 +4337,8 @@ where
         let params = self.params;
         let scope = self.cur_scope;
         let db = self.db;
+        let strict_properties = self.writing;
+        let in_sets = self.in_sets();
         Box::new(move |frame: &Frame| -> Result<bool, TraverseError> {
             let ectx = EvalCtx {
                 view,
@@ -3667,19 +4346,28 @@ where
                 params,
                 scope,
                 db,
+                strict: false,
+                strict_properties,
+                in_sets: Some(&in_sets),
             };
             for c in &checks {
                 let ok = match c {
                     Check::Never => false,
                     Check::Label { slot, label } => {
                         let id = frame.node_at(*slot)?;
-                        let snap = view.node(id, db)?.ok_or(TraverseError::Dangling("node"))?;
-                        snap.labels.contains(label)
+                        view.node_has_label(id, *label)?
+                            .ok_or(TraverseError::DanglingNode(id))?
                     }
+                    Check::WhereLabel { slot, label, expr } => match frame.get(*slot) {
+                        grax_traverse::EvalCell::NodeRef(id) => {
+                            view.node_has_label(*id, *label)?
+                                .ok_or(TraverseError::DanglingNode(*id))?
+                        }
+                        _ => eval_predicate(expr, frame, &ectx)? == Trilean::True,
+                    },
                     Check::NodeProp { slot, prop, value } => {
                         let id = frame.node_at(*slot)?;
-                        let snap = view.node(id, db)?.ok_or(TraverseError::Dangling("node"))?;
-                        let actual = snap.props.get(prop).cloned().unwrap_or(Value::Null);
+                        let actual = read_node_prop(id, *prop, view)?;
                         prop_matches(&actual, value, frame, &ectx)?
                     }
                     Check::EdgeProp { slot, prop, value } => {
@@ -3687,8 +4375,7 @@ where
                             .get(*slot)
                             .as_edge()
                             .ok_or(TraverseError::SlotNotNode(*slot))?;
-                        let snap = view.edge(eid, db)?.ok_or(TraverseError::Dangling("edge"))?;
-                        let actual = snap.props.get(prop).cloned().unwrap_or(Value::Null);
+                        let actual = read_edge_prop(eid, *prop, view)?;
                         prop_matches(&actual, value, frame, &ectx)?
                     }
                     Check::Where { expr } => eval_predicate(expr, frame, &ectx)? == Trilean::True,
@@ -3707,6 +4394,8 @@ where
         let catalog = self.catalog;
         let params = self.params;
         let db = self.db;
+        let strict_properties = self.writing;
+        let in_sets = self.in_sets();
         Box::new(move |frame: &Frame| -> Result<bool, TraverseError> {
             let ectx = EvalCtx {
                 view,
@@ -3714,6 +4403,9 @@ where
                 params,
                 scope,
                 db,
+                strict: false,
+                strict_properties,
+                in_sets: Some(&in_sets),
             };
             Ok(eval_predicate(&predicate, frame, &ectx)? == Trilean::True)
         })
@@ -3725,6 +4417,7 @@ where
         child: BoxedOp<'t, P>,
         items: &[ReturnItem],
     ) -> Result<BoxedOp<'t, P>, ExecError> {
+        let sorted = std::mem::take(&mut self.sorted_items);
         if self.terminal {
             // Terminal `RETURN`: each item projects into a fresh output slot the terminal
             // `MaterializeResults` hydrates; record the slots and column names.
@@ -3735,7 +4428,7 @@ where
                 let slot = self.fresh_slot();
                 outputs.push(slot);
                 columns.push(column_name(item));
-                proj_items.push((slot, self.project_fn(item.expr.clone())));
+                proj_items.push((slot, self.item_fn(&item.expr, &sorted, false)));
             }
             self.outputs = outputs;
             self.columns = columns;
@@ -3758,7 +4451,7 @@ where
                         continue; // pass-through: same slot on both sides
                     }
                 }
-                proj_items.push((target, self.project_fn(item.expr.clone())));
+                proj_items.push((target, self.item_fn(&item.expr, &sorted, true)));
             }
             if proj_items.is_empty() {
                 return Ok(child);
@@ -3769,11 +4462,35 @@ where
     }
 
     fn project_fn(&self, expr: Expr) -> ProjectFn<'t> {
+        self.eval_fn(expr, false)
+    }
+
+    /// [`Compiler::project_fn`] for a value a later part or a write clause takes: in a writing
+    /// statement one that cannot be computed is an error.
+    fn carried_fn(&self, expr: Expr) -> ProjectFn<'t> {
+        self.eval_fn(expr, self.writing)
+    }
+
+    /// The closure for a projected item: one that a sort key is written as fails as that key does,
+    /// and any other as a value `carried` on, or else returned.
+    fn item_fn(&self, expr: &Expr, sorted: &[Expr], carried: bool) -> ProjectFn<'t> {
+        if sorted.iter().any(|key| expr_struct_eq(key, expr)) {
+            self.project_fn_scoped(expr.clone(), self.cur_scope.clone())
+        } else if carried {
+            self.carried_fn(expr.clone())
+        } else {
+            self.project_fn(expr.clone())
+        }
+    }
+
+    fn eval_fn(&self, expr: Expr, strict: bool) -> ProjectFn<'t> {
         let view = self.view;
         let catalog = self.catalog;
         let params = self.params;
         let scope = self.cur_scope;
         let db = self.db;
+        let strict_properties = self.writing;
+        let in_sets = self.in_sets();
         Box::new(move |frame: &Frame| {
             let ectx = EvalCtx {
                 view,
@@ -3781,19 +4498,25 @@ where
                 params,
                 scope,
                 db,
+                strict,
+                strict_properties,
+                in_sets: Some(&in_sets),
             };
             eval(&expr, frame, &ectx)
         })
     }
 
-    /// A projection/eval closure over an explicit **owned** scope (used by `ORDER BY`, whose keys
-    /// resolve against the projection's *output* columns / next-segment scope, not the pattern
-    /// scope). Owning the scope sidesteps the lifetime of a synthesized augmented map.
+    /// The closure for a sort key, over an explicit **owned** scope: keys resolve against the
+    /// projection's *output* columns / next-segment scope, not the pattern scope. A property that
+    /// cannot be taken is an error; in a `WITH` of a writing statement so is any value that cannot
+    /// be computed, since the order decides which rows are carried on.
     fn project_fn_scoped(&self, expr: Expr, scope: BTreeMap<String, Slot>) -> ProjectFn<'t> {
         let view = self.view;
         let catalog = self.catalog;
         let params = self.params;
         let db = self.db;
+        let strict = self.writing && !self.terminal;
+        let in_sets = self.in_sets();
         Box::new(move |frame: &Frame| {
             let ectx = EvalCtx {
                 view,
@@ -3801,6 +4524,9 @@ where
                 params,
                 scope: &scope,
                 db,
+                strict,
+                strict_properties: true,
+                in_sets: Some(&in_sets),
             };
             eval(&expr, frame, &ectx)
         })
@@ -3848,37 +4574,26 @@ where
         child: BoxedOp<'t, P>,
         items: &[AggregateItem],
     ) -> Result<(BoxedOp<'t, P>, Vec<usize>), ExecError> {
-        let next = if self.terminal {
-            None
-        } else {
-            Some(
-                self.next_scope
-                    .expect("a non-terminal segment has a successor"),
-            )
-        };
         let mut groups: Vec<GroupColumn<'t>> = Vec::new();
         let mut aggs: Vec<AggColumn<'t>> = Vec::new();
         let mut out_slots: Vec<usize> = Vec::with_capacity(items.len());
         let mut columns: Vec<String> = Vec::with_capacity(items.len());
+        let sorted = std::mem::take(&mut self.sorted_items);
         for item in items {
-            let slot = match next {
-                None => self.fresh_slot(),
-                Some(scope) => agg_target_slot(item, scope).ok_or(ExecError::Unsupported(
-                    "WITH aggregate item without a carried alias",
-                ))?,
-            };
+            let slot = self.aggregate_slot(item)?;
             out_slots.push(slot);
             columns.push(agg_column_name(item));
             if item.is_aggregate {
-                let (kind, arg) = self.parse_aggregate(&item.expr)?;
+                let (kind, arg) = self.parse_aggregate(&item.expr, &sorted)?;
                 aggs.push(AggColumn {
                     kind,
                     arg,
                     out_slot: slot,
                 });
             } else {
+                let key = self.item_fn(&item.expr, &sorted, !self.terminal);
                 groups.push(GroupColumn {
-                    key: self.project_fn(item.expr.clone()),
+                    key,
                     out_slot: slot,
                 });
             }
@@ -3895,11 +4610,63 @@ where
         Ok((op, out_slots))
     }
 
+    /// Where an aggregation writes `item`: a fresh slot, or the next segment's for a `WITH`.
+    fn aggregate_slot(&mut self, item: &AggregateItem) -> Result<usize, ExecError> {
+        if self.terminal {
+            return Ok(self.fresh_slot());
+        }
+        let scope = self
+            .next_scope
+            .expect("a non-terminal segment has a successor");
+        agg_target_slot(item, scope).ok_or(ExecError::Unsupported(
+            "WITH aggregate item without a carried alias",
+        ))
+    }
+
+    /// [`Compiler::compile_aggregate`] for counts that one stored total answers.
+    fn compile_stored_count(
+        &mut self,
+        group: usize,
+        total: Total,
+        items: &[AggregateItem],
+    ) -> Result<(BoxedOp<'t, P>, Vec<usize>), ExecError> {
+        // PROFILE matches these groups to the plan's operators by position.
+        for _ in 0..skipped_operators(total) {
+            self.begin_node();
+        }
+        self.sorted_items.clear();
+        let slots = items
+            .iter()
+            .map(|item| self.aggregate_slot(item))
+            .collect::<Result<Vec<_>, _>>()?;
+        if self.terminal {
+            self.outputs = slots.clone();
+            self.columns = items.iter().map(agg_column_name).collect();
+        }
+        let view = self.view;
+        let read: TotalFn<'t> = Box::new(move || {
+            Ok(match total {
+                Total::Nodes => view.node_count(),
+                Total::Label(label) => view.label_cardinality(label),
+                Total::Relationships => view.edge_count(),
+                Total::RelType(ty) => view.reltype_count(ty),
+            }?)
+        });
+        let id = self.fresh_id_for(group);
+        let op: BoxedOp<'t, P> =
+            self.maybe_timed(id, Box::new(StoredCount::new(id, read, slots.clone())));
+        Ok((op, slots))
+    }
+
     /// Classify a single aggregate item's expression, which must be a **top-level** aggregate call
     /// (`count(*)`/`count(e)`/`sum(e)`/`avg(e)`/`min(e)`/`max(e)`/`collect(e)`). A compound
     /// expression around an aggregate (`sum(x)+1`) or a nested aggregate (`sum(count(x))`) is a
     /// documented v1 deferral, surfaced as [`ExecError::Unsupported`] rather than mis-evaluated.
-    fn parse_aggregate(&self, expr: &Expr) -> Result<(AggKind, Option<ProjectFn<'t>>), ExecError> {
+    fn parse_aggregate(
+        &self,
+        expr: &Expr,
+        sorted: &[Expr],
+    ) -> Result<(AggKind, Option<ProjectFn<'t>>), ExecError> {
         let ExprKind::FunctionCall { name, args } = &expr.kind else {
             return Err(ExecError::Unsupported(
                 "aggregate must be a top-level function call in v1",
@@ -3932,7 +4699,14 @@ where
         if crate::logical::expr_contains_aggregate(arg) {
             return Err(ExecError::Unsupported("nested aggregate"));
         }
-        Ok((kind, Some(self.project_fn(arg.clone()))))
+        let arg = if sorted.iter().any(|key| expr_struct_eq(key, expr)) {
+            self.project_fn_scoped(arg.clone(), self.cur_scope.clone())
+        } else if self.terminal {
+            self.project_fn(arg.clone())
+        } else {
+            self.carried_fn(arg.clone())
+        };
+        Ok((kind, Some(arg)))
     }
 
     /// The write handle a write-clause compile step needs. `None` (a plain [`execute`] call given a
@@ -4022,7 +4796,7 @@ where
     ) -> Result<Vec<(PropKeyId, ProjectFn<'t>)>, ExecError> {
         props
             .iter()
-            .map(|(k, v)| Ok((self.resolve_prop_key(k)?, self.project_fn(v.clone()))))
+            .map(|(k, v)| Ok((self.resolve_prop_key(k)?, self.carried_fn(v.clone()))))
             .collect()
     }
 
@@ -4169,7 +4943,7 @@ where
             } => SetItemSpec::Property {
                 slot: slot.0,
                 key: self.resolve_prop_key(key)?,
-                value: self.project_fn(value.clone()),
+                value: self.carried_fn(value.clone()),
             },
             BoundSetItem::Label { slot, labels, .. } => {
                 let mut ids = Vec::with_capacity(labels.len());
@@ -4255,20 +5029,22 @@ where
         group: usize,
         child: BoxedOp<'t, P>,
         clause: &BoundDeleteClause,
+        last: bool,
     ) -> Result<BoxedOp<'t, P>, ExecError> {
         let write = self.write_txn()?;
         let _local_read = self.local_read()?;
         let items: Vec<ProjectFn<'t>> = clause
             .items
             .iter()
-            .map(|expr| self.project_fn(expr.clone()))
+            .map(|expr| self.carried_fn(expr.clone()))
             .collect();
 
         let id = self.fresh_id_for(group);
-        Ok(self.maybe_timed(
-            id,
-            Box::new(Delete::new(id, child, clause.detach, items, write)),
-        ))
+        let mut delete = Delete::new(id, child, clause.detach, items, write);
+        if !last {
+            delete = delete.recording(self.view, self.db);
+        }
+        Ok(self.maybe_timed(id, Box::new(delete)))
     }
 
     /// Compile an `ORDER BY` into a [`grax_traverse::Sort`] breaker.
@@ -4282,7 +5058,8 @@ where
     /// key that reads a renamed variable (`b AS a ... ORDER BY a.k`) does not match by expression,
     /// because the items are written in the old names. It, and a key matching no column, is
     /// evaluated against the output columns where they hold all its names. A key that fits neither
-    /// is surfaced as [`ExecError::Unsupported`], never silently ordered by `NULL`.
+    /// is surfaced as [`ExecError::Unsupported`], never silently ordered by `NULL`; nor is a key
+    /// that mixes old and new names, which [`Self::refuse_hidden_sort_name`] rejects first.
     fn compile_order_by(
         &mut self,
         group: usize,
@@ -4290,6 +5067,7 @@ where
         input: &PhysicalPlan,
         items: &[OrderItem],
     ) -> Result<BoxedOp<'t, P>, ExecError> {
+        self.refuse_hidden_sort_name(input, items)?;
         let cols: Vec<SortColumn<'t>> = if let PhysicalPlan::Aggregate {
             items: agg_items, ..
         } = input
@@ -4310,24 +5088,15 @@ where
                     name,
                 )
             };
-            // A computed alias that hides an incoming variable: `a.k AS a`.
-            let hidden = |name: &str| {
-                self.cur_scope.contains_key(name)
-                    && columns.iter().any(|(e, alias, _)| {
-                        alias.as_deref() == Some(name) && !matches!(e.kind, ExprKind::Variable(_))
-                    })
-            };
             items
                 .iter()
                 .map(|it| {
                     // The identical item, unless a name in the key was handed to another variable.
-                    // Any other key is read in the new names, except that it may take nothing from
-                    // a hidden variable's new value, which would read as `NULL`.
+                    // Any other key is read in the new names.
                     let item = match_projected(&it.expr, &columns);
                     let new_names = (item.is_none() || reads_name(&it.expr, &moved))
                         && !crate::logical::expr_contains_aggregate(&it.expr)
-                        && !reads_name(&it.expr, &|name| !output_scope.contains_key(name))
-                        && !takes_from(&it.expr, &hidden);
+                        && !reads_name(&it.expr, &|name| !output_scope.contains_key(name));
                     let key = match item {
                         _ if new_names => {
                             self.project_fn_scoped(it.expr.clone(), output_scope.clone())
@@ -4346,7 +5115,7 @@ where
                 })
                 .collect::<Result<_, ExecError>>()?
         } else {
-            let order_scope = self.projection_order_scope();
+            let order_scope = self.projection_order_scope(input);
             items
                 .iter()
                 .map(|it| {
@@ -4377,6 +5146,45 @@ where
         Ok(self.maybe_timed(id, Box::new(Sort::new(id, child, cols, self.db))))
     }
 
+    /// Refuse a sort key that has no clear meaning: written as an item, so in the old names, while
+    /// reading a name handed to another variable, so in the new ones, and taking a property, label
+    /// or function result from a name a computed item of this clause hides.
+    fn refuse_hidden_sort_name(
+        &self,
+        input: &PhysicalPlan,
+        keys: &[OrderItem],
+    ) -> Result<(), ExecError> {
+        let names: Vec<(Option<&str>, &Expr)> = match input {
+            PhysicalPlan::Projection { items, .. } => items
+                .iter()
+                .map(|i| (i.alias.as_deref(), &i.expr))
+                .collect(),
+            PhysicalPlan::Aggregate { items, .. } => items
+                .iter()
+                .map(|i| (i.alias.as_deref(), &i.expr))
+                .collect(),
+            _ => return Ok(()),
+        };
+        let moved = |name: &str| renames(names.iter().copied(), name);
+        for key in keys {
+            let mixed = names.iter().any(|(_, e)| expr_struct_eq(e, &key.expr))
+                && reads_name(&key.expr, &moved);
+            if !mixed {
+                continue;
+            }
+            let taken = names.iter().find_map(|&(alias, e)| {
+                let alias = alias.filter(|a| {
+                    !matches!(e.kind, ExprKind::Variable(_)) && self.cur_scope.contains_key(*a)
+                })?;
+                takes_from(&key.expr, &|name| name == alias).then_some(alias)
+            });
+            if let Some(name) = taken {
+                return Err(ExecError::HiddenSortName(name.to_owned()));
+            }
+        }
+        Ok(())
+    }
+
     /// The slot of the projected item written exactly as `key`, where a computed item's alias hides
     /// a name `key` reads (`a.k AS a ... ORDER BY a.k`). A name handed to another variable
     /// (`b AS a`) keeps its new meaning.
@@ -4402,13 +5210,19 @@ where
 
     /// The scope a *projection's* `ORDER BY` keys resolve against: the live pattern variables
     /// (terminal `RETURN`) or the next-segment scope (intermediate `WITH`), plus the output aliases.
-    fn projection_order_scope(&self) -> BTreeMap<String, Slot> {
+    /// The display name of a column is not a name a key can read.
+    fn projection_order_scope(&self, input: &PhysicalPlan) -> BTreeMap<String, Slot> {
         if !self.terminal {
             return self.next_scope.cloned().unwrap_or_default();
         }
         let mut scope = self.cur_scope.clone();
-        for (name, slot) in self.columns.iter().zip(&self.outputs) {
-            scope.insert(name.clone(), Slot(*slot));
+        if let PhysicalPlan::Projection { items, .. } = input {
+            for (item, slot) in items.iter().zip(&self.outputs) {
+                // A bare variable is in scope already, and its alias elsewhere takes the name.
+                if let Some(name) = &item.alias {
+                    scope.insert(name.clone(), Slot(*slot));
+                }
+            }
         }
         scope
     }
@@ -4450,12 +5264,90 @@ where
             params: self.params,
             scope: &EMPTY_SCOPE,
             db: self.db,
+            strict: false,
+            strict_properties: self.writing,
+            in_sets: None,
         };
         match eval(expr, &frame, &ectx)? {
             grax_traverse::EvalCell::Value(Value::Int(n)) if n >= 0 => Ok(n as u64),
             grax_traverse::EvalCell::Value(v) => Err(ExecError::InvalidSkipLimit(v)),
             _ => Err(ExecError::InvalidSkipLimit(Value::Null)),
         }
+    }
+}
+
+/// The sort keys that sort by the value of an item written as they are. A key that reads a name
+/// handed to another variable is read in the new names instead, unless the projection aggregates
+/// and does not project all the key's names.
+fn keys_sorting_by_an_item(input: &PhysicalPlan, keys: &[OrderItem]) -> Vec<Expr> {
+    let (names, aggregates): (Vec<(Option<&str>, &Expr)>, bool) = match input {
+        PhysicalPlan::Projection { items, .. } => (
+            items
+                .iter()
+                .map(|i| (i.alias.as_deref(), &i.expr))
+                .collect(),
+            false,
+        ),
+        PhysicalPlan::Aggregate { items, .. } => (
+            items
+                .iter()
+                .map(|i| (i.alias.as_deref(), &i.expr))
+                .collect(),
+            true,
+        ),
+        _ => return Vec::new(),
+    };
+    let moved = |name: &str| renames(names.iter().copied(), name);
+    let projected = |name: &str| {
+        names.iter().any(|&(alias, e)| match (alias, &e.kind) {
+            (Some(out), _) => out == name,
+            (None, ExprKind::Variable(out)) => out == name,
+            _ => false,
+        })
+    };
+    keys.iter()
+        .filter(|key| {
+            let new_names = reads_name(&key.expr, &moved)
+                && !(aggregates && reads_name(&key.expr, &|name| !projected(name)));
+            !new_names && names.iter().any(|(_, e)| expr_struct_eq(e, &key.expr))
+        })
+        .map(|key| key.expr.clone())
+        .collect()
+}
+
+/// Empties the read's record slots, and lets go of what it holds open, when the statement that
+/// filled them ends: on success, on error and on unwinding. [`execute`] and its kin hold one; a
+/// caller of [`drive_plan_into_sink`] whose plan reads through a snapshot holds its own.
+pub struct StatementRecords<'a, R: QueryReadProduct>(pub &'a R);
+
+impl<R: QueryReadProduct> Drop for StatementRecords<'_, R> {
+    fn drop(&mut self) {
+        self.0.forget_records();
+    }
+}
+
+/// Whether the statement has a write clause.
+fn writes(physical: &PhysicalParsedStatement) -> bool {
+    match &physical.statement {
+        PhysicalStatement::Query(query) => query.segments.iter().any(plan_writes),
+        PhysicalStatement::CreateIndex(_) | PhysicalStatement::DropIndex(_) => false,
+    }
+}
+
+/// Whether `plan` has a write clause.
+fn plan_writes(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::Scan(_) => false,
+        PhysicalPlan::Create { .. }
+        | PhysicalPlan::SetProp { .. }
+        | PhysicalPlan::Remove { .. }
+        | PhysicalPlan::Delete { .. } => true,
+        PhysicalPlan::Selection { input, .. }
+        | PhysicalPlan::Projection { input, .. }
+        | PhysicalPlan::Aggregate { input, .. }
+        | PhysicalPlan::OrderBy { input, .. }
+        | PhysicalPlan::Skip { input, .. }
+        | PhysicalPlan::Limit { input, .. } => plan_writes(input),
     }
 }
 
@@ -4472,7 +5364,8 @@ fn is_projection_tail(plan: &PhysicalPlan) -> bool {
 }
 
 /// `actual = eval(value)` under predicate equality — the residual test for an inline pattern
-/// property. A non-scalar value (an entity/container) is a definite mismatch.
+/// property. A scalar or list value is compared as in `WHERE`; only an entity, path or map is a
+/// definite mismatch.
 fn prop_matches<R: QueryReadProduct>(
     actual: &Value,
     value: &Expr,
@@ -4481,6 +5374,10 @@ fn prop_matches<R: QueryReadProduct>(
 ) -> Result<bool, TraverseError> {
     match eval(value, frame, ectx)? {
         grax_traverse::EvalCell::Value(v) => Ok(cmp::pred_eq(actual, &v) == Trilean::True),
+        list @ grax_traverse::EvalCell::List(_) => {
+            let actual = grax_traverse::EvalCell::Value(actual.clone());
+            Ok(pred_eq_cell(&actual, &list) == Trilean::True)
+        }
         _ => Ok(false),
     }
 }
@@ -4488,8 +5385,9 @@ fn prop_matches<R: QueryReadProduct>(
 fn rel_ty(rt: &BoundRelType) -> Option<RelTypeId> {
     match rt {
         BoundRelType::Known(id) => Some(*id),
-        // `Any` matches every type; `Unknown` is short-circuited to `EmptyScan` before lowering, so
-        // it is unreachable here — treated as untyped defensively rather than panicking.
+        // `Any` matches every type. `Unknown` reaches here only on a range that starts at zero, and
+        // is read as untyped: that is safe only because `physical::longest_path` caps the range at
+        // zero, so no relationship is followed. Any other unknown name makes an `EmptyScan`.
         BoundRelType::Any | BoundRelType::Unknown(_) => None,
     }
 }
@@ -5446,6 +6344,7 @@ mod var_length_conversion_tests {
 #[cfg(test)]
 mod inline_parameter_resolution_tests {
     use super::*;
+    use crate::eval::SET_USE;
     use grax_core::PropMap;
     use grax_index::PropIndex;
     use grax_storage::{CatalogRow, Database, IndexState, StoreGraphStats};
@@ -5532,9 +6431,8 @@ mod inline_parameter_resolution_tests {
         let key = w.intern_propkey("key").unwrap();
         w.commit().unwrap();
 
-        // The `key` property is set on the node itself too, not only registered in the index --
-        // ADR-050's residual re-check re-evaluates the original `n.key = $k` conjunct against the
-        // node's actual stored property, so a seeded-but-unset property would be filtered back out.
+        // The `key` property is set on the node itself too, not only registered in the index, as a
+        // maintained index has it: a scan, or a seek applied row by row, reads it from the node.
         let n = db
             .create_node(vec![person], PropMap::from([(key, Value::Int(7))]))
             .unwrap();
@@ -5544,6 +6442,69 @@ mod inline_parameter_resolution_tests {
         }
         seed_online_index(db, person, key, Value::Int(7), n);
         Value::Int(7)
+    }
+
+    #[test]
+    fn a_list_is_charged_before_its_keys_and_stops_on_cancel() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("list-charge").unwrap(),
+        );
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        let borrowed = owned.borrow();
+        let db = borrowed.handle();
+        let w = db.begin_write().unwrap();
+        let label = w.intern_label("Person").unwrap();
+        let prop = w.intern_propkey("key").unwrap();
+        w.commit().unwrap();
+        let node = db
+            .create_node(vec![label], PropMap::from([(prop, Value::Int(7))]))
+            .unwrap();
+        seed_online_index(db, label, prop, Value::Int(7), node);
+        let view = db.snapshot_read().unwrap();
+        let selected = grax_index::Index::selected_index(
+            &grax_index::PropIndex::new(&view),
+            IndexKey { label, prop },
+        )
+        .unwrap();
+
+        let from = ListSource::Whole(ValueSource::Parameter("v".to_string()));
+        let text = [Value::Str("a\0".repeat(500))];
+        let numbers: Vec<Value> = (0..1000).map(Value::Int).collect();
+        let prepare = |items, governor: &MemoryGovernor, cancel: &CancellationToken| {
+            let limits = Limits {
+                governor: Some(governor),
+                cancel: Some(cancel),
+                deadline: None,
+            };
+            seek_each(&from, Items::Whole(items), selected, &limits)
+        };
+        let token = CancellationToken::new();
+        let numbers_cost = 1000 * SOUGHT_VALUE_BYTES;
+        for (items, cost) in [
+            (numbers.as_slice(), numbers_cost),
+            (&text[..], SOUGHT_VALUE_BYTES + 1500),
+        ] {
+            // Room for the keys alone is not enough: the first cursor needs some too.
+            let tight = MemoryGovernor::new(cost + FIRST_CURSOR_BYTES - 1);
+            assert!(matches!(
+                prepare(items, &tight, &token).unwrap(),
+                ResolvedSeek::ScanFallback
+            ));
+            assert_eq!(tight.in_use(), 0);
+
+            let enough = MemoryGovernor::new(cost + FIRST_CURSOR_BYTES);
+            let sought = prepare(items, &enough, &token).unwrap();
+            assert!(matches!(sought, ResolvedSeek::Each(_)));
+            assert_eq!(enough.in_use(), cost);
+            drop(sought);
+            assert_eq!(enough.in_use(), 0);
+        }
+
+        token.cancel();
+        let governor = MemoryGovernor::new(1 << 20);
+        assert!(prepare(&numbers, &governor, &token).is_err());
+        assert_eq!(governor.in_use(), 0);
     }
 
     #[test]
@@ -5581,7 +6542,7 @@ mod inline_parameter_resolution_tests {
             SeekAtom::Eq(ValueSource::Parameter("k".to_string())),
             SeekAtom::Eq(ValueSource::Parameter("k".to_string())),
         ]);
-        let ResolvedSeek::Prepared(prepared) =
+        let ResolvedSeek::Prepared(prepared, _) =
             resolve_seek_source(&equal, &params, &cache, &view, key).unwrap()
         else {
             panic!("equal order-key classes must produce a prepared seek");
@@ -5679,7 +6640,7 @@ mod inline_parameter_resolution_tests {
             SeekAtom::Prefix(ValueSource::Literal(Value::Str("al".to_string()))),
             SeekAtom::Prefix(ValueSource::Parameter("nested".to_string())),
         ]);
-        let ResolvedSeek::Prepared(prepared) =
+        let ResolvedSeek::Prepared(prepared, _) =
             resolve_seek_source(&nested, &params, &cache, &view, key).unwrap()
         else {
             panic!("nested prefixes must prepare the longer prefix");
@@ -5742,7 +6703,7 @@ mod inline_parameter_resolution_tests {
             SeekAtom::Eq(ValueSource::Literal(Value::Str("alphabet".to_string()))),
             SeekAtom::Prefix(ValueSource::Literal(Value::Str("a".to_string()))),
         ]);
-        let ResolvedSeek::Prepared(prepared) =
+        let ResolvedSeek::Prepared(prepared, _) =
             resolve_seek_source(&eq_wins, &params, &cache, &view, key).unwrap()
         else {
             panic!("a non-contradictory equality family has precedence");
@@ -5760,7 +6721,7 @@ mod inline_parameter_resolution_tests {
             SeekAtom::Eq(ValueSource::Literal(Value::Str("alphabet".to_string()))),
             SeekAtom::Prefix(ValueSource::Literal(Value::Str("z".to_string()))),
         ]);
-        let ResolvedSeek::Prepared(prepared) =
+        let ResolvedSeek::Prepared(prepared, _) =
             resolve_seek_source(&incompatible_prefix_loses, &params, &cache, &view, key).unwrap()
         else {
             panic!("cross-family incompatibility stays residual; equality still prepares");
@@ -5786,7 +6747,7 @@ mod inline_parameter_resolution_tests {
                 inclusive: false,
             },
         ]);
-        let ResolvedSeek::Prepared(prepared) =
+        let ResolvedSeek::Prepared(prepared, _) =
             resolve_seek_source(&incompatible_range_loses, &params, &cache, &view, key).unwrap()
         else {
             panic!("a valid losing Range stays residual; Prefix still prepares");
@@ -5869,7 +6830,7 @@ mod inline_parameter_resolution_tests {
             ),
         ];
         for (source, expected) in cases {
-            let ResolvedSeek::Prepared(prepared) =
+            let ResolvedSeek::Prepared(prepared, _) =
                 resolve_seek_source(&source, &params, &cache, &view, key).unwrap()
             else {
                 panic!("valid range must prepare");
@@ -5932,7 +6893,7 @@ mod inline_parameter_resolution_tests {
                 inclusive: true,
             },
         ]);
-        let ResolvedSeek::Prepared(prepared) =
+        let ResolvedSeek::Prepared(prepared, _) =
             resolve_seek_source(&inclusive_singleton, &params, &cache, &view, key).unwrap()
         else {
             panic!("inclusive equal endpoints prepare a singleton equivalence class");
@@ -6026,7 +6987,7 @@ mod inline_parameter_resolution_tests {
         ]);
 
         let prepared_nodes = |source: SeekSource, cache: &ParamCache| {
-            let ResolvedSeek::Prepared(prepared) =
+            let ResolvedSeek::Prepared(prepared, _) =
                 resolve_seek_source(&source, &params, cache, &view, key).unwrap()
             else {
                 panic!("a surviving range bound must still prepare a seek");
@@ -6199,6 +7160,49 @@ mod inline_parameter_resolution_tests {
             Some(&number),
             Some(&equal_inclusive)
         ));
+    }
+
+    #[test]
+    fn a_list_parameter_is_hashed_once_for_the_statement() {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("in-once").unwrap());
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        let borrowed = owned.borrow();
+        let db = borrowed.handle();
+        let key_value = multi_row_fixture(db, 3);
+        let (physical, scopes) = physical_and_scopes(
+            db,
+            "MATCH (n:Person {key: $k})-[:KNOWS]->(m) \
+             RETURN 1 IN $list AS a, 2 IN $list AS b, [1 IN $list] AS c",
+        );
+        let topo = StoreProductTopology::new(db.snapshot_read().unwrap());
+        let catalog = db.catalog().unwrap();
+        let gov = MemoryGovernor::new(1 << 20);
+        let params = HashMap::from([
+            ("k".to_string(), key_value),
+            ("list".to_string(), Value::List(vec![Value::Int(1); 100])),
+        ]);
+
+        SET_USE.with(|u| u.set((0, 0)));
+        let rs = execute(
+            &physical,
+            &scopes,
+            &topo,
+            &catalog,
+            &params,
+            db.database_id(),
+            &gov,
+            Caps::default(),
+        )
+        .expect("execution ok");
+        assert_eq!(rs.rows.len(), 3);
+        assert_eq!(SET_USE.with(std::cell::Cell::get), (1, 9));
+
+        drop(catalog);
+        drop(topo);
+        drop(borrowed);
+        owned.close().unwrap();
     }
 
     #[test]

@@ -106,12 +106,30 @@ pub fn prepare_statement_with_product<R: QueryReadProduct>(
     parsed: &ParsedStatement,
     selected_read: &R,
 ) -> Result<PreparedStatement, PrepareError> {
+    prepare(parsed, selected_read, None)
+}
+
+/// [`prepare_statement_with_product`] by a caller that holds the parameter values: they choose
+/// between the indexes a pattern could be sought in. The plan holds parameter names, never values.
+pub fn prepare_statement_with_values<R: QueryReadProduct>(
+    parsed: &ParsedStatement,
+    selected_read: &R,
+    values: &HashMap<String, Value>,
+) -> Result<PreparedStatement, PrepareError> {
+    prepare(parsed, selected_read, Some(values))
+}
+
+fn prepare<R: QueryReadProduct>(
+    parsed: &ParsedStatement,
+    selected_read: &R,
+    values: Option<&HashMap<String, Value>>,
+) -> Result<PreparedStatement, PrepareError> {
     // All three accessors are built from the *one* selected view — this is the whole point of the
     // slice. `RefCatalog` reads the view's durable dictionary tables (snapshot-faithful, no shared
     // cache); `StoreGraphStats` and `PropIndex` already borrow the selected product.
     let catalog = RefCatalog::new(selected_read);
     let stats = StoreGraphStats::new(selected_read);
-    let index = PropIndex::new(selected_read);
+    let index = PropIndex::new(selected_read).with_values(values);
 
     let bound = bind_statement(parsed, &catalog).map_err(PrepareError::Bind)?;
     let diagnostics = bound.diagnostics.clone();
@@ -149,6 +167,16 @@ pub fn prepare_write_statement(
 ) -> Result<PreparedStatement, PrepareError> {
     intern_names_matched_after_written(parsed, write, || None)?;
     prepare_statement_with_product(parsed, &write.local_read())
+}
+
+/// [`prepare_write_statement`] by a caller that holds the parameter values.
+pub fn prepare_write_statement_with_values(
+    parsed: &ParsedStatement,
+    write: &WriteTxn<'_>,
+    values: &HashMap<String, Value>,
+) -> Result<PreparedStatement, PrepareError> {
+    intern_names_matched_after_written(parsed, write, || None)?;
+    prepare_statement_with_values(parsed, &write.local_read(), values)
 }
 
 /// Interns into `write` every label, relationship type and property key that one part of the

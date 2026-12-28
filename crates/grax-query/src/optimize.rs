@@ -6,10 +6,12 @@
 //!
 //! **What this rule does**: splits a [`crate::LogicalPlan::Selection`] sitting directly on top of
 //! a [`crate::LogicalPlan::PatternScan`] into its top-level `AND` conjuncts, and relocates each
-//! conjunct that references **exactly one** [`crate::Slot`] onto every [`crate::LogicalScan`]/
-//! [`crate::LogicalRelationship`] occurrence of that slot in the pattern (as `pushed_where`) — a
-//! conjunct referencing zero or ≥2 slots can't be attached to a single scan/relationship and stays
-//! behind in a (possibly smaller, or entirely removed) residual `Selection`.
+//! conjunct that references **exactly one** [`crate::Slot`] onto that slot's first
+//! [`crate::LogicalScan`], or its [`crate::LogicalRelationship`] (as `pushed_where`). It is held
+//! once however often the pattern names the slot, so readers collect a slot's conjuncts from all
+//! its scans. A conjunct referencing zero or ≥2 slots can't be attached to a single
+//! scan/relationship and stays behind in a (possibly smaller, or entirely removed) residual
+//! `Selection`.
 //!
 //! **What it deliberately does not do**: push through anything other than a `Selection` directly
 //! wrapping a `PatternScan` (a `WITH`'s own trailing `WHERE`, for instance, sits above a
@@ -34,10 +36,12 @@ use crate::ast::{balanced_chain, BinaryOp, Expr, ExprKind};
 use crate::bind::{
     BoundLabel, BoundPropKey, BoundRelType, BoundValueAnchor, BoundValueAnchorSource, Slot,
 };
+use crate::execute::{planned_seek, PlannedSeek};
 use crate::logical::{
     LogicalParsedStatement, LogicalPlan, LogicalQuery, LogicalStatement, PatternGraphPlan,
     PlanStep, SeedKind, SelectionState, Winner,
 };
+use crate::pattern::Direction;
 #[cfg(test)]
 use crate::span::Span;
 
@@ -88,6 +92,11 @@ fn push_down_query(query: LogicalQuery, scopes: &[BTreeMap<String, Slot>]) -> Lo
 /// Returns the residual predicate, if any conjunct found no home. Shared by
 /// `LogicalPlan::PatternScan` and `LogicalPlan::ApplySeek` pushdown (`push_down_plan`'s own
 /// `Selection` arm) so the splitting logic itself has exactly one implementation.
+///
+/// **Each conjunct is held once, on one of its slot's entries, and belongs to the slot, not to that
+/// entry.** Every reader must collect over all of the slot's [`crate::LogicalScan`]s; one
+/// entry's `pushed_where` alone says nothing. A relationship slot has exactly one
+/// [`crate::LogicalRelationship`], so there the entry and the slot are the same.
 fn push_conjuncts_into_graph(
     graph: &mut PatternGraphPlan,
     predicate: Expr,
@@ -96,25 +105,25 @@ fn push_conjuncts_into_graph(
     let mut residual = Vec::new();
     for conjunct in split_conjuncts(predicate) {
         let slots = referenced_slots(&conjunct, scope);
-        let mut pushed = false;
         if slots.len() == 1 {
             let slot = *slots.iter().next().expect("len == 1");
-            for scan in &mut graph.scans {
-                if scan.slot == slot {
-                    scan.pushed_where.push(conjunct.clone());
-                    pushed = true;
-                }
+            // Once per node, however often the pattern names it: a copy on each occurrence would
+            // make the plan, and the filtering of every row, grow with occurrences times conjuncts.
+            if let Some(scan) = graph.scans.iter_mut().find(|scan| scan.slot == slot) {
+                scan.pushed_where.push(conjunct);
+                continue;
             }
-            for rel in &mut graph.relationships {
-                if rel.slot == Some(slot) {
-                    rel.pushed_where.push(conjunct.clone());
-                    pushed = true;
-                }
+            // A relationship variable is bound by one relationship only.
+            if let Some(rel) = graph
+                .relationships
+                .iter_mut()
+                .find(|rel| rel.slot == Some(slot))
+            {
+                rel.pushed_where.push(conjunct);
+                continue;
             }
         }
-        if !pushed {
-            residual.push(conjunct);
-        }
+        residual.push(conjunct);
     }
     combine_conjuncts(residual)
 }
@@ -291,16 +300,27 @@ fn select_seed_and_order_query(
         carried.len(),
         "one carried-set per segment is required, in the same order as LogicalQuery::segments"
     );
+    // From the last segment back: a `LIMIT` also stops the segments that feed it.
+    let mut stops = vec![false; query.segments.len()];
+    let mut from_above = false;
+    for (plan, stop) in query.segments.iter().zip(&mut stops).rev() {
+        from_above = stops_early(plan, from_above);
+        *stop = from_above;
+    }
     let segments = query
         .segments
         .into_iter()
         .zip(carried)
-        .scan(false, |after_write, (plan, c)| {
+        .zip(stops)
+        .scan(false, |after_write, ((plan, c), stops_early)| {
             let after = *after_write;
             *after_write |= plan.writes();
-            Some(select_seed_and_order_plan(
-                plan, c, after, stats, catalog, index,
-            ))
+            Some(if stops_early {
+                let index = NoCounting(index);
+                select_seed_and_order_plan(plan, c, after, true, stats, catalog, &index)
+            } else {
+                select_seed_and_order_plan(plan, c, after, false, stats, catalog, index)
+            })
         })
         .collect::<Result<_, _>>()?;
     Ok(LogicalQuery {
@@ -313,13 +333,22 @@ fn select_seed_and_order_plan(
     plan: LogicalPlan,
     carried: &BTreeSet<Slot>,
     after_write: bool,
+    stops_early: bool,
     stats: &impl GraphStats,
     catalog: &impl Catalog,
     index: &impl Index,
 ) -> Result<LogicalPlan, StorageError> {
     Ok(match plan {
         LogicalPlan::PatternScan(mut graph) => {
-            compute_order(&mut graph, carried, after_write, stats, catalog, index)?;
+            compute_order(
+                &mut graph,
+                carried,
+                after_write,
+                stops_early,
+                stats,
+                catalog,
+                index,
+            )?;
             LogicalPlan::PatternScan(graph)
         }
         // Bind time already decided this part needs no seed/order computation at all — running
@@ -381,6 +410,7 @@ fn select_seed_and_order_plan(
                 *input,
                 carried,
                 after_write,
+                stops_early,
                 stats,
                 catalog,
                 index,
@@ -398,6 +428,7 @@ fn select_seed_and_order_plan(
                 *input,
                 carried,
                 after_write,
+                stops_early,
                 stats,
                 catalog,
                 index,
@@ -416,6 +447,7 @@ fn select_seed_and_order_plan(
                 *input,
                 carried,
                 after_write,
+                stops_early,
                 stats,
                 catalog,
                 index,
@@ -429,6 +461,7 @@ fn select_seed_and_order_plan(
                 *input,
                 carried,
                 after_write,
+                stops_early,
                 stats,
                 catalog,
                 index,
@@ -441,6 +474,7 @@ fn select_seed_and_order_plan(
                 *input,
                 carried,
                 after_write,
+                stops_early,
                 stats,
                 catalog,
                 index,
@@ -453,6 +487,7 @@ fn select_seed_and_order_plan(
                 *input,
                 carried,
                 after_write,
+                stops_early,
                 stats,
                 catalog,
                 index,
@@ -465,6 +500,7 @@ fn select_seed_and_order_plan(
                 *input,
                 carried,
                 after_write,
+                stops_early,
                 stats,
                 catalog,
                 index,
@@ -476,6 +512,7 @@ fn select_seed_and_order_plan(
                 *input,
                 carried,
                 after_write,
+                stops_early,
                 stats,
                 catalog,
                 index,
@@ -487,6 +524,7 @@ fn select_seed_and_order_plan(
                 *input,
                 carried,
                 after_write,
+                stops_early,
                 stats,
                 catalog,
                 index,
@@ -498,6 +536,7 @@ fn select_seed_and_order_plan(
                 *input,
                 carried,
                 after_write,
+                stops_early,
                 stats,
                 catalog,
                 index,
@@ -505,6 +544,32 @@ fn select_seed_and_order_plan(
             clause,
         },
     })
+}
+
+/// Whether a `LIMIT` above the pattern of `plan` can end it before its last row. `from_above` says
+/// the same of the segments that read this one's rows.
+fn stops_early(plan: &LogicalPlan, from_above: bool) -> bool {
+    match plan {
+        LogicalPlan::Limit { input, .. } => stops_early(input, true),
+        // These read all their input before the first row, or all of it for the last one.
+        LogicalPlan::OrderBy { input, .. } | LogicalPlan::Aggregate { input, .. } => {
+            stops_early(input, false)
+        }
+        // A write reads all its input before it changes anything.
+        LogicalPlan::Create { input, .. }
+        | LogicalPlan::SetProp { input, .. }
+        | LogicalPlan::Remove { input, .. }
+        | LogicalPlan::Delete { input, .. } => stops_early(input, false),
+        // `DISTINCT` passes each new row on at once.
+        LogicalPlan::Projection { input, .. }
+        | LogicalPlan::Selection { input, .. }
+        | LogicalPlan::Skip { input, .. } => stops_early(input, from_above),
+        // Reads all its input first.
+        LogicalPlan::ApplySeek { .. } => false,
+        LogicalPlan::PatternScan(_)
+        | LogicalPlan::Unsupported { .. }
+        | LogicalPlan::ApplyUnwind { .. } => from_above,
+    }
 }
 
 /// `after_write` says that an earlier part of the statement writes. Such a part gets no
@@ -524,6 +589,7 @@ fn compute_order(
     graph: &mut PatternGraphPlan,
     carried: &BTreeSet<Slot>,
     after_write: bool,
+    stops_early: bool,
     stats: &impl GraphStats,
     catalog: &impl Catalog,
     index: &impl Index,
@@ -574,6 +640,7 @@ fn compute_order(
             }
         }
         visited.extend(&component);
+        let single: Vec<usize> = component_edges.iter().copied().take(2).collect();
 
         // Seed(s): every carried slot touching this component is a free, pre-bound anchor (no
         // ranking, no scan); a component touching none is genuinely fresh and gets either one
@@ -628,10 +695,16 @@ fn compute_order(
                     }
                 }
                 None => {
-                    let (_, seed) = ranked
+                    let (rank, mut seed) = ranked
                         .into_iter()
                         .min()
                         .expect("component is non-empty by construction");
+                    // Only one relationship between two nodes, both found by scanning.
+                    if let (2, [rel_index]) = (component.len(), single.as_slice()) {
+                        if rank.0 > 0 && !after_write && !stops_early {
+                            seed = other_start(graph, seed, *rel_index, stats)?.unwrap_or(seed);
+                        }
+                    }
                     steps.push(PlanStep::Seed {
                         slot: seed,
                         kind: SeedKind::Ranked,
@@ -654,44 +727,216 @@ fn compute_order(
             }
         }
 
-        // Greedy walk: repeatedly schedule the lowest-scoring not-yet-scheduled edge eligible right
-        // now -- one incident to `driveable` (not just `bound`, per the `Build`-anchor note above).
-        // It closes when both its endpoints are in `bound`, and expands otherwise.
-        let mut remaining = component_edges;
-        while !remaining.is_empty() {
-            let mut ranked = Vec::with_capacity(remaining.len());
-            for &rel_idx in &remaining {
-                let rel = &graph.relationships[rel_idx];
-                // One end must be driveable: a `Build` anchor has no value until a hop from a
-                // driveable end closes on it.
-                if driveable.contains(&rel.from) || driveable.contains(&rel.to) {
-                    ranked.push((edge_rank(graph, rel_idx, &bound, stats)?, rel_idx));
-                }
-            }
-            let (_, best) = ranked.into_iter().min().expect(
-                "a connected component always has an edge eligible off the current driveable \
-                 frontier or ready to close, as long as edges remain",
-            );
-            remaining.remove(&best);
-            let rel = &graph.relationships[best];
-            if bound.contains(&rel.from) && bound.contains(&rel.to) {
-                steps.push(PlanStep::Close { rel_index: best });
-                // Closing a `Build` anchor's edge is exactly what makes it driveable from here on
-                // (its own closing hop just gave it a concrete value) -- a no-op insert otherwise.
-                driveable.insert(rel.from);
-                driveable.insert(rel.to);
-            } else {
-                steps.push(PlanStep::Expand { rel_index: best });
-                bound.insert(rel.from);
-                bound.insert(rel.to);
-                driveable.insert(rel.from);
-                driveable.insert(rel.to);
-            }
-        }
+        walk_edges(
+            graph,
+            &adjacency,
+            component_edges,
+            &mut bound,
+            &mut driveable,
+            &mut steps,
+            stats,
+        )?;
     }
 
     graph.order = steps;
     graph.selection = SelectionState::Ran(selection);
+    Ok(())
+}
+
+/// The cost of one row, in units of about 0.1 µs: a node scanned, a node scanned and its record
+/// read, and a relationship followed with the node at its far end read by key.
+const SCAN_COST: f64 = 3.0;
+const FILTERED_SCAN_COST: f64 = 12.0;
+const FOLLOW_COST: f64 = 18.0;
+
+/// How many nodes of a label have their degrees read to count its relationships.
+const DEGREE_SAMPLE: usize = 1000;
+
+/// Today's start is sampled only if, counting every relationship of the type, it costs at least this
+/// much for each node the sample would read. Under it the query takes some milliseconds at most, and
+/// the sample would be a noticeable part of them.
+const SAMPLE_WORTH: f64 = 100.0;
+
+/// The share of rows a filter is taken to keep, there being no statistics on property values.
+/// `None` for any other expression: it might raise an error, so must not meet more rows.
+fn kept_share(expr: &Expr) -> Option<f64> {
+    let constant = |value| value_source_candidate(value).is_some();
+    if let Some((_, value)) = match_pushed_equality(expr) {
+        return constant(value).then_some(0.1);
+    }
+    if let Some((_, value)) = match_pushed_prefix(expr) {
+        return constant(value).then_some(0.3);
+    }
+    if let Some((_, value, _)) = match_pushed_range(expr) {
+        return constant(value).then_some(0.3);
+    }
+    match &expr.kind {
+        ExprKind::IsNull { expr, negated } => {
+            direct_property(expr).map(|_| if *negated { 0.9 } else { 1.0 })
+        }
+        _ => None,
+    }
+}
+
+/// The share of its labels' nodes the node at `slot` keeps, and whether it has a filter at all.
+fn node_share(graph: &PatternGraphPlan, slot: Slot) -> Option<(f64, bool)> {
+    let mut share = 1.0;
+    let mut filtered = false;
+    for scan in graph.scans.iter().filter(|scan| scan.slot == slot) {
+        for (_, value) in &scan.prop_filters {
+            value_source_candidate(value)?;
+            share *= 0.1;
+            filtered = true;
+        }
+        for expr in &scan.pushed_where {
+            share *= kept_share(expr)?;
+            filtered = true;
+        }
+    }
+    Some((share, filtered))
+}
+
+/// The other end of the pattern's one relationship, when its filter makes starting there cost less
+/// than half of starting at `seed`, the end with fewer nodes.
+fn other_start(
+    graph: &PatternGraphPlan,
+    seed: Slot,
+    rel_index: usize,
+    stats: &impl GraphStats,
+) -> Result<Option<Slot>, StorageError> {
+    let rel = &graph.relationships[rel_index];
+    let other = if rel.from == seed { rel.to } else { rel.from };
+    let safe_relationship = rel
+        .prop_filters
+        .iter()
+        .all(|(_, value)| value_source_candidate(value).is_some())
+        && rel.pushed_where.iter().all(|e| kept_share(e).is_some());
+    // A pattern with an unknown name matches nothing, and nothing is read for it.
+    if other == seed || rel.var_length.is_some() || !safe_relationship || graph.has_unknown_name() {
+        return Ok(None);
+    }
+    let (Some((seed_share, seed_filtered)), Some((other_share, _))) =
+        (node_share(graph, seed), node_share(graph, other))
+    else {
+        return Ok(None);
+    };
+    if other_share >= 1.0 {
+        return Ok(None);
+    }
+
+    let ty = match rel.rel_type {
+        BoundRelType::Known(id) => Some(id),
+        BoundRelType::Any => None,
+        BoundRelType::Unknown(_) => return Ok(None),
+    };
+    let (dirs, both): (&[u8], f64) = match rel.direction {
+        Direction::Either => (&[0, 1], 2.0),
+        Direction::Outgoing if rel.from == seed => (&[0], 1.0),
+        Direction::Incoming if rel.to == seed => (&[0], 1.0),
+        Direction::Outgoing | Direction::Incoming => (&[1], 1.0),
+    };
+    let all = match ty {
+        Some(ty) => stats.reltype_count(ty)? as f64,
+        None => stats.avg_degree(None)? * stats.node_count()? as f64,
+    };
+
+    // The label scanned for an end, with its size.
+    let scanned = |slot| -> Result<(Option<LabelId>, u64), StorageError> {
+        Ok(
+            match take_scanned_label(&mut slot_known_labels(graph, slot)) {
+                Some(label) => (Some(label), stats.label_cardinality(label)?),
+                None => (None, stats.node_count()?),
+            },
+        )
+    };
+    let (seed_label, seed_nodes) = scanned(seed)?;
+    let (_, other_nodes) = scanned(other)?;
+    let cost = |nodes: u64, share: f64, filtered: bool, relationships: f64| {
+        let scan = if filtered {
+            FILTERED_SCAN_COST
+        } else {
+            SCAN_COST
+        };
+        nodes as f64 * scan + relationships * share * FOLLOW_COST
+    };
+    let other_cost = cost(other_nodes, other_share, true, all);
+    let moves = |relationships| {
+        2.0 * other_cost < cost(seed_nodes, seed_share, seed_filtered, relationships)
+    };
+    let most = all * both;
+    if !moves(most) {
+        return Ok(None);
+    }
+    // `all` is every relationship of the type. A small label may hold few of them, so count.
+    let held = match seed_label {
+        Some(label) => {
+            let reads = seed_nodes.min(DEGREE_SAMPLE as u64) as f64;
+            if cost(seed_nodes, seed_share, seed_filtered, most) < SAMPLE_WORTH * reads {
+                return Ok(None);
+            }
+            let (found, looked) = stats.label_degrees(label, ty, dirs, DEGREE_SAMPLE)?;
+            let scale = seed_nodes as f64 / looked.max(1) as f64;
+            (found as f64 * scale).min(most)
+        }
+        None => most,
+    };
+    Ok(moves(held).then_some(other))
+}
+
+/// Greedy walk over one component: repeatedly schedules the lowest-ranked ([`edge_rank`]) edge not
+/// yet scheduled among those with an end in `driveable` — not just in `bound`, since a `Build` anchor
+/// has no value until a hop from a driveable end closes on it. It closes when both its ends are in
+/// `bound`, and expands otherwise.
+///
+/// An edge's rank changes only when one of its ends joins `bound` or `driveable`, so only that
+/// slot's edges are ranked again: the walk's work follows the number of edges, not its square.
+fn walk_edges(
+    graph: &PatternGraphPlan,
+    adjacency: &BTreeMap<Slot, Vec<usize>>,
+    mut remaining: BTreeSet<usize>,
+    bound: &mut BTreeSet<Slot>,
+    driveable: &mut BTreeSet<Slot>,
+    steps: &mut Vec<PlanStep>,
+    stats: &impl GraphStats,
+) -> Result<(), StorageError> {
+    // The eligible edges by rank, and each one's current rank, to replace it.
+    let mut eligible = BTreeSet::new();
+    let mut ranks = HashMap::new();
+    let mut changed: Vec<usize> = remaining.iter().copied().collect();
+    while !remaining.is_empty() {
+        for rel_index in changed.drain(..) {
+            let rel = &graph.relationships[rel_index];
+            if !remaining.contains(&rel_index)
+                || !(driveable.contains(&rel.from) || driveable.contains(&rel.to))
+            {
+                continue;
+            }
+            let rank = edge_rank(graph, rel_index, bound, stats)?;
+            if let Some(old) = ranks.insert(rel_index, rank) {
+                eligible.remove(&old);
+            }
+            eligible.insert(rank);
+        }
+        let (.., best) = eligible.pop_first().expect(
+            "a connected component always has an edge eligible off the current driveable \
+             frontier or ready to close, as long as edges remain",
+        );
+        remaining.remove(&best);
+        let rel = &graph.relationships[best];
+        if bound.contains(&rel.from) && bound.contains(&rel.to) {
+            steps.push(PlanStep::Close { rel_index: best });
+        } else {
+            steps.push(PlanStep::Expand { rel_index: best });
+        }
+        // After a `Close` this is what makes a `Build` anchor driveable.
+        for slot in [rel.from, rel.to] {
+            let newly_bound = bound.insert(slot);
+            let newly_driveable = driveable.insert(slot);
+            if newly_bound || newly_driveable {
+                changed.extend_from_slice(&adjacency[&slot]);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -792,7 +1037,7 @@ fn populate_value_anchor_selection(
 
     let mut steps = Vec::new();
     let mut selection = BTreeMap::new();
-    for (component, mut component_edges) in components {
+    for (component, component_edges) in components {
         let mut bound = BTreeSet::new();
         let mut driveable = BTreeSet::new();
         let carried_here: Vec<Slot> = component
@@ -874,11 +1119,14 @@ fn populate_value_anchor_selection(
                             AtomGroup {
                                 pid: anchor.target_property,
                                 eq_position: None,
+                                in_position: None,
                                 prefix_position: None,
                                 range_position: None,
                                 eq_atoms: Vec::new(),
+                                in_atoms: Vec::new(),
                                 prefix_atoms: Vec::new(),
                                 range_atoms: Vec::new(),
+                                list: None,
                             },
                         ));
                         &mut groups.last_mut().expect("group was just appended").1
@@ -939,31 +1187,15 @@ fn populate_value_anchor_selection(
             }
         }
 
-        while !component_edges.is_empty() {
-            let mut ranked = Vec::with_capacity(component_edges.len());
-            for &rel_index in &component_edges {
-                let rel = &graph.relationships[rel_index];
-                // One end must be driveable: a `Build` anchor has no value until a hop from a
-                // driveable end closes on it.
-                if driveable.contains(&rel.from) || driveable.contains(&rel.to) {
-                    ranked.push((edge_rank(graph, rel_index, &bound, stats)?, rel_index));
-                }
-            }
-            let (_, best) = ranked.into_iter().min().expect(
-                "a value-anchored component always has an edge reachable from its selected seed",
-            );
-            component_edges.remove(&best);
-            let rel = &graph.relationships[best];
-            if bound.contains(&rel.from) && bound.contains(&rel.to) {
-                steps.push(PlanStep::Close { rel_index: best });
-            } else {
-                steps.push(PlanStep::Expand { rel_index: best });
-                bound.insert(rel.from);
-                bound.insert(rel.to);
-            }
-            driveable.insert(rel.from);
-            driveable.insert(rel.to);
-        }
+        walk_edges(
+            graph,
+            &adjacency,
+            component_edges,
+            &mut bound,
+            &mut driveable,
+            &mut steps,
+            stats,
+        )?;
     }
     graph.order = steps;
     graph.selection = SelectionState::Ran(selection);
@@ -1235,6 +1467,12 @@ fn select_multi_anchor_pair(ranked: &[(SeedRank, Slot)]) -> Option<(Slot, Slot)>
     Some((tier_zero[0].1, tier_zero[1].1))
 }
 
+/// Takes out of `labels` the one a label scan reads; the others are checked on each node.
+pub(crate) fn take_scanned_label(labels: &mut Vec<LabelId>) -> Option<LabelId> {
+    labels.sort();
+    (!labels.is_empty()).then(|| labels.remove(0))
+}
+
 /// Every `Known` label on any [`LogicalScan`] occurrence of `slot` (a repeated/cyclic pattern
 /// variable can have more than one occurrence — see [`crate::PlanStep::Seed`]'s own doc). `Unknown`
 /// labels are skipped here, not treated as "no label" — [`PatternGraphPlan::has_unknown_name`] is
@@ -1276,6 +1514,137 @@ pub enum SeekAtom {
     Prefix(ValueSource),
     Lower { value: ValueSource, inclusive: bool },
     Upper { value: ValueSource, inclusive: bool },
+    In(ListSource),
+}
+
+/// The list of an `IN`: one value that is the list, or a written list item by item.
+#[derive(Clone, Debug)]
+pub enum ListSource {
+    Whole(ValueSource),
+    Items(Vec<ValueSource>),
+}
+
+impl ListSource {
+    /// Whether the two are the same list whatever the parameters hold.
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        let same = |a: &ValueSource, b: &ValueSource| match (a, b) {
+            (ValueSource::Literal(a), ValueSource::Literal(b)) => {
+                grax_core::cmp::total_cmp(a, b).is_eq()
+            }
+            (ValueSource::Parameter(a), ValueSource::Parameter(b)) => a == b,
+            _ => false,
+        };
+        match (self, other) {
+            (Self::Whole(a), Self::Whole(b)) => same(a, b),
+            (Self::Items(a), Self::Items(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
+            }
+            _ => false,
+        }
+    }
+
+    /// The list's length, when `params` or the statement tells it.
+    fn len(&self, params: &HashMap<String, Value>) -> Option<usize> {
+        match self {
+            Self::Items(items) => Some(items.len()),
+            Self::Whole(ValueSource::Literal(Value::List(items))) => Some(items.len()),
+            Self::Whole(ValueSource::Parameter(name)) => match params.get(name)? {
+                Value::List(items) => Some(items.len()),
+                _ => Some(0),
+            },
+            Self::Whole(_) => None,
+        }
+    }
+
+    /// The list under `params`, borrowed; `None` when a value is not known. What is not a list
+    /// holds of nothing, so it reads as an empty one.
+    pub(crate) fn values<'a>(&'a self, params: &'a HashMap<String, Value>) -> Option<Items<'a>> {
+        let written = |items| Items::Written { items, params };
+        match self {
+            Self::Items(items) => items
+                .iter()
+                .all(|source| known(source, params).is_some())
+                .then(|| written(items)),
+            Self::Whole(source) => Some(Items::Whole(match known(source, params)? {
+                Value::List(items) => items,
+                _ => &[],
+            })),
+        }
+    }
+}
+
+fn known<'a>(source: &'a ValueSource, params: &'a HashMap<String, Value>) -> Option<&'a Value> {
+    match source {
+        ValueSource::Literal(value) => Some(value),
+        ValueSource::Parameter(name) => params.get(name),
+        ValueSource::Correlated(_) => None,
+    }
+}
+
+/// The values of a list whose values are all known.
+#[derive(Clone, Copy)]
+pub(crate) enum Items<'a> {
+    Whole(&'a [Value]),
+    Written {
+        items: &'a [ValueSource],
+        params: &'a HashMap<String, Value>,
+    },
+}
+
+/// The longest list that is sought; a longer one is left to the filter.
+pub(crate) const MAX_SOUGHT_ITEMS: usize = 100_000;
+
+impl<'a> Items<'a> {
+    pub(crate) fn len(self) -> usize {
+        match self {
+            Self::Whole(items) => items.len(),
+            Self::Written { items, .. } => items.len(),
+        }
+    }
+
+    pub(crate) fn iter(self) -> impl Iterator<Item = &'a Value> {
+        (0..self.len()).map(move |i| match self {
+            Self::Whole(items) => &items[i],
+            Self::Written { items, params } => {
+                known(&items[i], params).expect("checked when the list was read")
+            }
+        })
+    }
+
+    /// Whether the index can serve the list: not too long, and no list or map in it.
+    pub(crate) fn seekable(self) -> bool {
+        self.len() <= MAX_SOUGHT_ITEMS
+            && !self
+                .iter()
+                .any(|item| matches!(item, Value::List(_) | Value::Map(_)))
+    }
+}
+
+/// Whether a property can be found equal to `value`.
+pub(crate) fn can_equal(value: &Value) -> bool {
+    !matches!(value, Value::Null) && !matches!(value, Value::Float(number) if number.is_nan())
+}
+
+pub(crate) fn list_source(expr: &Expr) -> Option<ListSource> {
+    if let ExprKind::ListLiteral(items) = &expr.kind {
+        return items
+            .iter()
+            .map(|item| value_source_candidate(item).map(Candidate::into_value_source))
+            .collect::<Option<_>>()
+            .map(ListSource::Items);
+    }
+    value_source_candidate(expr).map(|whole| ListSource::Whole(whole.into_value_source()))
+}
+
+/// Recognizes `n.key IN list`, with the raw property name and the list's expression.
+pub(crate) fn match_pushed_in(expr: &Expr) -> Option<(&str, &Expr)> {
+    let ExprKind::InList { expr, list } = &expr.kind else {
+        return None;
+    };
+    let ExprKind::PropertyAccess(base, name) = &expr.kind else {
+        return None;
+    };
+    matches!(base.kind, ExprKind::Variable(_)).then_some((name.as_str(), list))
 }
 
 /// The deferred seek source a physical seek node carries in place of an already-resolved
@@ -1324,6 +1693,7 @@ fn sorted_deduped_labels(graph: &PatternGraphPlan, slot: Slot) -> Vec<LabelId> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum CandidateFamily {
     Eq,
+    In,
     Prefix,
     Range,
 }
@@ -1338,22 +1708,28 @@ type RankedCandidate = (CandidateRank, SelectedIndex, SeekSource);
 struct AtomGroup {
     pid: PropKeyId,
     eq_position: Option<usize>,
+    in_position: Option<usize>,
     prefix_position: Option<usize>,
     range_position: Option<usize>,
     eq_atoms: Vec<SeekAtom>,
+    in_atoms: Vec<SeekAtom>,
     prefix_atoms: Vec<SeekAtom>,
     range_atoms: Vec<SeekAtom>,
+    list: Option<ListPrice>,
 }
 
 impl AtomGroup {
     fn source(&self) -> SeekSource {
         let mut eq_atoms = self.eq_atoms.clone();
+        let mut in_atoms = self.in_atoms.clone();
         let mut prefix_atoms = self.prefix_atoms.clone();
         let mut range_atoms = self.range_atoms.clone();
         let canonical_atom_key = |atom: &SeekAtom| format!("{atom:?}");
         eq_atoms.sort_by_key(&canonical_atom_key);
+        in_atoms.sort_by_key(&canonical_atom_key);
         prefix_atoms.sort_by_key(&canonical_atom_key);
         range_atoms.sort_by_key(canonical_atom_key);
+        eq_atoms.extend(in_atoms);
         eq_atoms.extend(prefix_atoms);
         eq_atoms.extend(range_atoms);
         SeekSource::Conjuncts(eq_atoms)
@@ -1374,11 +1750,14 @@ fn push_atom_group(
             groups.push(AtomGroup {
                 pid,
                 eq_position: None,
+                in_position: None,
                 prefix_position: None,
                 range_position: None,
                 eq_atoms: Vec::new(),
+                in_atoms: Vec::new(),
                 prefix_atoms: Vec::new(),
                 range_atoms: Vec::new(),
+                list: None,
             });
             groups.last_mut().expect("the group was just appended")
         }
@@ -1387,6 +1766,10 @@ fn push_atom_group(
         CandidateFamily::Eq => {
             group.eq_position.get_or_insert(position);
             group.eq_atoms.push(atom);
+        }
+        CandidateFamily::In => {
+            group.in_position.get_or_insert(position);
+            group.in_atoms.push(atom);
         }
         CandidateFamily::Prefix => {
             group.prefix_position.get_or_insert(position);
@@ -1402,6 +1785,7 @@ fn push_atom_group(
 fn family_position(group: &AtomGroup, family: CandidateFamily) -> Option<usize> {
     match family {
         CandidateFamily::Eq => group.eq_position,
+        CandidateFamily::In => group.in_position,
         CandidateFamily::Prefix => group.prefix_position,
         CandidateFamily::Range => group.range_position,
     }
@@ -1410,6 +1794,8 @@ fn family_position(group: &AtomGroup, family: CandidateFamily) -> Option<usize> 
 fn governing_family(group: &AtomGroup) -> CandidateFamily {
     if group.eq_position.is_some() {
         CandidateFamily::Eq
+    } else if group.in_position.is_some() {
+        CandidateFamily::In
     } else if group.prefix_position.is_some() {
         CandidateFamily::Prefix
     } else {
@@ -1437,9 +1823,178 @@ fn family_estimate(
             }
             _ => unreachable!("a present equality family starts with an equality atom"),
         },
+        CandidateFamily::In => list_estimate(
+            group.list.as_ref().expect("priced with the lists"),
+            key,
+            index,
+        ),
         CandidateFamily::Prefix => index.cardinality(key, EstimateBasis::Prefix),
         CandidateFamily::Range => index.cardinality(key, EstimateBasis::Range),
     }
+}
+
+/// The values whose stored counts make the estimate of a longer list.
+const COUNTED_VALUES: usize = 1000;
+/// The length taken for a list that is not known.
+const UNKNOWN_LIST_LEN: usize = 100;
+
+/// What the planner holds of the list a property is sought by.
+#[derive(Debug)]
+enum ListPrice {
+    Unknown(usize),
+    /// Values spread over the distinct ones in order, and how many those are.
+    Known {
+        sample: Vec<Value>,
+        distinct: u64,
+    },
+}
+
+impl ListPrice {
+    fn of(list: &ListSource, params: &HashMap<String, Value>) -> Self {
+        let Some(items) = list.values(params) else {
+            return Self::Unknown(list.len(params).unwrap_or(UNKNOWN_LIST_LEN));
+        };
+        let mut sought: Vec<&Value> = items.iter().filter(|item| can_equal(item)).collect();
+        sought.sort_unstable_by(|a, b| grax_core::cmp::total_cmp(a, b));
+        sought.dedup_by(|a, b| grax_core::cmp::total_cmp(a, b).is_eq());
+        let counted = sought.len().min(COUNTED_VALUES);
+        Self::Known {
+            sample: (0..counted)
+                .map(|i| sought[i * sought.len() / counted].clone())
+                .collect(),
+            distinct: sought.len() as u64,
+        }
+    }
+}
+
+/// The entries a seek for a list would read: the stored counts of its values, or of values spread
+/// over them, scaled to all. A value costs one seek even when nothing has it.
+fn list_estimate(price: &ListPrice, key: IndexKey, index: &impl Index) -> Option<u64> {
+    let average = index.cardinality(key, EstimateBasis::Equality)?;
+    Some(match price {
+        ListPrice::Unknown(len) => average.saturating_mul(*len as u64),
+        ListPrice::Known { sample, .. } if sample.is_empty() => 0,
+        ListPrice::Known { sample, distinct } => {
+            let sum: u64 = sample
+                .iter()
+                .map(|value| {
+                    index
+                        .hits(key, &Predicate::Eq(value.clone()), u64::MAX)
+                        .unwrap_or(0)
+                        .max(1)
+                })
+                .sum();
+            sum.saturating_mul(*distinct) / sample.len() as u64
+        }
+    })
+}
+
+/// Leaves a property sought either by one list or by its other filters. A list the index cannot
+/// serve is left to the filter; an equality wins over any list; beside a range or a prefix, the
+/// one that would read less wins.
+fn choose_lists(labels: &[LabelId], groups: &mut Vec<AtomGroup>, index: &impl Index) {
+    let no_values = HashMap::new();
+    let params = index.values().unwrap_or(&no_values);
+    for group in groups.iter_mut() {
+        if group.in_atoms.is_empty() {
+            continue;
+        }
+        let atoms = std::mem::take(&mut group.in_atoms);
+        if group.eq_position.is_none() {
+            group.in_atoms = seekable_lists(atoms, params);
+        }
+        let Some(SeekAtom::In(list)) = group.in_atoms.first() else {
+            group.in_position = None;
+            continue;
+        };
+        let price = ListPrice::of(list, params);
+        let key = labels
+            .iter()
+            .map(|&label| IndexKey {
+                label,
+                prop: group.pid,
+            })
+            .find_map(|key| index.selected_index(key));
+        let has_rest = group.prefix_position.or(group.range_position).is_some();
+        if let Some(selected) = key.filter(|_| has_rest) {
+            if list_wins(group, &price, selected, params, index) {
+                group.prefix_atoms.clear();
+                group.range_atoms.clear();
+                group.prefix_position = None;
+                group.range_position = None;
+            } else {
+                group.in_atoms.clear();
+                group.in_position = None;
+                continue;
+            }
+        }
+        group.list = Some(price);
+    }
+    groups.retain(|group| {
+        group
+            .eq_position
+            .or(group.in_position)
+            .or(group.prefix_position)
+            .or(group.range_position)
+            .is_some()
+    });
+}
+
+/// The lists of one property that can be sought: once their values are all known, only the one
+/// execution takes, which is the shortest.
+fn seekable_lists(mut atoms: Vec<SeekAtom>, params: &HashMap<String, Value>) -> Vec<SeekAtom> {
+    let values = |atom: &SeekAtom| match atom {
+        SeekAtom::In(list) => list
+            .values(params)
+            .map(|items| (items.seekable(), items.len())),
+        _ => unreachable!("only IN atoms are grouped as lists"),
+    };
+    atoms.retain(|atom| values(atom).is_none_or(|(seekable, _)| seekable));
+    atoms.sort_by_key(|atom| format!("{atom:?}"));
+    if atoms.iter().all(|atom| values(atom).is_some()) {
+        let shortest = atoms
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, atom)| values(atom).map(|(_, len)| len))
+            .map(|(at, _)| at);
+        if let Some(shortest) = shortest {
+            return vec![atoms.swap_remove(shortest)];
+        }
+    }
+    atoms
+}
+
+fn list_wins(
+    group: &AtomGroup,
+    price: &ListPrice,
+    selected: SelectedIndex,
+    params: &HashMap<String, Value>,
+    index: &impl Index,
+) -> bool {
+    let Some(list) = list_estimate(price, selected.key, index) else {
+        return true;
+    };
+    let mut rest = group.prefix_atoms.clone();
+    rest.extend(group.range_atoms.iter().cloned());
+    let family = if group.prefix_atoms.is_empty() {
+        EstimateBasis::Range
+    } else {
+        EstimateBasis::Prefix
+    };
+    match planned_seek(&SeekSource::Conjuncts(rest), params, selected) {
+        Some(PlannedSeek::Empty) => return false,
+        Some(PlannedSeek::Scan) => return true,
+        // Counted no further than the list: fewer entries than that, and the rest wins.
+        Some(PlannedSeek::Seek(predicate)) => {
+            if index.hits(selected.key, &predicate, list).is_some() {
+                return false;
+            }
+        }
+        Some(PlannedSeek::Each) | None => {}
+    }
+    index
+        .cardinality(selected.key, family)
+        .is_none_or(|rest| list < rest)
 }
 
 /// Ranks one complete key group under its highest-precedence present family. The persisted source
@@ -1660,6 +2215,10 @@ fn seek_candidate(
             let Some((family, prop_name, value_expr, range_kind)) = match_pushed_equality(expr)
                 .map(|(prop, value)| (CandidateFamily::Eq, prop, value, None))
                 .or_else(|| {
+                    match_pushed_in(expr)
+                        .map(|(prop, list)| (CandidateFamily::In, prop, list, None))
+                })
+                .or_else(|| {
                     match_pushed_prefix(expr)
                         .map(|(prop, value)| (CandidateFamily::Prefix, prop, value, None))
                 })
@@ -1676,30 +2235,148 @@ fn seek_candidate(
             // of whether its property name exists, so it must not perform a catalog lookup at all
             // (a genuine catalog/storage failure must only ever surface for a conjunct that could
             // otherwise have won).
-            let Some(candidate) = value_source_candidate(value_expr) else {
+            let mut list = None;
+            let mut candidate = None;
+            if family == CandidateFamily::In {
+                list = list_source(value_expr);
+            } else {
+                candidate = value_source_candidate(value_expr);
+            }
+            if list.is_none() && candidate.is_none() {
                 continue;
-            };
+            }
             let Some(pid) = catalog.propkey_id(prop_name)? else {
                 continue;
             };
             let this_position = position;
             position += 1;
-            let value = candidate.into_value_source();
-            let atom = match range_kind {
-                Some(RangeAtomKind::Lower { inclusive }) => SeekAtom::Lower { value, inclusive },
-                Some(RangeAtomKind::Upper { inclusive }) => SeekAtom::Upper { value, inclusive },
-                None if family == CandidateFamily::Eq => SeekAtom::Eq(value),
-                None => SeekAtom::Prefix(value),
+            let atom = match (list, candidate.map(Candidate::into_value_source)) {
+                (Some(list), _) => SeekAtom::In(list),
+                (None, Some(value)) => match range_kind {
+                    Some(RangeAtomKind::Lower { inclusive }) => {
+                        SeekAtom::Lower { value, inclusive }
+                    }
+                    Some(RangeAtomKind::Upper { inclusive }) => {
+                        SeekAtom::Upper { value, inclusive }
+                    }
+                    None if family == CandidateFamily::Eq => SeekAtom::Eq(value),
+                    None => SeekAtom::Prefix(value),
+                },
+                (None, None) => unreachable!("one of the two was found above"),
             };
             push_atom_group(&mut groups, pid, this_position, family, atom);
         }
     }
 
+    choose_lists(&labels, &mut groups, index);
     let mut best = None;
-    for group in &groups {
-        rank_group_against_labels(&labels, group, index, &mut best);
+    if let Some(ranked) = rank_by_hits(&labels, &groups, index) {
+        best = ranked.into_iter().min_by_key(|(rank, ..)| *rank);
+    } else {
+        for group in &groups {
+            rank_group_against_labels(&labels, group, index, &mut best);
+        }
     }
     Ok(best.map(|((estimate, _, _, _), selected, seek)| (selected, seek, estimate)))
+}
+
+/// The estimate of a candidate whose label is scanned, until the label's size stands for it.
+const LABEL_SCANNED: u64 = u64::MAX;
+/// With this few hits no range is counted against them.
+const FEW_HITS: u64 = 100;
+
+/// Ranks two or more candidate indexes by the entries each seek would read, equalities first so that
+/// a range or prefix is counted no further than the best of them. `None` when there is nothing to
+/// choose or a value is not known here.
+fn rank_by_hits(
+    labels: &[LabelId],
+    groups: &[AtomGroup],
+    index: &impl Index,
+) -> Option<Vec<RankedCandidate>> {
+    if groups.len() * labels.len() < 2 {
+        return None;
+    }
+    let mut candidates = Vec::new();
+    for (which, group) in groups.iter().enumerate() {
+        for &lid in labels {
+            let key = IndexKey {
+                label: lid,
+                prop: group.pid,
+            };
+            if let Some(selected) = index.selected_index(key) {
+                candidates.push((governing_family(group), which, selected));
+            }
+        }
+    }
+    if candidates.len() < 2 {
+        return None;
+    }
+    candidates.sort_by_key(|&(family, which, selected)| {
+        (
+            family,
+            family_position(&groups[which], family),
+            selected.key.label,
+        )
+    });
+    let no_values = HashMap::new();
+    let values = index.values().unwrap_or(&no_values);
+    // Every value first: with one unknown, nothing is counted. Each property is resolved once,
+    // whatever the number of labels it is indexed under.
+    let mut planned: Vec<Option<PlannedSeek>> = groups.iter().map(|_| None).collect();
+    for &(_, which, selected) in &candidates {
+        if planned[which].is_none() {
+            let source = groups[which].source();
+            planned[which] = Some(planned_seek(&source, values, selected)?);
+        }
+    }
+    let mut smallest = u64::MAX;
+    let mut ranked = Vec::new();
+    for (family, which, selected) in candidates {
+        let group = &groups[which];
+        let average = family_estimate(group, family, selected.key, index)?;
+        let estimate = match planned[which].as_ref()? {
+            PlannedSeek::Empty => 0,
+            // The whole label is read, whatever the index holds: behind every real seek.
+            PlannedSeek::Scan => LABEL_SCANNED,
+            PlannedSeek::Seek(predicate) if family == CandidateFamily::Eq => index
+                .hits(selected.key, predicate, u64::MAX)
+                .unwrap_or(average),
+            // The stored counts are already in `average`.
+            PlannedSeek::Each => average,
+            PlannedSeek::Seek(_) if smallest <= FEW_HITS => average,
+            PlannedSeek::Seek(predicate) => index
+                .hits(selected.key, predicate, smallest)
+                .unwrap_or(average),
+        };
+        smallest = smallest.min(estimate);
+        let position = family_position(group, family)?;
+        let rank = (estimate, family, position, selected.key.label);
+        ranked.push((rank, selected, group.source()));
+    }
+    Some(ranked)
+}
+
+/// A statement a `LIMIT` can end early must not first read an index to count it.
+struct NoCounting<'a, I>(&'a I);
+
+impl<I: Index> Index for NoCounting<'_, I> {
+    fn cardinality(&self, key: IndexKey, basis: EstimateBasis<'_>) -> Option<u64> {
+        self.0.cardinality(key, basis)
+    }
+
+    fn selected_index(&self, key: IndexKey) -> Option<SelectedIndex> {
+        self.0.selected_index(key)
+    }
+
+    fn hits(&self, key: IndexKey, predicate: &Predicate, limit: u64) -> Option<u64> {
+        matches!(predicate, Predicate::Eq(_))
+            .then(|| self.0.hits(key, predicate, limit))
+            .flatten()
+    }
+
+    fn values(&self) -> Option<&HashMap<String, Value>> {
+        self.0.values()
+    }
 }
 
 /// Seed-ranking key for a genuinely fresh candidate slot (ADR-068): index-seek over label-scan over
@@ -1713,7 +2390,10 @@ fn seed_rank(
     catalog: &impl Catalog,
     index: &impl Index,
 ) -> Result<(SeedRank, Option<Winner>), StorageError> {
-    if let Some((selected, seek, estimate)) = seek_candidate(graph, slot, catalog, index)? {
+    if let Some((selected, seek, mut estimate)) = seek_candidate(graph, slot, catalog, index)? {
+        if estimate == LABEL_SCANNED {
+            estimate = stats.label_cardinality(selected.key.label)?;
+        }
         let winner = Winner {
             key: selected.key,
             selected,
@@ -1798,7 +2478,7 @@ fn combine_conjuncts(conjuncts: Vec<Expr>) -> Option<Expr> {
     (!operands.is_empty()).then(|| balanced_chain(BinaryOp::And, operands).0)
 }
 
-fn collect_variable_names(expr: &Expr, out: &mut HashSet<String>) {
+pub(crate) fn collect_variable_names(expr: &Expr, out: &mut HashSet<String>) {
     match &expr.kind {
         ExprKind::Literal(_) | ExprKind::Parameter(_) | ExprKind::Wildcard => {}
         ExprKind::Variable(name) => {
@@ -1902,6 +2582,312 @@ mod index_seek_candidate_tests {
             prop_filters,
             pushed_where: Vec::new(),
             span: Span::new(0, 0),
+        }
+    }
+
+    /// Counts the degree estimates the walk asks for: one each time it ranks an edge to expand.
+    #[derive(Default)]
+    struct CountingStats {
+        ranked: std::cell::Cell<usize>,
+    }
+
+    impl GraphStats for CountingStats {
+        fn node_count(&self) -> Result<u64, StorageError> {
+            Ok(1)
+        }
+        fn label_cardinality(&self, _label: LabelId) -> Result<u64, StorageError> {
+            Ok(1)
+        }
+        fn reltype_count(&self, _ty: grax_core::RelTypeId) -> Result<u64, StorageError> {
+            Ok(1)
+        }
+        fn avg_degree(&self, _ty: Option<grax_core::RelTypeId>) -> Result<f64, StorageError> {
+            self.ranked.set(self.ranked.get() + 1);
+            Ok(1.0)
+        }
+        fn max_degree_upper_bound(&self) -> Result<u64, StorageError> {
+            Ok(1)
+        }
+        fn label_degrees(
+            &self,
+            _label: LabelId,
+            _ty: Option<grax_core::RelTypeId>,
+            _dirs: &[u8],
+            _limit: usize,
+        ) -> Result<(u64, u64), StorageError> {
+            Ok((0, 0))
+        }
+    }
+
+    fn edge(from: usize, to: usize) -> crate::logical::LogicalRelationship {
+        crate::logical::LogicalRelationship {
+            slot: None,
+            rel_type: BoundRelType::Any,
+            direction: crate::pattern::Direction::Outgoing,
+            var_length: None,
+            prop_filters: Vec::new(),
+            pushed_where: Vec::new(),
+            from: Slot(from),
+            to: Slot(to),
+            span: Span::new(0, 0),
+            clause: 0,
+        }
+    }
+
+    fn order(graph: &mut PatternGraphPlan, stats: &CountingStats, index: &FakeIndex) {
+        compute_order(
+            graph,
+            &BTreeSet::new(),
+            false,
+            false,
+            stats,
+            &FakeCatalog::new(),
+            index,
+        )
+        .unwrap();
+    }
+
+    /// The counts of the full film database: 7.3 million persons, 13.1 million titles and 59.6
+    /// million `ACTED_IN`. `held` is what the sample of 1,000 persons finds.
+    struct FilmStats {
+        persons: u64,
+        titles: u64,
+        acted: u64,
+        /// `None` where nothing may be sampled.
+        held: Option<u64>,
+    }
+
+    impl GraphStats for FilmStats {
+        fn node_count(&self) -> Result<u64, StorageError> {
+            Ok(20_400_000)
+        }
+        fn label_cardinality(&self, label: LabelId) -> Result<u64, StorageError> {
+            Ok(if label == LabelId(1) {
+                self.persons
+            } else {
+                self.titles
+            })
+        }
+        fn reltype_count(&self, _ty: grax_core::RelTypeId) -> Result<u64, StorageError> {
+            Ok(self.acted)
+        }
+        fn avg_degree(&self, _ty: Option<grax_core::RelTypeId>) -> Result<f64, StorageError> {
+            Ok(2.9)
+        }
+        fn max_degree_upper_bound(&self) -> Result<u64, StorageError> {
+            Ok(100_000)
+        }
+        fn label_degrees(
+            &self,
+            _label: LabelId,
+            _ty: Option<grax_core::RelTypeId>,
+            _dirs: &[u8],
+            _limit: usize,
+        ) -> Result<(u64, u64), StorageError> {
+            Ok((self.held.expect("no sample"), 1000))
+        }
+    }
+
+    #[test]
+    fn a_candidate_that_only_scans_is_priced_as_its_label() {
+        let slot = Slot(0);
+        let long = "z".repeat(3000);
+        let below = |prop| pushed_string_test(BinaryOp::Lt, prop, string_lit(&long));
+        let g = graph(vec![scan_pushed(
+            slot,
+            &[LabelId(1)],
+            vec![below("a"), below("b")],
+        )]);
+        let catalog = FakeCatalog::new()
+            .with_prop("a", PropKeyId(10))
+            .with_prop("b", PropKeyId(11));
+        // Indexes that no node is in.
+        let index = FakeIndex::new()
+            .with_online(key(1, 10), 0)
+            .with_online(key(1, 11), 0);
+        let stats = FilmStats {
+            persons: 7,
+            titles: 1,
+            acted: 0,
+            held: None,
+        };
+        let ((_, estimate, _), winner) = seed_rank(&g, slot, &stats, &catalog, &index).unwrap();
+        assert_eq!((estimate, winner.map(|w| w.estimate)), (7, Some(7)));
+    }
+
+    #[test]
+    fn a_correlated_seek_reads_all_its_input_first() {
+        let seek = LogicalPlan::ApplySeek {
+            graph: graph(Vec::new()),
+            driving_slot: Slot(0),
+            applied_slot: Slot(1),
+            value_anchors: Vec::new(),
+            span: Span::new(0, 0),
+        };
+        assert!(!stops_early(&seek, true));
+    }
+
+    #[test]
+    fn a_filtered_end_with_more_nodes_than_the_other_is_the_start_when_it_costs_far_less() {
+        // Persons hold 8.2 relationships each on average; the start stays where the sample says
+        // that they hold one.
+        let film = (7_300_000, 13_100_000, 59_600_000);
+        // Then a pattern naming a label that no node has, and two small graphs, one on each side of
+        // the cost under which nothing is sampled: 96,000 and 114,000 units for 1,000 reads.
+        for ((persons, titles, links), held, unknown, start) in [
+            (film, Some(8_200), false, Slot(1)),
+            (film, Some(1_000), false, Slot(0)),
+            (film, None, true, Slot(0)),
+            ((2_000, 2_100, 5_000), None, false, Slot(0)),
+            ((2_000, 2_100, 6_000), Some(6_000), false, Slot(1)),
+        ] {
+            let range = Expr {
+                kind: ExprKind::Binary {
+                    op: BinaryOp::Gte,
+                    lhs: Box::new(Expr {
+                        kind: ExprKind::PropertyAccess(
+                            Box::new(Expr {
+                                kind: ExprKind::Variable("n".to_string()),
+                                span: Span::new(0, 0),
+                            }),
+                            "startYear".to_string(),
+                        ),
+                        span: Span::new(0, 0),
+                    }),
+                    rhs: Box::new(lit(2000)),
+                },
+                span: Span::new(0, 0),
+            };
+            let kind = pushed_eq("titleType", string_lit("movie"));
+            let mut acted = graph(vec![
+                scan(Slot(0), &[LabelId(1)], Vec::new()),
+                scan_pushed(Slot(1), &[LabelId(2)], vec![kind, range]),
+            ]);
+            acted
+                .relationships
+                .push(crate::logical::LogicalRelationship {
+                    rel_type: BoundRelType::Known(grax_core::RelTypeId(1)),
+                    ..edge(0, 1)
+                });
+            if unknown {
+                acted.scans[1]
+                    .labels
+                    .push(BoundLabel::Unknown("Never".to_string()));
+            }
+            compute_order(
+                &mut acted,
+                &BTreeSet::new(),
+                false,
+                false,
+                &FilmStats {
+                    persons,
+                    titles,
+                    acted: links,
+                    held,
+                },
+                &FakeCatalog::new(),
+                &FakeIndex::new(),
+            )
+            .unwrap();
+            assert_eq!(
+                acted.order[0],
+                PlanStep::Seed {
+                    slot: start,
+                    kind: SeedKind::Ranked
+                },
+                "{held:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ordering_ranks_an_edge_again_when_its_far_end_is_bound_and_closes_it_first() {
+        for spokes in [2, 50, 200] {
+            // A fan: edges from the seed to every other node, then one between each two neighbours.
+            let mut fan = graph(
+                (0..=spokes)
+                    .map(|slot| scan(Slot(slot), &[], Vec::new()))
+                    .collect(),
+            );
+            fan.relationships = (1..=spokes)
+                .map(|to| edge(0, to))
+                .chain((1..spokes).map(|from| edge(from, from + 1)))
+                .collect();
+            let stats = CountingStats::default();
+            order(&mut fan, &stats, &FakeIndex::new());
+            let mut expected = vec![
+                PlanStep::Seed {
+                    slot: Slot(0),
+                    kind: SeedKind::Ranked,
+                },
+                PlanStep::Expand { rel_index: 0 },
+            ];
+            for spoke in 1..spokes {
+                expected.push(PlanStep::Expand { rel_index: spoke });
+                expected.push(PlanStep::Close {
+                    rel_index: spokes + spoke - 1,
+                });
+            }
+            assert_eq!(fan.order, expected);
+            // Every edge is ranked to expand once; ranking it to close asks for no estimate.
+            assert_eq!(stats.ranked.get(), 2 * spokes - 1);
+        }
+    }
+
+    #[test]
+    fn closing_on_a_build_anchor_makes_its_other_edges_eligible() {
+        let seek = |slot: usize, label: u32| {
+            scan(
+                Slot(slot),
+                &[LabelId(label)],
+                vec![(BoundPropKey::Known(PropKeyId(1)), lit(1))],
+            )
+        };
+        let mut pattern = graph(vec![
+            seek(0, 1),
+            scan(Slot(1), &[], Vec::new()),
+            seek(2, 2),
+            scan(Slot(3), &[], Vec::new()),
+        ]);
+        pattern.relationships = vec![edge(0, 1), edge(1, 2), edge(0, 3)];
+        let index = FakeIndex::new()
+            .with_online(key(1, 1), 1)
+            .with_online(key(2, 1), 2);
+        order(&mut pattern, &CountingStats::default(), &index);
+        assert_eq!(
+            pattern.order,
+            [
+                PlanStep::Seed {
+                    slot: Slot(0),
+                    kind: SeedKind::Build,
+                },
+                PlanStep::Seed {
+                    slot: Slot(2),
+                    kind: SeedKind::Probe,
+                },
+                PlanStep::Expand { rel_index: 1 },
+                PlanStep::Close { rel_index: 0 },
+                // Slot 0 was bound from the start, but has a value only now.
+                PlanStep::Expand { rel_index: 2 },
+            ]
+        );
+    }
+
+    #[test]
+    fn ordering_ranks_each_edge_once_when_every_edge_is_eligible_at_the_start() {
+        for edges in [1, 50, 200] {
+            // A star: every edge leaves the seed, so all of them wait to be scheduled at once.
+            let mut star = graph(
+                (0..=edges)
+                    .map(|slot| scan(Slot(slot), &[], Vec::new()))
+                    .collect(),
+            );
+            star.relationships = (1..=edges).map(|to| edge(0, to)).collect();
+            let stats = CountingStats::default();
+            order(&mut star, &stats, &FakeIndex::new());
+            assert_eq!(star.order.len(), edges + 1);
+            // Once, when the walk starts: nothing changes an edge's rank before it is scheduled.
+            assert_eq!(stats.ranked.get(), edges);
         }
     }
 

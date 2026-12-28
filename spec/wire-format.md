@@ -64,9 +64,22 @@ no depth. Decode and encode both reject `depth > 64` with a typed error.
 **Recursion depth** ≤ **64** enforced on BOTH encode and decode; deeper ⇒ typed error. Base64 decode
 allocates bounded by the input length and the single-value cap.
 
-**Single-value size.** `MAX_VALUE_BYTES` is 1 MiB (`1 << 20`) per encoded `WireCell`. Encode uses a
-byte-counting writer. Decode performs a raw-span preflight before allocating a string, bytes, array,
-or map payload. An over-limit cell is a typed error.
+**Single-value size.** `MAX_VALUE_BYTES` is 1 MiB (`1 << 20`) per encoded `WireCell` of an answer.
+Encode uses a byte-counting writer. Decode performs a raw-span preflight before allocating a string,
+bytes, array, or map payload. An over-limit cell is a typed error.
+
+**Request parameter size.** A top-level parameter that is a list or map may encode to
+`MAX_PARAMETER_BYTES`, 16 MiB (`16 << 20`); the whole-request cap, 4 MiB by default, is reached first
+unless it is raised. Every other parameter, and every text, byte value and map key inside a list or
+map, stays within `MAX_VALUE_BYTES`, each measured as it would be on its own, so that a parameter
+cannot bring in a text that no answer can return. In JSON a text or byte value over its limit, or a
+tag or payload of a tagged value, is refused before it is copied; a map key is read first and is
+bounded by the request cap. Over gRPC the message is already decoded, texts included, when the limit
+is checked, and the check prevents the second copy.
+
+A stored list or map can therefore be larger than one answer value may be: returning it is
+`ResponseBufferOverflow`, and a list is read element by element with
+`MATCH (n) WITH n.key AS list UNWIND list AS x RETURN x`.
 
 **Request parameters.** Parameters use the same `WireCell` grammar and accept tagged `int`, `f64`,
 `bytes`, list, and map values. Entity tags (`node`, `edge`, and `path`) are rejected because
@@ -275,13 +288,16 @@ A request turned away before the statement is admitted (a bad body, a syntax err
 `read` mode refuses) is answered with an error response (see "Error responses"). A statement is
 admitted as soon as it has been parsed and accepted, before names are resolved and before it runs.
 From then on a failure of the statement is answered with a terminal object, under the HTTP status of
-its code (only a failure to build or encode the answer itself is still an error response):
+its code (only a failure to build or encode the answer itself, or to find room for a plan, is still
+an error response):
 
 ```json
 {"format_version":3,"handle":"ABEiM0RVZneImaq7zN3u_w","effective_deadline":{"timeout_ms":5000,"clamped":false},"body":{"kind":"error","code":"INTERNAL_ERROR","message":"An internal error occurred."}}
 ```
 
-Its `body` is of kind `error` or `reason`, as above, and it never has a `partial_plan`. A `reason`
+One failure is answered with an error response instead: a `PROFILE` that fails while running and
+has a partial plan to send (see "Partial PROFILE failures"). A terminal object's `body` is of kind
+`error` or `reason`, as above, and it never has a `partial_plan`. A `reason`
 answer has status 504 for `deadline` and 503 for `cancelled` and `administrative_termination`. With
 `ndjson` framing the last line is the terminal record; a `header` may come before it, also under a
 status other than 200. Once a 200 stream has started, the status cannot change and the failure is in
@@ -460,20 +476,24 @@ The HTTP and codec limits are:
 |---|---|---|---|---|
 | Whole request body | `grax-server::HttpConfig::max_request_bytes`, 4 MiB | While collecting the body, before any decode | `RequestTooLarge` | 413 |
 | Cell nesting | `grax-wire::MAX_NESTING_DEPTH`, 64 | Encode and structural decode | Request: `NestingTooDeep` → `InvalidArgument` | 400 |
-| Encoded request cell | `grax-wire::MAX_VALUE_BYTES`, 1 MiB | Raw-span preflight before allocating the cell payload | `ValueTooLarge` → `InvalidArgument` | 400 |
+| Encoded request list or map parameter | `grax-wire::MAX_PARAMETER_BYTES`, 16 MiB | Raw-span preflight before decoding the parameter | `ValueTooLarge` → `InvalidArgument` | 400 |
+| Any other request parameter; each text, byte value and map key inside one | `grax-wire::MAX_VALUE_BYTES`, 1 MiB | Raw-span preflight before allocating the value; a map key after reading it | `ValueTooLarge` → `InvalidArgument` | 400 |
 | Encoded response cell | `grax-server::ServerConfig::max_batch_bytes`, 1 MiB by default, also bounded by `MAX_VALUE_BYTES` | Non-allocating `CountingWriter` preflight before the response buffer grows | `ResponseBufferOverflow` | 500 |
 | Buffered response | `grax-server::HttpConfig::max_response_bytes`, 10 MiB | Capped serialization buffer | `ResponseBufferOverflow` | 500 |
 | NDJSON record | `grax-server::ServerConfig::max_batch_bytes`, 1 MiB by default | Capped serialization buffer, including the trailing newline | `ResponseBufferOverflow` | 500 before streaming begins; an already-started stream terminates with a body error |
 
 Limit and validation precedence is fixed:
 
-1. The whole-request byte cap is checked first. An over-cap request is `RequestTooLarge` / 413
+1. On HTTP the [request headers](#request-headers) are checked first, and a request they refuse is
+   answered without its body being read: `Host` and `Origin` (`NotPermitted` / 403), then, for a
+   method other than `GET` or `HEAD`, the content type (`InvalidArgument` / 415).
+2. The whole-request byte cap is checked next. An over-cap request is `RequestTooLarge` / 413
    without attempting JSON or version decoding.
-2. The wire version is checked next. An unsupported version is `UnsupportedVersion` / 400 before
+3. The wire version is checked next. An unsupported version is `UnsupportedVersion` / 400 before
    structural request decoding.
-3. Request nesting and single-cell raw-span limits are enforced during structural decode.
+4. Request nesting and parameter size limits are enforced during structural decode.
    `NestingTooDeep` and `ValueTooLarge` are both `InvalidArgument` / 400 at the server boundary.
-4. Response per-cell and per-record limits are enforced during encode. An oversized response cell
+5. Response per-cell and per-record limits are enforced during encode. An oversized response cell
    or record is `ResponseBufferOverflow` / 500.
 
 A statement past one of the limits of its own size (`query-language.md` 6.3: nesting, expression
@@ -486,8 +506,11 @@ completion only means execution finished. An execution error is still recorded b
 before. A completion the consumer can no longer receive, because it was dropped, is recorded as a
 disconnect. `Clean` is recorded only once the complete response, including its suffix, fits
 `max_response_bytes`. A suffix-only overflow records `Error(ResponseBufferOverflow)`, which matches
-the flat 500 `ResponseBufferOverflow` response with zero rows. An earlier winner is projected
-through the existing response path instead:
+the flat 500 `ResponseBufferOverflow` response with zero rows. The finished answer is held in
+memory until it has been sent, and is charged to the server's memory ceiling: an answer that does not
+fit records `Error(ResourceLimit)` and is answered, like any failure of the statement, with a terminal
+object of kind `error` and code `RESOURCE_LIMIT` under 503, with no rows. An earlier winner is
+projected through the existing response path instead:
 
 - A deadline whose timer is ready before the consumer observes producer completion wins, and the
   response is the 504 `Deadline` terminal.
@@ -501,6 +524,61 @@ Serialized-byte accounting is deliberately separate from queued result memory. C
 values waiting in the output channel retain their memory-governor charge. Encoded JSON uses
 the independent capped serialization buffers and the non-allocating cell counter described above.
 There is no additional cumulative counter joining these mechanisms.
+
+## Readiness route
+
+`GET /ready` says whether to send the server work. It answers 200 for `ready` and `degraded` and 503
+for `not_ready`, always with the document below. A 503 here carries that document, not an error
+response.
+
+| Member | Value |
+|---|---|
+| `format_version` | the wire version |
+| `readiness` | as on `Health` (see "Readiness") |
+| `reasons` | as on `Health` |
+| `holds` | as on `Health`, empty when nothing is held (see "Held conditions") |
+| `generation` | as on `Health` |
+
+All five are required, in this order. The document is read from one readiness snapshot, so within a
+`generation` it and a `Health` answer agree in full in `readiness`, `reasons` and `holds`,
+`remaining_ms` included. The route reads nothing else and calls no storage
+engine: it does not wait for a reading, and a store that no longer answers is listed as
+`storage_unknown` once its last reading is too old. The document is at most 2 KiB, and
+`max_response_bytes` does not apply to it.
+
+A missing, unknown, `null` or wrong-type member, another version, and everything that refuses
+`reasons`, `holds` or the answer they give on `Health` refuse the whole document.
+
+There is no protobuf form and no gRPC call: `Health` carries the same values.
+
+## Request headers
+
+What a client must send for the server to serve a request. The rules are checked in the order of
+the rows below, before the body is read or anything of the request runs, and there is no setting
+that turns them off. On gRPC they are the listener's, checked before the request-size preflight.
+
+| Rule | HTTP | gRPC |
+|---|---|---|
+| The server is named by an IP address or `localhost` | exactly one `Host` over HTTP/1.1; `:authority` or one `Host` over HTTP/2 | the same, over `:authority` or `Host` |
+| No `Origin` header, whatever its value | required | required |
+| `Content-Type` | a method other than `GET` or `HEAD` needs exactly one, of media type `application/json`; parameters are allowed | as gRPC itself requires |
+
+The name is a host with or without a port. The port is not compared. An IPv6 address is written in
+brackets. `localhost` may be in any case and may end in one dot. Any other name is refused, so a
+server on another machine is reached by its IP address. Where a request has both `:authority` (or a
+target that names a server) and `Host`, the two must agree.
+
+A server that is reached by a name, such as a container's or a machine's host name or
+`host.docker.internal`, must be called by its IP address or through `localhost`. The server's log
+names the rule that refused a request.
+
+A request that breaks one of the first two rules is refused with `NOT_PERMITTED`
+(see "Refused requests"): HTTP 403, or gRPC `PermissionDenied` as a trailers-only answer. A
+`Content-Type` that is not accepted is `INVALID_ARGUMENT` with HTTP 415.
+
+Every HTTP answer to a request that could be parsed carries `X-Content-Type-Options: nosniff` and
+`Cross-Origin-Resource-Policy: same-origin`, `Cache-Control: no-store` unless the answer sets a
+`Cache-Control` of its own, and no CORS header.
 
 ## Plan documents
 
@@ -556,9 +634,10 @@ A profiled plan example is:
 
 If delivery of a plan fails, commit truth is determined by the execution lane. A writer-lane plan
 from an already-committed PROFILE mutation may fall back to
-`{"format_version":3,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"committed"}}`. A read-lane EXPLAIN or read-PROFILE has no
-mutation to acknowledge, so the same conversion or encoding failure is returned as its typed error,
-never as `committed`.
+`{"format_version":3,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"committed"}}`.
+A read-lane EXPLAIN or read-PROFILE has no mutation to acknowledge, so the same conversion or
+encoding failure, or a plan there is no memory to hold, is returned as its typed error, never as
+`committed`.
 
 ## Admin index endpoints
 
@@ -654,7 +733,7 @@ Governed-read failures map through storage's authoritative code: snapshot exhaus
 `CodecError` / 500, `Corruption` / 500, `IoError` / 500; governor exhaustion → `ResourceLimit` / 503;
 the admission channel-slot multiplication overflow → `ArithmeticOverflow` / 500; a caught admin-read
 panic → `InternalError` / 500. Admin ERROR envelopes are bounded by construction (`message` is only
-the allowlisted `code.public_message()`, `partial_plan` is always unset — `MAX_ADMIN_ERROR_BYTES`),
+the allowlisted `code.public_message()`, `partial_plan` is always unset),
 so they need no runtime cap.
 
 ## Admin enumeration endpoints
@@ -725,12 +804,132 @@ exhaustion (reserve-before-grow refusal) → `ResourceLimit` / 503; admission ov
 the governor (`O(#current mappings)` + `O(#interned names)`), never by a wire constant, and never
 scans `prop_index`.
 
+## Operator documents
+
+The documents of the two operator operations, compaction and backup. `POST /admin/compaction` and
+`POST /admin/backup` serve them ("Operator routes"). They are
+JSON only, with no protobuf form. Each starts with `format_version` and is decoded strictly: the version
+first, then no member but the document's own. An absent member is omitted, never `null`. A 64-bit member
+is a JSON integer, read exactly.
+
+### Compaction
+
+The request is `{"format_version":3}`. The report:
+
+```json
+{"format_version":3,"end":"completed","work":"performed","waited_ms":12,"duration_ms":40,"reclaimable_estimate_bytes":{"status":"available","bytes":4096},"pending_compaction_bytes":{"status":"unavailable"},"disk_headroom_bytes":{"status":"failed"},"cancellation":"before_each_step"}
+```
+
+- `end` is `completed` or `stopped`.
+- `work`, `performed` or `already_compact`, is required with `completed` and refused with `stopped`.
+- `files_changed`, `yes`, `no` or `unknown`, is required with `stopped` and refused with `completed`.
+- `waited_ms` is the time from the call until the run began. `duration_ms` is counted from the same instant,
+  so it includes that wait, the run and reading the figures: the two are not added. Both are whole
+  milliseconds, fractions cut.
+- Each of the three figures is `{"status":"available","bytes":N}`, `{"status":"unavailable"}` or
+  `{"status":"failed"}`, the last with no cause. A figure is an estimate or a file-system reading.
+- `cancellation` is `before_each_step`: a run can be stopped only between its steps.
+
+**`completed` with `performed` does not show that the store is fully compacted:** the run also ends when
+it reaches its limit of passes. Ask again, or read the figures. `already_compact` says that the first pass
+left the table files as it found them; it does not prove that nothing was left to compact. `stopped` with
+`files_changed` `unknown` shows neither that files changed nor that they did not.
+
+### Backup
+
+The request is `{"format_version":3,"label":"nightly-1"}`. The label is any string here: which labels are
+taken is the server's rule, and another answers `invalid_label`. The report:
+
+```json
+{"format_version":3,"database_id":"00000000000000000000000000001234","commit_seq":42,"schema_version":5,"size_bytes":1048576,"method":"online","shares_files":true,"files_linked":7,"files_copied":2,"new_table_file_observed":false,"elapsed_ms":40,"lane_held_ms":3}
+```
+
+- `database_id` is 32 lowercase hexadecimal characters, as in a cell.
+- `commit_seq` is the last commit the backup holds, `schema_version` the store's schema.
+- `method` is `online`.
+- `size_bytes` is what the backup's files hold, linked files counted in full, so not the new space it took.
+- `files_linked` counts the files that are hard links to files of the live store, for which no bytes were
+  written. `files_copied` counts the files that are not linked, the lock file included.
+- `shares_files` is `files_linked > 0`: when the backup was made, it shared files with the live store or
+  another backup, so it is no independent copy.
+- `elapsed_ms` is the whole call and `lane_held_ms` how long the backup itself held the write lane, both
+  in whole milliseconds. A write can wait longer: it may have queued before.
+- `new_table_file_observed` says that a table file which was not there when the checkpoint began appeared
+  in the store during it. The backup need not have caused it.
+- Neither the label nor any path is in the report.
+
+### Refusal
+
+The one answer of both operations when they give no report:
+
+```json
+{"format_version":3,"refusal":"busy_reads","writer_age":{"status":"absent"},"oldest_read_age":{"status":"present","age_ms":31000}}
+{"format_version":3,"refusal":"failed","code":"IO_ERROR"}
+```
+
+- `refusal` is one of `already_running`, `busy_scheduler`, `busy_writer`, `busy_reads`,
+  `write_queue_full`, `limit_reached`, `cancelled`, `shutting_down`, `not_configured`, `invalid_label`,
+  `destination_exists` and `failed`.
+- `writer_age` and `oldest_read_age` say how long the write lane had been held and the oldest read had
+  been open: `{"status":"absent"}`, `{"status":"present","age_ms":N}` or `{"status":"not_examined"}`.
+  Both are required with the three `busy_*` words and `write_queue_full`, and refused with the others.
+- `code` is one of the error codes below. It is required with `failed` and refused with the others.
+  There is no message.
+
+**`failed`, whatever its `code`, does not show that nothing was changed or left behind.** A compaction can
+fail after earlier steps have rewritten files. A backup that failed can leave a staging directory beside
+its destination, or the destination itself; one that failed with `INTERNAL_ERROR` can have left a
+complete destination. Look for the label under the backup root before asking again: what is there is
+removed by hand, and until then the same label answers `destination_exists`. A staging directory is a
+`.grax-copy-dir-*` beside the destination, and its name does not contain the label; delete one only after
+confirming that its attempt is abandoned (`durability.md`). `cancelled` for a backup says that no backup
+was made, and `shutting_down` that nothing was started.
+
+### Operator routes
+
+| Route | Request | Success |
+|---|---|---|
+| `POST /admin/compaction` | the compaction request | 200, the compaction report |
+| `POST /admin/backup` | the backup request | 200, the backup report |
+
+The answer is sent when the run has ended; a caller that goes away does not stop it. A compaction
+that was stopped answers 200 with `"end":"stopped"`, so 200 does not mean that the compaction
+completed. The server's response-size limit does not apply; its request-size limit does.
+
+The routes are open only on the server's own HTTP listener, opened without `allow_insecure_remote`.
+There is no authentication: whoever reaches that listener can use them. Past the checks of "Request
+headers", a request is judged in this order, and nothing is started for one that is refused here,
+which gets an error response:
+
+| Case | Status | `code` |
+|---|---|---|
+| The route is not open (the body is not read) | 403 | `NOT_PERMITTED` |
+| Body over the request-size limit | 413 | `REQUEST_TOO_LARGE` |
+| Body unreadable or not a JSON object, or `format_version` absent or not a valid number | 400 | `CODEC_ERROR` |
+| Another `format_version`, whatever the other members | 400 | `UNSUPPORTED_VERSION` |
+| A member the request does not have, or a backup request whose `label` is absent or not a string | 400 | `CODEC_ERROR` |
+
+A method other than `POST` is answered 405 with no body. A request that gets no report is then
+answered with the refusal document:
+
+| `refusal` | Status |
+|---|---|
+| `invalid_label` | 400 |
+| `not_configured`, `already_running`, `destination_exists` | 409 |
+| `busy_scheduler`, `busy_writer`, `busy_reads`, `write_queue_full` | 429 |
+| `limit_reached` | 504 |
+| `cancelled`, `shutting_down` | 503 |
+| `failed` | the status of its `code` |
+
 ## Error responses
 
 An error response has `format_version`, `code`, and `message`. It is what a request turned away
 before admission gets. **Most failures of `POST /query` come after admission** and carry `code` and
-`message` under `body` instead, or a `reason` and no code (see "Failed requests"). Every other route
-uses this form for all its failures. It is always sent as `application/json`, also when `ndjson`
+`message` under `body` instead, or a `reason` and no code (see "Failed requests"). The exception is a
+`PROFILE` that fails while running and has a partial plan to send, which also gets this form, with
+`partial_plan` (see "Partial PROFILE failures"). Every other route
+uses this form for all its failures, except the two `/admin` routes: a request of theirs that gets
+past the checks but no report is answered with the refusal document ("Operator routes"). It is always sent as `application/json`, also when `ndjson`
 framing was asked for.
 
 ```json
@@ -819,8 +1018,9 @@ After a failure that shows the store can no longer write (for instance a full di
 reported by the engine), the store refuses every later write until it is opened again. A refused
 write, `PROFILE` write or index change, whichever route sent it, is answered with
 `STORAGE_UNAVAILABLE` (HTTP 503, gRPC `Unavailable`): "The store cannot accept writes. This request
-was not applied." The request whose failure caused this is not a refusal and keeps that failure's own
-code; it may or may not have been saved.
+was not applied." The request whose failure caused this is not a refusal. It keeps that failure's own
+code, or is answered `OUTCOME_UNKNOWN` ([below](#unknown-outcomes)) when the failure came from the
+storage engine's commit and does not prove that nothing was written; do not take it as not saved.
 
 Repeating a refused request is of no use until the server has been restarted, and a client must not
 repeat it on the status alone: 503 is also sent for conditions that pass. After the restart it is safe
@@ -844,7 +1044,8 @@ repeating it." The server cannot say whether the change was stored: it may be, i
 all. A client must not repeat such a request by itself; it reads what is stored and decides.
 
 For graph writes and index changes the code is sent only when the storage engine's own commit
-returned an error that does not prove nothing was written. It covers a statement, every statement
+returned an error that does not prove nothing was written, or when the server's execution of the
+write stopped unexpectedly after that commit had begun. It covers a statement, every statement
 that shared that commit, a `PROFILE` write and an index change, on every route. A failure ahead of
 that commit keeps its own code, and so does a commit the engine turned away while validating it
 (`BUSY`). Other kinds of change that the server comes to report may send the code for other points,
@@ -856,14 +1057,23 @@ request was not applied; `IO_ERROR` or `INTERNAL_ERROR` alone says neither.
 ### Partial PROFILE failures
 
 A partial PROFILE failure adds `partial_plan` with the exact `WirePlanDocument` shape, **when
-that document is representable**. gRPC sends it in the error details. `POST /query` does not send it:
-a PROFILE that fails while running is answered with a terminal object, which has no such member.
-A plan deeper than the frozen `MAX_NESTING_DEPTH` is omitted rather than emitted, because the
-failure's `code` and sanitized `message` are its definitive content while the partial plan is
-optional detail that is never a result by itself.
-Emitting an over-deep document would instead make the whole failure undecodable. A client therefore
-treats an absent `partial_plan` as "no annotated plan is available", never as a different failure.
-The example shows the shape of the document only; as said above, `POST /query` does not send it:
+that document is representable and fits**. The failure's `code` and sanitized `message` always
+arrive; the plan is optional detail that is never a result by itself.
+
+- `POST /query` sends it in an error response (not a terminal object), with the same code and HTTP
+  status, when that whole response is within the server's response limit. The error response has no
+  `handle` or `effective_deadline`, and is `application/json` under either framing. A failure with a
+  `reason` (deadline, cancellation, administrative termination) stays a terminal object and carries
+  no plan.
+- gRPC sends it in the error details when the encoded `ErrorDetail` is at most 4096 bytes. The
+  details travel base64-encoded in the trailers, and gRPC core and grpc-java take 8 KiB of metadata
+  on default settings, counting 32 bytes for each field.
+
+When the server had a plan and left it out, for its size, its depth (over `MAX_NESTING_DEPTH`) or
+because the answer is a `reason`, the answer is marked by `x-grax-partial-plan: omitted`, an HTTP
+response header and a gRPC trailer.
+A client treats an absent `partial_plan` as "no annotated plan is available", never as a different
+failure. The shape of an error response with a plan:
 
 ```json
 {"format_version":3,"code":"RESOURCE_LIMIT","message":"The operation exceeded a configured resource limit.","partial_plan":{"segments":[{"id":0,"name":"Projection","args":[],"children":[],"profile":{"rows":2,"work":3,"time_coarse":"17000"}}]}}
@@ -957,42 +1167,61 @@ RunHeader{columns}  →  Rows{rows}*  (zero or more, each bounded)  →  Termina
 
 exactly one `header`, zero or more `rows`, then exactly one `terminal`. The terminal's `body` is
 exactly one of `TerminalStats` (a clean completion), `TerminalError{code, message}` (a sanitized
-mid-stream failure — a decoded error terminal is a failure, never treated as a partial
-success), or `TerminalReasonBody{reason, stats}` (an early, non-error completion tagged with one of
-five reasons: deadline, cancellation, disconnect, administrative termination, or commit-critical
-completion). The server emits `TerminalError` or `TerminalReasonBody` when an admitted read's winning
-outcome is an error or a reason, and `TerminalStats` for a clean one; the consumer accepts all three, rejecting
+mid-stream failure — a decoded error terminal is a failure, never treated as a partial success), or
+`TerminalReasonBody{reason, stats}` (an early, non-error completion tagged with one of five reasons:
+deadline, cancellation, disconnect, administrative termination, or commit-critical completion). The
+server emits `TerminalError` or `TerminalReasonBody` when an admitted read's winning outcome is an
+error or a reason, and `TerminalStats` for a clean one; the consumer accepts all three, rejecting
 only the grammar violations (empty stream, missing terminal, duplicate terminal, a record after the
-terminal). EVERY emitted read message —
-the `header`, each `rows`, and the `terminal` — is measured with `encoded_len` and bounded:
-one engine batch is split across as many `rows` messages as needed so every emitted message's
-encoded length stays within `min(GrpcConfig.max_response_message_bytes, service max batch bytes)`; a
-message that cannot fit (e.g. a long column alias in the `header`) is a `ResponseBufferOverflow` Status,
-never an oversized frame. The stream retains the current engine batch (and its governor reservation) until all of its
-rows have been converted and yielded, releasing on the next poll or on drop (ADR-058); it holds at most
-one engine batch plus one bounded message and adds **no** extra adapter queue — it rides HTTP/2 flow
-control plus the existing bounded engine channel. If a single row cannot fit its own bounded message,
-the stream ends with a `ResponseBufferOverflow` Status. A slow consumer stalls downstream polling; the
-already-bounded engine channel then applies the existing slow-client timeout/reclamation. Client
-disconnect (body drop) drops the stream, which drops the read handle, cancels the producer, and
-releases its snapshot/permit/reservations. The effective normalized request deadline (from HTTP input,
-gRPC metadata/protobuf input, or server default) bounds BOTH the wait for
-an execution permit (a read still QUEUED behind saturated permits) and the first-columns wait: an
-expiry in either stage yields `DeadlineExceeded` and reclaims admission (the wait is cancelled; a
-still-running background producer retains its admission until it actually finishes). An expiry during
-streaming ends the stream with a terminal message of reason `deadline` and gRPC status OK: the rows
-received are partial, so a client must always read the terminal before treating them as complete.
+terminal). EVERY emitted read message — the `header`, each `rows`, and the `terminal` — is measured
+with `encoded_len` and bounded: one engine batch is split across as many `rows` messages as needed
+so every emitted message's encoded length stays within `min(GrpcConfig.max_response_message_bytes,
+service max batch bytes)`; a message that cannot fit (e.g. a long column alias in the `header`) is a
+`ResponseBufferOverflow` Status, never an oversized frame. The stream retains the current engine
+batch (and its governor reservation) until all of its rows have been converted and yielded,
+releasing on the next poll or on drop (ADR-058); it holds at most one engine batch plus one bounded
+message and adds **no** extra adapter queue — it rides HTTP/2 flow control plus the existing bounded
+engine channel. If a single row cannot fit its own bounded message, the stream ends with a
+`ResponseBufferOverflow` Status. A slow consumer stalls downstream polling. A streamed result, over
+HTTP or gRPC, whose next piece the client has not taken for the slow-client timeout (over HTTP/1, a
+quarter as long again after the socket last took bytes) releases its slots, memory and snapshot; a
+connection closed first ends the body short. Over HTTP the response then ends with a `cancelled`
+terminal, a `deadline` terminal once the deadline has passed, or the recorded outcome where another
+had already ended the query. Over gRPC the stream drops what it had still to send and, once the
+client makes room, ends with that terminal where all that had been handed over for sending had been
+sent, and otherwise with no terminal message and a gRPC status for what ended the read, a failed
+read's with its code, message and `ErrorDetail` as `status_for` builds them, `DEADLINE_EXCEEDED` for
+a deadline, `CANCELLED` for a cancel or for the client's own stall: it is never a complete result. A
+connection whose socket takes nothing for that timeout while the server has bytes for it is closed.
+So is an HTTP/2 connection, on either port, with calls that all wait for their client, of which the
+client takes nothing for that timeout. Until then a released stream holds a task, its stream state
+and at most two 16 KiB pieces. A connection has at most 200 streams open; further calls, a `Cancel`
+among them, wait in the client, so a program with that many open results cancels from a second
+connection or drops the streams. While a listener is stopping, the limit on a blocked write is that
+timeout or a quarter of the transport join deadline, whichever is less, and a connection with no
+call the server is still working on, on which nothing moves for as long, is closed too (pings and
+window updates of an HTTP/2 connection that has calls do not count as moving). Client disconnect
+(body drop) drops the stream, which drops the read handle, cancels the producer, and releases its
+snapshot/permit/reservations. The effective normalized request deadline (from HTTP input, gRPC
+metadata/protobuf input, or server default) bounds BOTH the wait for an execution permit (a read
+still QUEUED behind saturated permits) and the first-columns wait: an expiry in either stage yields
+`DeadlineExceeded` and reclaims admission (the wait is cancelled; a still-running background
+producer retains its admission until it actually finishes). An expiry during streaming ends the
+stream with a terminal message of reason `deadline` and gRPC status OK (unless the client had
+stopped taking it): the rows received are partial, so a client must always read the terminal before
+treating them as complete.
 
 A non-read result is exactly one terminal `RowBatch` carrying the echoed query handle plus
 `write_result`, `ddl_result`, `plan`, or `committed`, bounded by
-`GrpcConfig.max_response_message_bytes`. A committed mutation (Write/DDL, or a
-write-lane PROFILE) whose detailed result cannot be converted or encoded returns `committed` (ADR-037
-commit-truthfulness), never an error implying rollback. A tabular cell outside the protobuf carrier
-depth budget (see "Versioning and limits (protobuf)") is one such conversion failure. An
-**uncommitted** EXPLAIN / read-lane PROFILE whose plan cannot be converted or encoded is a Status
-(it did not commit). Likewise, a terminal tabular result that committed nothing, so no `committed`
-fallback applies, is the `InvalidArgument` Status when one of its cells is outside that budget. Any
-error is a `tonic::Status` (see below) — never a clean EOF or a partially populated success message.
+`GrpcConfig.max_response_message_bytes`. A committed mutation (Write/DDL, or a write-lane PROFILE)
+whose detailed result cannot be converted, encoded or held in the memory the server has returns
+`committed` (ADR-037 commit-truthfulness), never an error implying rollback. A tabular cell outside
+the protobuf carrier depth budget (see "Versioning and limits (protobuf)") is one such conversion
+failure. An **uncommitted** EXPLAIN / read-lane PROFILE whose plan cannot be converted, encoded or
+held is a Status (it did not commit). Likewise, a terminal tabular result that committed nothing, so
+no `committed` fallback applies, is the `InvalidArgument` Status when one of its cells is outside
+that budget. Any error is a `tonic::Status` (see below) — never a clean EOF or a partially populated
+success message.
 
 ### Errors
 
@@ -1046,8 +1275,10 @@ rejection is a typed `InvalidArgument` (see "Request-size preflight and
 correlation"), never an untyped `Internal`. Positive sub-millisecond `grpc-timeout` values round up
 to one canonical millisecond; when metadata and `RunRequest.requested_deadline` are both present,
 their minimum enters the server's 300-second maximum clamp. With neither present, the effective
-default is 30 seconds. The protobuf limits mirror the JSON ones: a logical cell is bounded
-by `MAX_VALUE_BYTES` (1 MiB) and `MAX_NESTING_DEPTH` (64), and the default whole-request cap is 4 MiB
+default is 30 seconds. The protobuf limits mirror the JSON ones, measured on the protobuf encoding:
+a list or map parameter is bounded by `MAX_PARAMETER_BYTES` (16 MiB), every other parameter and each
+text, byte value and map key inside one by `MAX_VALUE_BYTES` (1 MiB), nesting by `MAX_NESTING_DEPTH`
+(64), and the default whole-request cap is 4 MiB
 (`GrpcConfig.max_request_bytes`, the same default as HTTP). The response-message cap
 (`GrpcConfig.max_response_message_bytes`, default 10 MiB) bounds every unary response
 (`SchemaResponse`/`HealthResponse` measured with `encoded_len`; fixed-shape `CancelResponse` is
@@ -1111,13 +1342,15 @@ defaults, logical cell/depth constraints, stable error semantics, and bounded be
 ### Request-size preflight and correlation
 
 The generated `GraxServer<GrpcAdapter>` is wrapped by one outer Tower service, `GrpcService`
-(`GrpcAdapter::into_service()`), which is the exact service both the in-process harness and the
-`serve_grpc` listener drive. Per request it does the following. Steps 1 and 2 run BEFORE any protobuf
+(`GrpcAdapter::into_service()`), which both the in-process harness and the `serve_grpc` listener
+drive. The listener puts the [request header](#request-headers) checks in front of it: a call they
+refuse does not reach it, and gets its own `x-request-id` and access event there. Per request that
+reaches it, `GrpcService` does the following. Steps 1 and 2 run BEFORE any protobuf
 decode; steps 3 and 4 act on the codec's response:
 
-1. mints one server-owned `x-request-id` (from the shared `ExecutionService`) and injects it into the
-   request metadata, REPLACING any client-supplied value, so the handler and the query/writer-outcome
-   logs all join on the id the server controls;
+1. mints one server-owned `x-request-id` (from the shared `ExecutionService`) and hands it to the
+   handler, which takes no id from the request metadata, leading or trailing, so the handler and the
+   query/writer-outcome logs all join on the id the server controls;
 2. runs the **5-byte unary-envelope preflight** as a TRUE streaming peek: it polls only enough leading
    (possibly fragmented) frames to read the standard uncompressed gRPC message envelope (a 1-byte
    compression flag + a 4-byte big-endian length), and STOPS the instant those 5 bytes are in hand — it
@@ -1148,7 +1381,9 @@ decode; steps 3 and 4 act on the codec's response:
    and emits exactly one sanitized `grax_server::access` event for a malformed request that never
    reached a handler (no statement or parameter values, ADR-038). A request that DOES reach a handler is
    logged by the adapter (or, for a streaming `Run`, by its RAII stream guard on drop), so exactly one
-   access event fires per request across every path.
+   access event fires per request across every path. A call or a stream that is given up unfinished,
+   with no terminal or replacement status recorded for it, logs `Cancelled`, or `Unknown` where the
+   server unwinds, both without a Grax `code`.
 
 A malformed request (truncated envelope, a declared length over the available bytes, an invalid
 protobuf body, a missing value oneof, an unknown/unspecified execution mode, duplicate parameters, or an
@@ -1174,9 +1409,8 @@ defaults to loopback (`GrpcConfig.bind_addr = 127.0.0.1:0`). A non-loopback bind
 per-connection protocol tasks with `tokio::spawn` and never constructs a runtime or thread pool, so the
 listener runs on a current-thread runtime with `rt-multi-thread` forbidden everywhere.
 
-This acknowledgement is a development/security-test escape hatch only. The release
-gate rejects the configuration; a permissive binary carries the release-disabled marker and its
-readiness encoder omits readiness.
+The `grax-server` binary listens on loopback addresses only and has no setting to change that.
+`allow_insecure_remote` exists only for programs that use the library.
 
 ## Logical JSON/protobuf parity
 

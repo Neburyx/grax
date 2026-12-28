@@ -63,6 +63,7 @@ use crate::read_executor::phase5_tests::{
 };
 use crate::read_executor::{AdminFault, CapLatch, ServerReadError, TestHook};
 use crate::service::{ExecutionControl, QueryMode, ServerAdminError};
+use crate::stall_guard::Progress;
 use crate::writer::{Latch, Q19PlainArbitrationEvent, ServerWriteError, WriterHook, WriterLane};
 use crate::{
     http_status_for, router, ExecutionService, Grax, GrpcAdapter, GrpcConfig, ServerConfig,
@@ -471,6 +472,18 @@ fn poll_once<F: Future + Unpin>(fut: &mut F) -> Poll<F::Output> {
     Pin::new(&mut tokio::task::coop::unconstrained(fut)).poll(&mut cx)
 }
 
+/// [`wait_until`] that lets the runtime run meanwhile, for what one of its own tasks has to do.
+async fn wait_until_running(mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    cond()
+}
+
 /// A yielding busy-wait with a generous deadlock failsafe. A passing test satisfies `cond` within
 /// milliseconds, so the *condition* is the proof of progress, never elapsed time; the deadline only
 /// prevents a hung test (a regression) from blocking CI forever.
@@ -535,6 +548,96 @@ async fn post_query(app: axum::Router, request: &WireRequest) -> (StatusCode, Ve
         .await
         .expect("collect response body");
     (status, body.to_vec())
+}
+
+/// The finished answer is charged before it is sent. One that does not fit the memory ceiling fails
+/// the read: a terminal object under the status of its code, which is also the recorded outcome.
+#[tokio::test]
+async fn a_buffered_answer_with_no_room_to_be_held_is_refused() {
+    // Many small rows: no batch of them is large, their answer is.
+    const ROWS: u64 = 16_384;
+    // Room for the read and its batches, not for the whole answer beside them.
+    const FREE: usize = 6 << 20;
+    let path = tmp_path("unheld-answer");
+    let _guard = TempPath(path.clone());
+    let db = TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create db");
+    seed_people(&db, ROWS);
+    let config = ServerConfig {
+        max_read_concurrency: 1,
+        max_inflight_reads: 1,
+        batch_channel_capacity: 1,
+        min_per_query_budget: 1 << 20,
+        ..ServerConfig::default()
+    };
+    let service = ExecutionService::start(db.clone(), config).expect("start");
+    let governor = db.governor();
+    let rest = governor.cap() - governor.in_use() - FREE;
+    let held = governor
+        .try_reserve(MemoryOwner::Logging, rest)
+        .expect("fill the governor");
+    let before = governor.in_use();
+
+    let statement = format!("MATCH (p:Person) RETURN '{}' AS s", "x".repeat(512));
+    // Streamed, the same rows are read in the same room: only holding them all at once needs more.
+    let streamed = WireRequest {
+        framing: WireFramingPreference::Ndjson,
+        ..wire_request(&statement, BTreeMap::new(), WireExecutionMode::Read)
+    };
+    let (status, body) = post_query(router(service.clone(), 64 << 20), &streamed).await;
+    assert_eq!(status, StatusCode::OK);
+    let last = std::str::from_utf8(&body)
+        .expect("UTF-8")
+        .lines()
+        .last()
+        .expect("a terminal record");
+    assert!(last.contains(r#""kind":"clean""#), "got {last}");
+    assert!(
+        wait_until(|| governor.in_use() == before),
+        "the streamed read is still charged"
+    );
+
+    let request = wire_request(&statement, BTreeMap::new(), WireExecutionMode::Read);
+    let handle = QueryHandle::from_wire(request.query_handle.clone());
+    let (status, body) = post_query(router(service.clone(), 64 << 20), &request).await;
+
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let envelope: WireTerminalEnvelope =
+        from_json(std::str::from_utf8(&body).expect("UTF-8")).expect("a terminal object");
+    assert!(
+        matches!(
+            envelope.body,
+            WireTerminalBody::Error {
+                code: WireErrorCode::ResourceLimit,
+                ..
+            }
+        ),
+        "got {:?}",
+        envelope.body
+    );
+    assert_eq!(
+        service.query_terminal_for_test(&handle),
+        Some(QueryTerminalOutcome::Error(ErrorCode::ResourceLimit))
+    );
+    assert!(
+        wait_until(|| governor.in_use() == before),
+        "the refused read is still charged"
+    );
+    let followup = service
+        .execute_read(
+            "MATCH (p:Person) RETURN p LIMIT 1".to_owned(),
+            HashMap::new(),
+        )
+        .await;
+    assert!(followup.is_ok(), "the refused read kept its in-flight slot");
+
+    drop(followup);
+    // A dropped read lets go of the database on its own thread; the path is removed after that.
+    assert!(
+        wait_until(|| service.active_reads() == 0),
+        "a read is still running"
+    );
+    drop(held);
+    drop(service);
 }
 
 /// Locate exactly one definitive writer-outcome event by its raw request id.
@@ -3258,11 +3361,16 @@ async fn grpc_slow_consumer_applies_bounded_backpressure() {
     let baseline_snap = db.storage().open_read_txn_count();
     let adapter = grpc_adapter(&svc);
 
+    let mut request = grpc_run(
+        "MATCH (p:Person) RETURN p.name AS name",
+        proto::ExecutionMode::Read,
+    );
+    // Holds the release of the stalled read until the test has looked at it.
+    let progress = Arc::new(Progress::default());
+    progress.hold(true);
+    request.extensions_mut().insert(Arc::clone(&progress));
     let response = adapter
-        .run(grpc_run(
-            "MATCH (p:Person) RETURN p.name AS name",
-            proto::ExecutionMode::Read,
-        ))
+        .run(request)
         .await
         .expect("the read admits and delivers columns");
     let mut stream = response.into_inner();
@@ -3277,14 +3385,46 @@ async fn grpc_slow_consumer_applies_bounded_backpressure() {
         baseline_snap + 1,
         "exactly one snapshot: bounded backpressure, no unbounded adapter queue"
     );
+    progress.hold(false);
 
-    // With the consumer stalled, the bounded channel stays continuously full; after slow_client_timeout
-    // the producer cancels and reclaims its permit + snapshot WHILE the stream stays alive.
+    // The consumer takes nothing more; after slow_client_timeout the read is released and its permit
+    // and snapshot reclaimed WHILE the stream stays alive.
     assert!(
-        wait_until(
+        wait_until_running(
             || svc.active_reads() == 0 && db.storage().open_read_txn_count() == baseline_snap
-        ),
+        )
+        .await,
         "the slow-consumer timeout reclaims the producer's permit + snapshot"
+    );
+
+    // A read that ran to its end also frees both. The rest of the stream tells them apart: it
+    // stops short and ends with the cancelled terminal.
+    let mut rows = 0;
+    let drain = async {
+        loop {
+            match next_ok(&mut stream).await.body {
+                Some(proto::row_batch::Body::Rows(batch)) => rows += batch.rows.len() as u64,
+                Some(proto::row_batch::Body::Terminal(terminal)) => break terminal,
+                other => panic!("expected rows or a terminal, got {other:?}"),
+            }
+        }
+    };
+    let terminal = tokio::time::timeout(Duration::from_secs(10), drain)
+        .await
+        .expect("the stalled stream never reached its terminal");
+    assert!(rows < N, "the stalled read delivered all {rows} rows");
+    let envelope =
+        proto::proto_to_terminal_envelope(&terminal).expect("decode the projected terminal");
+    assert!(
+        matches!(
+            envelope.body,
+            WireTerminalBody::Reason {
+                reason: grax_wire::WireTerminalReason::Cancelled,
+                ..
+            }
+        ),
+        "a stalled read ends cancelled, got {:?}",
+        envelope.body
     );
 
     drop(stream);
@@ -3828,13 +3968,12 @@ async fn grpc_response_batch_reservation_lifetime() {
 
     // An ENTITY read (Person nodes) so the single batch carries a nonzero name reservation on top of
     // the slot; the small cap forces that one batch to split into multiple Rows messages.
-    let response = adapter
-        .run(grpc_run(
-            "MATCH (p:Person) RETURN p",
-            proto::ExecutionMode::Read,
-        ))
-        .await
-        .expect("the entity read admits");
+    let mut request = grpc_run("MATCH (p:Person) RETURN p", proto::ExecutionMode::Read);
+    // The stream is left unread for as long as the test looks at it: it must not be released.
+    let progress = Arc::new(Progress::default());
+    progress.hold(true);
+    request.extensions_mut().insert(progress);
+    let response = adapter.run(request).await.expect("the entity read admits");
     // The producer emits exactly ONE batch (N < 1024), so nothing else can be queued behind it.
     let mut stream = response.into_inner();
     // Header, then the FIRST of several Rows messages for the single retained batch. Because the batch
@@ -5764,52 +5903,54 @@ async fn writer_definitive_outcome_covers_queue_control_dequeue_and_receiver_los
     );
 }
 
-// ---- 20.3-Q23: real join log — slot 8 seals/flushes/joins after Q22 outcome and writer join -----
+// ---- The log step: slot 8 closes the host's log after the write outcome and the writer join ------
 
-/// A started service owns exactly one
-/// bounded log controller distinct from any host sink; D7 slot 8 seals, flushes, and joins that
-/// controller only after Q22's correlated writer-outcome event and slot-7's writer join, and before
-/// slot-9's backend/claim release.
+/// A hosted service closes the log its host gave it in D7 slot 8, only after the write's correlated
+/// writer-outcome event and slot-7's writer join, and before slot-9's backend/claim release.
 #[tokio::test(flavor = "current_thread")]
 async fn real_join_log_runs_after_writer_outcome_and_join_before_backend_release() {
     use std::io::{self, Write};
     use std::sync::mpsc;
 
-    use grax::log::{BoundedLogController, LogConfig};
+    use grax::log::{LogConfig, LogSink};
 
     use crate::lifecycle::Lifecycle;
     use crate::service::QueryMode;
+    use crate::{HostLogWriter, HostedOptions, LogCloser};
 
     // ---- Fixture types -----------------------------------------------------------------------
 
-    /// Snapshot written from inside the controller writer's terminal `flush` while claim is live.
+    /// Snapshot written from inside the log writer's terminal `flush` while claim is live.
     struct Snapshot {
         completed_seen: bool,
         exited_seen: bool,
         outcome_count: usize,
         claim_active: bool,
+        written: Vec<u8>,
     }
 
-    struct ControllerFlushProbe {
+    struct LogFlushProbe {
         completed_rx: mpsc::Receiver<()>,
         exited_rx: mpsc::Receiver<()>,
-        db: grax::Database,
+        claim: grax_core::ActiveServiceClaim,
         token: crate::querylog_capture::CaptureToken,
         request_id: String,
     }
 
     struct TrackedTestWriterState {
+        written: Vec<u8>,
         flush_count: usize,
         snapshot: Option<Snapshot>,
     }
 
     struct TrackedTestWriter {
         state: Arc<Mutex<TrackedTestWriterState>>,
-        probe: Option<ControllerFlushProbe>,
+        probe: Option<LogFlushProbe>,
     }
 
     impl Write for TrackedTestWriter {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.state.lock().unwrap().written.extend_from_slice(buf);
             Ok(buf.len())
         }
         fn flush(&mut self) -> io::Result<()> {
@@ -5826,8 +5967,10 @@ async fn real_join_log_runs_after_writer_outcome_and_join_before_backend_release
                                 .is_some_and(|id| id == probe.request_id.as_str())
                     })
                     .count();
-                let claim_active = probe.db.is_serving();
+                let claim_active = probe.claim.is_active();
+                let written = st.written.clone();
                 st.snapshot = Some(Snapshot {
+                    written,
                     completed_seen,
                     exited_seen,
                     outcome_count,
@@ -5839,80 +5982,61 @@ async fn real_join_log_runs_after_writer_outcome_and_join_before_backend_release
         }
     }
 
-    // ---- Setup: host sink and service controller (two independent writers) -------------------
+    // ---- Setup: a hosted service and the log its host gives it -------------------------------
 
-    let path = tmp_path("q23_real_join_log");
+    let path = tmp_path("real_join_log");
     let _guard = TempPath(path.clone());
-    let db =
-        TemporaryDatabase::create(&path, |path| grax::Database::create(path)).expect("create db");
+    let db = grax::Database::create(&*path).expect("create db");
+    let claim = db.storage().serving_claim().clone();
+    let governor = db.governor().clone();
 
-    // Host sink — independent writer state, proves service slot 8 does not touch it.
-    let host_state = Arc::new(Mutex::new(TrackedTestWriterState {
-        flush_count: 0,
-        snapshot: None,
-    }));
-    let host_writer = TrackedTestWriter {
-        state: Arc::clone(&host_state),
-        probe: None,
-    };
-    let host_sink =
-        grax::log::LogSink::with_writer(&db.governor().clone(), LogConfig::default(), host_writer)
-            .expect("create host sink");
-    let host_channel = host_sink.writer();
-    // Write one host record before starting the service (ChannelWriter implements Write).
-    let _ = io::Write::write_all(&mut host_channel.clone(), b"host-record-1");
-    assert_eq!(
-        host_state.lock().unwrap().flush_count,
-        0,
-        "host not flushed before service start"
-    );
-
-    // Controller writer and coordination channels.
+    // Writer and coordination channels.
     let (completed_tx, completed_rx) = mpsc::channel::<()>();
     let (exited_tx, exited_rx) = mpsc::channel::<()>();
-    let ctrl_state = Arc::new(Mutex::new(TrackedTestWriterState {
+    let log_state = Arc::new(Mutex::new(TrackedTestWriterState {
+        written: Vec::new(),
         flush_count: 0,
         snapshot: None,
     }));
-    let request_id = "q23-real-join-log".to_string();
+    let request_id = "real-join-log".to_string();
     let session = crate::querylog_capture::begin_session();
 
-    let ctrl_writer = TrackedTestWriter {
-        state: Arc::clone(&ctrl_state),
-        probe: Some(ControllerFlushProbe {
+    let log_writer = TrackedTestWriter {
+        state: Arc::clone(&log_state),
+        probe: Some(LogFlushProbe {
             completed_rx,
             exited_rx,
-            db: db.clone(),
+            claim: claim.clone(),
             token: session.token(),
             request_id: request_id.clone(),
         }),
     };
-    let governor = db.governor().clone();
-    let controller =
-        BoundedLogController::with_writer(&governor, LogConfig::default(), ctrl_writer)
-            .expect("create controller");
-
-    // ---- Start service with injected controller ----------------------------------------------
 
     let writer_hook = WriterHook {
         completed: Some(completed_tx),
         exited: Some(exited_tx),
         ..WriterHook::default()
     };
-    let lifecycle = Lifecycle::new();
-    let service = ExecutionService::start_with_test_hooks_and_controller(
-        db.clone(),
+    let service = ExecutionService::start_hooked(
+        db,
         ServerConfig::default(),
         TestHook::default(),
         writer_hook,
-        lifecycle,
-        controller,
+        Lifecycle::new(),
+        Some(HostedOptions::default()),
     )
-    .expect("start service with controller");
+    .expect("start hosted service");
+    let closer = LogCloser::start().expect("closer");
+    let (log_writer, monitor) = HostLogWriter::new(log_writer);
+    let sink = LogSink::with_writer(&governor, LogConfig::default(), log_writer).expect("sink");
+    let mut last_events = sink.writer();
+    service
+        .adopt_host_log(closer.attach(sink, monitor).expect("attach"))
+        .expect("adopted");
 
-    assert!(db.is_serving(), "claim active before shutdown");
+    assert!(claim.is_active(), "claim active before shutdown");
     assert_eq!(
-        ctrl_state.lock().unwrap().flush_count,
+        log_state.lock().unwrap().flush_count,
         0,
         "no early flush before shutdown"
     );
@@ -5923,7 +6047,7 @@ async fn real_join_log_runs_after_writer_outcome_and_join_before_backend_release
     service
         .execute_query(
             QueryMode::Write,
-            "CREATE (:Q23RealJoinLog)".to_owned(),
+            "CREATE (:RealJoinLog)".to_owned(),
             no_params(),
             Some(request_id.as_str()),
             &mut lane_out,
@@ -5931,21 +6055,28 @@ async fn real_join_log_runs_after_writer_outcome_and_join_before_backend_release
         .await
         .expect("write committed");
 
-    // ---- Shutdown: slot 7 joins writer, slot 8 seals/flushes/joins controller ---------------
+    // ---- Shutdown: slot 7 joins writer, slot 8 closes the log --------------------------------
+
+    // The last event through the host's sink. A log cannot close while a writer of it is held.
+    last_events
+        .write_all(b"last event\n")
+        .expect("queue the last event");
+    drop(last_events);
 
     service.shutdown();
 
     // ---- Post-shutdown assertions -----------------------------------------------------------
 
     // Slot 8 completed exactly once.
-    let st = ctrl_state.lock().unwrap();
-    assert_eq!(
-        st.flush_count, 1,
-        "controller flushed exactly once (slot 8)"
-    );
+    let st = log_state.lock().unwrap();
+    assert_eq!(st.flush_count, 1, "log flushed exactly once (slot 8)");
 
-    // Slot-8 snapshot: Q22 outcome present, writer signals seen, claim still active at flush time.
+    // Slot-8 snapshot: write outcome present, writer signals seen, claim still active at flush time.
     let snap = st.snapshot.as_ref().expect("snapshot written during flush");
+    assert!(
+        snap.written.ends_with(b"last event\n"),
+        "the queued event is written before the flush"
+    );
     assert!(
         snap.completed_seen,
         "WriterHook::completed signal present before flush"
@@ -5956,7 +6087,7 @@ async fn real_join_log_runs_after_writer_outcome_and_join_before_backend_release
     );
     assert_eq!(
         snap.outcome_count, 1,
-        "exactly one Q22 write_outcome before flush"
+        "exactly one write_outcome before flush"
     );
     assert!(
         snap.claim_active,
@@ -5965,7 +6096,7 @@ async fn real_join_log_runs_after_writer_outcome_and_join_before_backend_release
     drop(st);
 
     // Post-shutdown: claim released by slot 9.
-    assert!(!db.is_serving(), "slot 9 released the claim after slot 8");
+    assert!(!claim.is_active(), "slot 9 released the claim after slot 8");
 
     // Barrier order: JoinWriter → JoinLog → ReleaseBackend all completed.
     let barriers = service.shutdown_coordinator().barriers();
@@ -5997,38 +6128,23 @@ async fn real_join_log_runs_after_writer_outcome_and_join_before_backend_release
         ShutdownStepOutcome::Completed,
         "ReleaseBackend completed"
     );
-
-    // Host sink was never touched by service slot 8 — still zero flushes.
-    assert_eq!(
-        host_state.lock().unwrap().flush_count,
-        0,
-        "service slot 8 did not flush the independent host sink"
-    );
-    // Shut down the host sink explicitly and confirm it independently flushes.
-    drop(host_channel);
-    host_sink.shutdown();
-    assert_eq!(
-        host_state.lock().unwrap().flush_count,
-        1,
-        "host sink flushed once on its own explicit shutdown"
-    );
 }
 
-// ---- 20.3-Q24: log failure singleflight — BoundedLogJoinError → Failed, later slots complete ---
+// ---- A log that fails: the log step fails, once, and the later slots complete -------------------
 
-/// A real `BoundedLogJoinError`
-/// from slot-8's `flush_and_join` maps to `ShutdownResult::Failed` at `JoinLog`; all earlier and
+/// A log whose flush fails maps to `ShutdownResult::Failed` at `JoinLog`; all earlier and
 /// later slots (including `ReleaseBackend`) still complete; a repeat `shutdown()` call returns the
 /// same cached result without re-running slot 8 (singleflight).
 #[test]
 fn log_failure_maps_to_coordinator_failed_with_later_slots_completing() {
     use std::io::{self, Write};
 
-    use grax::log::{BoundedLogController, BoundedLogJoinError, LogConfig};
+    use grax::log::{LogConfig, LogSink};
 
     use crate::lifecycle::{
         Lifecycle, ShutdownFailure, ShutdownFailureCause, ShutdownStep, ShutdownStepOutcome,
     };
+    use crate::{HostLogWriter, HostedOptions, LogCloser};
 
     struct FailingFlushWriter;
     impl Write for FailingFlushWriter {
@@ -6045,37 +6161,37 @@ fn log_failure_maps_to_coordinator_failed_with_later_slots_completing() {
 
     let path = tmp_path("q24_log_failure");
     let _guard = TempPath(path.clone());
-    let db =
-        TemporaryDatabase::create(&path, |path| grax::Database::create(path)).expect("create db");
+    let db = grax::Database::create(&*path).expect("create db");
+    let claim = db.storage().serving_claim().clone();
     let governor = db.governor().clone();
-    let controller =
-        BoundedLogController::with_writer(&governor, LogConfig::default(), FailingFlushWriter)
-            .expect("create controller");
 
-    let service = ExecutionService::start_with_test_hooks_and_controller(
-        db.clone(),
+    let service = ExecutionService::start_hooked(
+        db,
         ServerConfig::default(),
         TestHook::default(),
         WriterHook::default(),
         Lifecycle::new(),
-        controller,
+        Some(HostedOptions::default()),
     )
-    .expect("service starts with failing-flush controller");
-    assert!(db.is_serving(), "claim active before shutdown");
+    .expect("start hosted service");
+    let closer = LogCloser::start().expect("closer");
+    let (writer, monitor) = HostLogWriter::new(FailingFlushWriter);
+    let sink = LogSink::with_writer(&governor, LogConfig::default(), writer).expect("sink");
+    service
+        .adopt_host_log(closer.attach(sink, monitor).expect("attach"))
+        .expect("adopted");
+    assert!(claim.is_active(), "claim active before shutdown");
 
     let result = service.shutdown();
 
-    // The exact error string from BoundedLogJoinError::Flush display.
-    let expected_error = crate::lifecycle::ShutdownActionError::new(
-        BoundedLogJoinError::Flush(io::ErrorKind::BrokenPipe).to_string(),
-    );
+    let expected_error = crate::lifecycle::ShutdownActionError::new("a log did not close cleanly");
     assert_eq!(
         result,
         crate::lifecycle::ShutdownResult::Failed(ShutdownFailure {
             step: ShutdownStep::JoinLog,
             cause: ShutdownFailureCause::Action(expected_error.clone()),
         }),
-        "BoundedLogJoinError::Flush maps to ShutdownResult::Failed at JoinLog"
+        "a failed flush maps to ShutdownResult::Failed at JoinLog"
     );
 
     let barriers = service.shutdown_coordinator().barriers();
@@ -6113,7 +6229,7 @@ fn log_failure_maps_to_coordinator_failed_with_later_slots_completing() {
         "ReleaseBackend still runs after JoinLog failure"
     );
     assert!(
-        !db.is_serving(),
+        !claim.is_active(),
         "slot 9 released the claim despite slot-8 failure"
     );
 
@@ -8732,7 +8848,7 @@ async fn partial_write_in_a_group(
 async fn write_coalescing_a_half_done_detach_delete_fails_alone() {
     let error = partial_write_in_a_group(PartialFailure::DetachDelete, None).await;
     let error = format!("{error:?}");
-    assert!(error.contains("NodeHasEdges"), "{error}");
+    assert!(error.contains("Corrupt"), "{error}");
 }
 
 #[tokio::test]
@@ -9273,6 +9389,10 @@ async fn a_value_the_index_refuses_in_a_group(statement: &str) -> (bool, bool, S
     let _g = TempPath(path.clone());
     let db =
         TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create database");
+    // The index is built by hand below. The scheduler would take the same job, and a segment run
+    // while it holds or waits for the write lane is refused as `Busy`.
+    db.begin_shutdown();
+    db.join().expect("stop the index scheduler");
     {
         let w = db.storage().begin_write().expect("seed");
         let l = w.intern_label("L").expect("intern L");
@@ -9662,4 +9782,398 @@ async fn write_coalescing_a_member_cancelled_after_dequeue_but_before_its_own_tu
         3,
         "sentinel + M0 + M2 committed; M1 alone was excluded, its exclusion did not touch M0 or M2"
     );
+}
+
+/// `GET /ready` does not wait for a poll: with the engine poll hung it answers at once, and says
+/// that the server is not ready once the last reading is too old.
+// Each request runs on its own thread, so a handler that blocked would leave this one to see it.
+#[tokio::test(flavor = "current_thread")]
+async fn readiness_answers_while_the_store_poll_hangs() {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let mut polls = 0;
+    crate::readiness::plant_poll_hook(
+        move || {
+            polls += 1;
+            if polls > 1 {
+                // Ends when the sender goes.
+                let _ = held.recv();
+            }
+        },
+        Duration::from_secs(10),
+    );
+    let authority = TemporaryCleanupAuthority::new(
+        TemporaryDatabaseTarget::reserve("ready-hung-poll").expect("reserve"),
+    );
+    let db = Database::create(authority.path().expect("path")).expect("create");
+    let service = ExecutionService::start(db, ServerConfig::default()).expect("start service");
+    let app = crate::http::router(service.clone(), 1_000_000);
+    let ready = || async {
+        let request = HttpRequest::builder()
+            .header("host", "localhost")
+            .uri("/ready")
+            .body(Body::empty())
+            .expect("build request");
+        let (answer, answered) = std::sync::mpsc::channel();
+        let app = app.clone();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime");
+            let _ = answer.send(runtime.block_on(async {
+                let response = tower::ServiceExt::oneshot(app, request)
+                    .await
+                    .expect("router responds");
+                let status = response.status();
+                let bytes = to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("body");
+                (status, bytes)
+            }));
+        });
+        let (status, bytes) = answered
+            .recv_timeout(Duration::from_secs(1))
+            .expect("answers without the poll");
+        (
+            status,
+            grax_wire::decode_readiness_response(&bytes).expect("decode readiness"),
+        )
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // The first poll ends and the store is known.
+    while ready().await.0 != StatusCode::OK {
+        assert!(Instant::now() < deadline, "{:?}", service.readiness());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    loop {
+        let (status, document) = ready().await;
+        if document
+            .reasons
+            .contains(&grax_wire::WireReadinessReason::StorageUnknown)
+        {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            break;
+        }
+        assert!(Instant::now() < deadline, "{document:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(release);
+}
+
+// ---- A queued change past its deadline gives the deadline on both transports -----------------------
+
+#[tokio::test]
+async fn a_queued_index_change_or_profile_past_its_deadline_is_a_deadline_on_both_transports() {
+    const STATEMENTS: [&str; 2] = [
+        "CREATE INDEX ON :QueuedPast(name)",
+        "PROFILE CREATE (:QueuedPast {name: 'x'})",
+    ];
+    let path = tmp_path("queued-past-deadline");
+    let _g = TempPath(path.clone());
+    let db = TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create db");
+    let baseline = node_count(&db);
+
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::channel::<()>();
+    let entry = std::sync::Arc::new(Latch::new(arrived_tx));
+    let hook = WriterHook {
+        entry_latch: Some(std::sync::Arc::clone(&entry)),
+        ..WriterHook::default()
+    };
+    let svc = ExecutionService::start_with_test_hooks(
+        db.clone(),
+        ServerConfig::default(),
+        TestHook::default(),
+        hook,
+    )
+    .expect("start hooked service");
+    let adapter = grpc_adapter(&svc);
+    let app = crate::http::router(std::sync::Arc::clone(&svc), 1_000_000);
+
+    let mut sentinel = run_stream(
+        &adapter,
+        grpc_run("CREATE (:QueuedPastSentinel)", proto::ExecutionMode::Write),
+    )
+    .await
+    .expect("sentinel stream");
+    assert!(poll_next_once(&mut sentinel).is_pending());
+    arrived_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the sentinel holds the writer at entry");
+
+    let mut grpc_targets = Vec::new();
+    let mut http_targets = Vec::new();
+    for statement in STATEMENTS {
+        let mut request = grpc_run(statement, proto::ExecutionMode::Write);
+        request.get_mut().requested_deadline = Some(proto::RequestedDeadline { timeout_ms: 100 });
+        let mut target = run_stream(&adapter, request).await.expect("target stream");
+        assert!(
+            poll_next_once(&mut target).is_pending(),
+            "{statement} queued"
+        );
+        grpc_targets.push(target);
+
+        let request = WireRequest {
+            query_handle: next_query_handle(),
+            requested_deadline: Some(grax_wire::WireRequestedDeadline { timeout_ms: 100 }),
+            statement: statement.to_owned(),
+            params: BTreeMap::new(),
+            mode: WireExecutionMode::Write,
+            framing: WireFramingPreference::Json,
+            format_version: WIRE_VERSION,
+        };
+        let request = HttpRequest::builder()
+            .header("host", "localhost")
+            .method("POST")
+            .uri("/query")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                grax_wire::to_json(&request).expect("encode request"),
+            ))
+            .expect("build request");
+        http_targets.push(tokio::spawn(app.clone().oneshot(request)));
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    entry.open();
+    let _ = next_ok(&mut sentinel).await;
+
+    for (statement, mut target) in STATEMENTS.into_iter().zip(grpc_targets) {
+        let error = target
+            .next()
+            .await
+            .expect("an item")
+            .expect_err("the queued target is refused");
+        assert_eq!(error.code(), tonic::Code::DeadlineExceeded, "{statement}");
+        let detail = proto::ErrorDetail::decode(error.details()).expect("error detail");
+        assert_eq!(
+            detail.code,
+            proto::ErrorCode::DeadlineExceeded as i32,
+            "{statement}"
+        );
+        assert_eq!(
+            detail.message,
+            ErrorCode::DeadlineExceeded.public_message(),
+            "{statement}"
+        );
+    }
+    for (statement, target) in STATEMENTS.into_iter().zip(http_targets) {
+        let response = target.await.expect("task").expect("route");
+        assert_eq!(
+            response.status(),
+            StatusCode::GATEWAY_TIMEOUT,
+            "{statement}"
+        );
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let terminal = grax_wire::decode_terminal_envelope(&body).expect("terminal");
+        assert!(
+            matches!(
+                terminal.body,
+                grax_wire::WireTerminalBody::Reason {
+                    reason: grax_wire::WireTerminalReason::Deadline,
+                    ..
+                }
+            ),
+            "{statement}: {:?}",
+            terminal.body
+        );
+    }
+    assert_eq!(node_count(&db), baseline + 1, "only the sentinel landed");
+    drop(adapter);
+    drop(app);
+    drop(svc);
+}
+
+/// A service with one execution slot, held by a first read, so that every further read waits.
+struct WaitingReadParameters {
+    svc: Arc<ExecutionService>,
+    occupier: crate::ServerReadHandle,
+    latch: Arc<CapLatch>,
+    baseline: usize,
+    _open: OpenCapLatchOnDrop,
+    _db: TemporaryDatabase<Database>,
+    _path: TempPath,
+}
+
+const WAITING_PARAMETER_ITEMS: usize = 10_000;
+
+impl WaitingReadParameters {
+    async fn start(tag: &str) -> Self {
+        let path = tmp_path(tag);
+        let guard = TempPath(path.clone());
+        let db = quiesced_db(&path);
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel::<()>();
+        let latch = Arc::new(CapLatch::new(arrived_tx));
+        let open = OpenCapLatchOnDrop(Arc::clone(&latch));
+        let mut hook = TestHook::default();
+        hook.latch = Some(Arc::clone(&latch));
+        let config = ServerConfig {
+            max_read_concurrency: 1,
+            ..ServerConfig::default()
+        };
+        let svc = ExecutionService::start_with_test_hooks(
+            db.clone(),
+            config,
+            hook,
+            WriterHook::default(),
+        )
+        .expect("start hooked service");
+        let baseline = svc.governor().in_use_by(MemoryOwner::Query);
+        let occupier = svc
+            .execute_read("RETURN 1 AS n".to_owned(), no_params())
+            .await
+            .expect("the first read starts");
+        arrived_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the first read holds the only slot");
+        Self {
+            svc,
+            occupier,
+            latch,
+            baseline,
+            _open: open,
+            _db: db,
+            _path: guard,
+        }
+    }
+
+    fn query_bytes(&self) -> usize {
+        self.svc.governor().in_use_by(MemoryOwner::Query)
+    }
+
+    /// Leaves room under the ceiling for a read's other charges, not for its parameters.
+    fn fill_ceiling(&self) -> impl Drop {
+        let governor = self.svc.governor();
+        governor
+            .try_reserve(
+                MemoryOwner::WriteOverlay,
+                governor.cap() - governor.in_use() - 64 * 1024,
+            )
+            .expect("hold most of the ceiling")
+    }
+
+    async fn finish(mut self) {
+        while self
+            .occupier
+            .next_batch()
+            .await
+            .expect("first read")
+            .is_some()
+        {}
+        assert_eq!(self.query_bytes(), self.baseline);
+    }
+}
+
+const WAITING_STATEMENTS: [&str; 2] = ["RETURN $v AS n", "EXPLAIN RETURN $v AS n"];
+
+fn waiting_params() -> BTreeMap<String, WireCell> {
+    let list = vec![WireCell::Int(1); WAITING_PARAMETER_ITEMS];
+    BTreeMap::from([("v".to_owned(), WireCell::List(list))])
+}
+
+#[tokio::test]
+async fn http_parameters_of_a_waiting_read_are_charged() {
+    let reads = WaitingReadParameters::start("http-waiting-parameters").await;
+    let app = router(Arc::clone(&reads.svc), 1 << 20);
+    for statement in WAITING_STATEMENTS {
+        let request = || wire_request(statement, waiting_params(), WireExecutionMode::Read);
+        let (first, second) = (request(), request());
+        let before = reads.query_bytes();
+        let mut waiting = Box::pin(post_query(app.clone(), &first));
+        assert!(poll_once(&mut waiting).is_pending());
+        assert_eq!(reads.svc.read_queue_depth(), 1, "{statement}");
+        let charged = reads.query_bytes() - before;
+        assert!(
+            charged >= WAITING_PARAMETER_ITEMS * size_of::<Value>(),
+            "{statement}: {charged}"
+        );
+
+        let held = reads.fill_ceiling();
+        let mut refused = Box::pin(post_query(app.clone(), &second));
+        let Poll::Ready((status, body)) = poll_once(&mut refused) else {
+            panic!("{statement}: a read whose parameters do not fit must not wait");
+        };
+        assert_eq!(status, http_status_for(ErrorCode::ResourceLimit));
+        let body = String::from_utf8(body).expect("utf-8 body");
+        assert!(body.contains("RESOURCE_LIMIT"), "{statement}: {body}");
+        drop(held);
+
+        drop(waiting);
+        assert_eq!(reads.query_bytes(), before, "{statement}: abandoned");
+    }
+
+    // One that waits, then runs.
+    let request = wire_request("RETURN 2 AS n", waiting_params(), WireExecutionMode::Read);
+    let mut waiting = Box::pin(post_query(app.clone(), &request));
+    assert!(poll_once(&mut waiting).is_pending());
+    reads.latch.open();
+    let (status, _) = waiting.await;
+    assert_eq!(status, StatusCode::OK);
+    // It keeps the database open.
+    drop(app);
+    reads.finish().await;
+}
+
+#[tokio::test]
+async fn grpc_parameters_of_a_waiting_read_are_charged() {
+    let reads = WaitingReadParameters::start("grpc-waiting-parameters").await;
+    let adapter = grpc_adapter(&reads.svc);
+    let request = |statement: &str| {
+        let mut request = grpc_run(statement, proto::ExecutionMode::Read);
+        let list = proto::ListValue {
+            values: vec![
+                proto::Value {
+                    kind: Some(proto::value::Kind::IntValue(1)),
+                };
+                WAITING_PARAMETER_ITEMS
+            ],
+        };
+        request.get_mut().parameters = vec![proto::Parameter {
+            name: "v".to_owned(),
+            value: Some(proto::Value {
+                kind: Some(proto::value::Kind::ListValue(list)),
+            }),
+        }];
+        request
+    };
+    for statement in WAITING_STATEMENTS {
+        let before = reads.query_bytes();
+        let mut waiting = run_stream(&adapter, request(statement))
+            .await
+            .expect("stream");
+        assert!(poll_next_once(&mut waiting).is_pending());
+        assert_eq!(reads.svc.read_queue_depth(), 1, "{statement}");
+        let charged = reads.query_bytes() - before;
+        assert!(
+            charged >= WAITING_PARAMETER_ITEMS * size_of::<Value>(),
+            "{statement}: {charged}"
+        );
+
+        let held = reads.fill_ceiling();
+        let mut refused = run_stream(&adapter, request(statement))
+            .await
+            .expect("stream");
+        let Poll::Ready(Some(Err(status))) = poll_next_once(&mut refused) else {
+            panic!("{statement}: a read whose parameters do not fit must not wait");
+        };
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{statement}");
+        drop(held);
+
+        drop(waiting);
+        assert_eq!(reads.query_bytes(), before, "{statement}: abandoned");
+    }
+
+    // One that waits, then runs.
+    let mut waiting = run_stream(&adapter, request("RETURN 2 AS n"))
+        .await
+        .expect("stream");
+    assert!(poll_next_once(&mut waiting).is_pending());
+    reads.latch.open();
+    while let Some(item) = waiting.next().await {
+        item.expect("the waiting read runs");
+    }
+    // Both keep the database open.
+    drop(waiting);
+    drop(adapter);
+    reads.finish().await;
 }

@@ -17,6 +17,8 @@ mod edge;
 mod embedded_backend;
 mod entity_names;
 mod error;
+#[cfg(unix)]
+mod import_command;
 mod machine_render;
 mod node;
 mod path;
@@ -116,6 +118,12 @@ pub trait OutputSink {
     /// Write `text` followed by exactly one newline to the result channel, then flush.
     fn write_line_out(&mut self, text: &str) -> std::io::Result<()>;
 
+    /// [`OutputSink::write_line_out`] for a statement's result, which formats itself piece by piece.
+    /// A sink that writes to a stream overrides this so the result is never held as one string.
+    fn write_result(&mut self, result: &dyn std::fmt::Display) -> std::io::Result<()> {
+        self.write_line_out(&result.to_string())
+    }
+
     /// Write `text` followed by exactly one newline to the diagnostic channel. Infallible, matching
     /// `eprintln!`.
     fn write_line_err(&mut self, text: &str);
@@ -123,6 +131,29 @@ pub trait OutputSink {
     /// Write `text` to the diagnostic channel with **no** trailing newline, matching `eprint!`. Used
     /// only for the shipped binary's usage text, which carries its own trailing newline.
     fn write_err_raw(&mut self, text: &str);
+}
+
+/// What a press of Ctrl-C during an import does. It is given where to say a line, and returns
+/// whether the caller is to end the process with status 130.
+pub type Interrupt = std::sync::Arc<dyn Fn(&mut dyn FnMut(String)) -> bool + Send + Sync>;
+
+/// Installs an [`Interrupt`] as the process's SIGINT handler, which calls it for every press.
+pub type SigintInstaller<'a> = &'a mut dyn FnMut(Interrupt) -> Result<(), String>;
+
+/// `grax import`, with `args` as they follow that word.
+pub fn execute_import(
+    args: Vec<std::ffi::OsString>,
+    out: &mut dyn OutputSink,
+    install_sigint: SigintInstaller<'_>,
+) -> std::process::ExitCode {
+    #[cfg(unix)]
+    return import_command::execute(args, out, install_sigint);
+    #[cfg(not(unix))]
+    {
+        let _ = (args, install_sigint);
+        out.write_line_err("error: grax import runs on Linux and macOS");
+        std::process::ExitCode::FAILURE
+    }
 }
 
 /// The raw target argument, already classified `open` vs `connect` but not yet opened -- opening

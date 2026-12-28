@@ -305,7 +305,7 @@ fn missing_arguments_print_usage_and_fail() {
         let output = run_grax(&args);
         assert!(!output.status.success());
         assert_eq!(output.stdout, b"");
-        assert_eq!(output.stderr, b"Usage: grax open <path> [-c <statement>]\n       grax connect <url> [-c <statement>]\n");
+        assert_eq!(output.stderr, b"Usage: grax open <path> [-c <statement>]\n       grax connect <url> [-c <statement>]\n       grax import <new-db> --nodes=<files> [options]\n");
     }
 }
 
@@ -319,7 +319,7 @@ fn unknown_subcommand_and_extra_argument_print_usage_and_fail() {
     assert_eq!(unknown.stdout, b"");
     assert_eq!(
         unknown.stderr,
-        b"Usage: grax open <path> [-c <statement>]\n       grax connect <url> [-c <statement>]\n"
+        b"Usage: grax open <path> [-c <statement>]\n       grax connect <url> [-c <statement>]\n       grax import <new-db> --nodes=<files> [options]\n"
     );
 
     // The existence of this path is irrelevant: rejection must happen at argv validation, before
@@ -329,7 +329,7 @@ fn unknown_subcommand_and_extra_argument_print_usage_and_fail() {
     assert_eq!(extra.stdout, b"");
     assert_eq!(
         extra.stderr,
-        b"Usage: grax open <path> [-c <statement>]\n       grax connect <url> [-c <statement>]\n"
+        b"Usage: grax open <path> [-c <statement>]\n       grax connect <url> [-c <statement>]\n       grax import <new-db> --nodes=<files> [options]\n"
     );
 }
 
@@ -3355,7 +3355,7 @@ fn every_remote_failure_taxonomy_case_returns_continue_and_a_later_read_still_su
         ScriptedResponse::RespondWithDeclaredLength {
             status_line: "HTTP/1.1 200 OK",
             actual_body: Vec::new(),
-            declared_len: 2 * 1024 * 1024, // exceeds MAX_RESPONSE_BYTES (1 MiB)
+            declared_len: 11 * 1024 * 1024, // exceeds MAX_RESPONSE_BYTES (10 MiB)
         }, // cap overflow
         ScriptedResponse::Respond("HTTP/1.1 200 OK", success_response(2)), // final recovery success
     ];
@@ -7059,7 +7059,7 @@ fn command_argument_validation_matrix() {
     assert_eq!(missing_value.stdout, b"");
     assert_eq!(
         missing_value.stderr,
-        b"Usage: grax open <path> [-c <statement>]\n       grax connect <url> [-c <statement>]\n"
+        b"Usage: grax open <path> [-c <statement>]\n       grax connect <url> [-c <statement>]\n       grax import <new-db> --nodes=<files> [options]\n"
     );
 
     let unrecognized_flag = run_grax(&["open", "/does/not/matter", "--foo"]);
@@ -7067,7 +7067,7 @@ fn command_argument_validation_matrix() {
     assert_eq!(unrecognized_flag.stdout, b"");
     assert_eq!(
         unrecognized_flag.stderr,
-        b"Usage: grax open <path> [-c <statement>]\n       grax connect <url> [-c <statement>]\n"
+        b"Usage: grax open <path> [-c <statement>]\n       grax connect <url> [-c <statement>]\n       grax import <new-db> --nodes=<files> [options]\n"
     );
 
     let duplicate = run_grax(&[
@@ -7082,7 +7082,7 @@ fn command_argument_validation_matrix() {
     assert_eq!(duplicate.stdout, b"");
     assert_eq!(
         duplicate.stderr,
-        b"Usage: grax open <path> [-c <statement>]\n       grax connect <url> [-c <statement>]\n"
+        b"Usage: grax open <path> [-c <statement>]\n       grax connect <url> [-c <statement>]\n       grax import <new-db> --nodes=<files> [options]\n"
     );
 
     let trailing = run_grax(&["open", "/does/not/matter", "-c", "RETURN 1;", "extra"]);
@@ -7090,7 +7090,7 @@ fn command_argument_validation_matrix() {
     assert_eq!(trailing.stdout, b"");
     assert_eq!(
         trailing.stderr,
-        b"Usage: grax open <path> [-c <statement>]\n       grax connect <url> [-c <statement>]\n"
+        b"Usage: grax open <path> [-c <statement>]\n       grax connect <url> [-c <statement>]\n       grax import <new-db> --nodes=<files> [options]\n"
     );
 }
 

@@ -516,7 +516,7 @@ mod tests {
         let count = |kind: &str| rows.iter().filter(|row| row.kind == kind).count();
         assert_eq!(
             (count("trait"), count("alias"), count("inherent")),
-            (12, 9, 6)
+            (12, 10, 18)
         );
     }
 

@@ -42,7 +42,7 @@ pub struct ShutdownDeadlines {
     pub reader_drain: Duration,
     /// The wait for the listeners to stop. Default 30 s.
     pub transport_join: Duration,
-    /// The wait for each log writer to finish. Default 5 s.
+    /// The wait for the host log's writer to finish. Default 5 s.
     pub log_join: Duration,
 }
 
@@ -615,7 +615,7 @@ impl LateClose {
         self.reader_drain
     }
 
-    /// How the logs closed. `None` means it is not known, never that they closed.
+    /// How the log closed. `None` means it is not known, never that it closed.
     pub fn log_outcomes(&self) -> Option<LogOutcomes> {
         self.log_outcomes
     }
@@ -670,7 +670,7 @@ impl LateCloser {
         }
     }
 
-    /// Once the durable work is done, wait for the readers if that never began, close the logs and
+    /// Once the durable work is done, wait for the readers if that never began, close the log and
     /// then the database. One caller at a time, and only the first does anything: a step that
     /// unwinds is not run again.
     pub(crate) fn run(&self) -> LateCloseStatus {
@@ -793,19 +793,20 @@ mod tests {
     use crate::read_executor::phase5_tests::quiesced_scheduler_config;
     use crate::read_executor::TestHook;
     use crate::readiness::{plant_poll_hook, Reason};
+    use crate::service::ExecutionControl;
     use crate::writer::{Latch, WriterHook};
     use crate::{BackupError, CompactionError, ExecutionService, QueryMode, ServerConfig};
     use crate::{HostLog, HostLogWriter, LogCloser};
     use crate::{LogOutcome, LogOutcomes};
     use crate::{OperationAtShutdown, OperationKind, OperationOutcome};
     use crate::{ServerWriteError, WriteStatus};
-    use grax::log::{BoundedLogController, LogConfig, LogSink};
+    use grax::log::{LogConfig, LogSink};
     use grax::StorageHealthState;
     use grax::{Database, MaintenanceCause, MaintenanceEnd, MaintenanceError};
     use grax::{MaintenanceLimits, MaintenanceReport};
-    use grax_core::{ActiveServiceClaim, CancellationToken, MemoryGovernor, MemoryOwner};
+    use grax_core::{ActiveServiceClaim, CancellationToken, Deadline, MemoryGovernor, MemoryOwner};
     use grax_storage::{path_is_claimed_for_test, CloseFaultPoint, IndexScheduler, StorageError};
-    use grax_storage::{MaintenancePause, MaintenancePoint};
+    use grax_storage::{MaintenancePause, MaintenancePoint, Observed};
     use grax_storage::{StoreReadCheck, StoreWriteCheck};
     use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
     use std::collections::HashMap;
@@ -856,7 +857,6 @@ mod tests {
             WriterHook::default(),
             lifecycle,
             Some(reader_drain(limit)),
-            None,
         )
         .expect("hosted start");
         (Scratch(cleanup), service)
@@ -1038,7 +1038,6 @@ mod tests {
                 WriterHook::default(),
                 Lifecycle::new_with_test_event_sender(events_tx),
                 Some(reader_drain(DEADLINE)),
-                None,
             )
             .expect("hosted start");
             let _release = Release(plan.clone());
@@ -1236,7 +1235,7 @@ mod tests {
         });
     }
 
-    /// A log output that notes when the log worker lets go of it, which is when the log closed.
+    /// A log output that notes when the sink's writer lets go of it, which is when the log closed.
     struct LogOutput(Arc<AtomicBool>);
 
     impl std::io::Write for LogOutput {
@@ -1273,7 +1272,8 @@ mod tests {
         claim: ActiveServiceClaim,
         path: PathBuf,
         events: Receiver<TestEvent>,
-        log_closed: Arc<AtomicBool>,
+        /// Set once the host log this run adopted has closed; `None` if it adopted none.
+        log_closed: Option<Arc<AtomicBool>>,
         _scratch: Scratch,
     }
 
@@ -1301,6 +1301,46 @@ mod tests {
             options: HostedOptions,
             scheduler: grax::SchedulerConfig,
         ) -> Run {
+            let mut run = Run::start_unlogged(tag, writer_hook, plan, options, scheduler);
+            run.adopt_log();
+            run
+        }
+
+        /// A run with no host log, for a test that adopts its own.
+        fn unlogged(tag: &str) -> Run {
+            Run::start_unlogged(
+                tag,
+                WriterHook::default(),
+                grax_storage::FaultPlan::new(),
+                HostedOptions::default(),
+                grax::SchedulerConfig::default(),
+            )
+        }
+
+        fn adopt_log(&mut self) {
+            let closed = Arc::new(AtomicBool::new(false));
+            let governor = self.service.db_cell().clone_db().governor().clone();
+            let closer = LogCloser::start().expect("closer");
+            let (writer, monitor) = HostLogWriter::new(LogOutput(Arc::clone(&closed)));
+            let sink = LogSink::with_writer(&governor, LogConfig::default(), writer).expect("sink");
+            self.service
+                .adopt_host_log(closer.attach(sink, monitor).expect("attach"))
+                .expect("adopted");
+            self.log_closed = Some(closed);
+        }
+
+        fn log_closed(&self) -> Option<bool> {
+            let closed = self.log_closed.as_ref()?;
+            Some(closed.load(Ordering::SeqCst))
+        }
+
+        fn start_unlogged(
+            tag: &str,
+            writer_hook: WriterHook,
+            plan: grax_storage::FaultPlan,
+            options: HostedOptions,
+            scheduler: grax::SchedulerConfig,
+        ) -> Run {
             let cleanup = temporary(tag);
             let path = cleanup.path().expect("reserved path");
             let storage =
@@ -1309,13 +1349,6 @@ mod tests {
             let db = Database::from_storage_with_scheduler_config_for_test(storage, scheduler)
                 .expect("wrap gated database");
             let claim = db.storage().serving_claim().clone();
-            let log_closed = Arc::new(AtomicBool::new(false));
-            let controller = BoundedLogController::with_writer(
-                db.governor(),
-                LogConfig::default(),
-                LogOutput(Arc::clone(&log_closed)),
-            )
-            .expect("log controller");
             let (events_tx, events) = mpsc::channel();
             let service = ExecutionService::start_hooked(
                 db,
@@ -1324,7 +1357,6 @@ mod tests {
                 writer_hook,
                 Lifecycle::new_with_test_event_sender(events_tx),
                 Some(options),
-                Some(controller),
             )
             .expect("hosted start");
             Run {
@@ -1333,7 +1365,7 @@ mod tests {
                 claim,
                 path,
                 events,
-                log_closed,
+                log_closed: None,
                 _scratch: Scratch(cleanup),
             }
         }
@@ -1440,14 +1472,14 @@ mod tests {
 
         /// The log open and the database still the service's.
         fn assert_left_open(&self) {
-            assert!(!self.log_closed.load(Ordering::SeqCst), "log closed");
+            assert_ne!(self.log_closed(), Some(true), "log closed");
             assert!(!self.service.db_cell().is_released());
             assert!(!self.service.read_executor_db_cell().is_released());
             assert!(self.claim.is_active());
         }
 
         fn assert_released(&self) {
-            assert!(self.log_closed.load(Ordering::SeqCst), "log open");
+            assert_ne!(self.log_closed(), Some(false), "log open");
             assert!(self.service.db_cell().is_released());
             assert!(self.service.read_executor_db_cell().is_released());
             assert_eq!(self.report().release_status(), Some(RELEASED));
@@ -1605,9 +1637,55 @@ mod tests {
     }
 
     #[test]
+    fn a_scrape_shows_what_an_adopted_log_s_sink_had_dropped() {
+        struct Held(std::sync::mpsc::Receiver<()>);
+        impl std::io::Write for Held {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let _ = self.0.recv();
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        bounded(|| {
+            let run = Run::unlogged("log-drops");
+            let sinks = MemoryGovernor::new(256 << 20);
+            let closer = LogCloser::start().expect("closer");
+            let (release, held) = std::sync::mpsc::channel();
+            let (writer, monitor) = HostLogWriter::new(Held(held));
+            let config = LogConfig {
+                channel_capacity: 1,
+                max_log_event_bytes: 64,
+            };
+            let sink = LogSink::with_writer(&sinks, config, writer).expect("sink");
+            let mut records = sink.writer();
+            for _ in 0..10 {
+                std::io::Write::write_all(&mut records, b"event").expect("enqueue");
+            }
+            drop((records, release));
+            let dropped = sink.dropped();
+            assert!(dropped >= 8);
+
+            run.service
+                .adopt_host_log(closer.attach(sink, monitor).expect("attach"))
+                .expect("adopted");
+
+            let scrape = run.service.sampler().render(std::time::Instant::now());
+            let wanted = format!("store_log_records_dropped_total {dropped}");
+            assert!(scrape.lines().any(|line| line == wanted), "{wanted}");
+
+            shut_down(&run.service)
+                .recv_timeout(BOUND)
+                .expect("shutdown returns");
+            run.assert_released();
+        });
+    }
+
+    #[test]
     fn an_operation_that_keeps_failing_leaves_logs_open_and_cells_full() {
         bounded(|| {
-            let run = Run::new("keeps-failing");
+            let run = Run::unlogged("keeps-failing");
             // `JoinWriter`, then `JoinLog` running it first.
             run.fail(DurableOp::Writer);
             run.fail(DurableOp::Writer);
@@ -2056,7 +2134,8 @@ mod tests {
     #[test]
     fn writes_queued_behind_a_compaction_are_cancelled_and_do_not_hold_shutdown() {
         bounded(|| {
-            let run = Run::new("queued-behind");
+            let mut run = Run::new("queued-behind");
+            let commits = run.hold(DurableOp::Commits, false);
             let (pause, running) = held_compaction(&run);
             let write = run.write();
             let service = Arc::clone(&run.service);
@@ -2086,10 +2165,125 @@ mod tests {
             );
             let index = runtime().block_on(index).expect_err("cancelled");
             assert!(index.contains("Cancelled"), "{index}");
+            // The run's own cancellation is the last made; the step after it shows it was.
+            commits.wait_until_arrived();
             pause.release();
+            commits.open();
 
             assert_stopped(running);
             assert_shut_down(shutdown, &[]);
+        });
+    }
+
+    type Statement = Pin<Box<dyn Future<Output = Result<(), String>>>>;
+
+    /// `src` sent through the service, under `deadline` if there is one.
+    fn statement(
+        service: &Arc<ExecutionService>,
+        src: &str,
+        deadline: Option<Duration>,
+    ) -> Statement {
+        let service = Arc::clone(service);
+        let src = src.to_owned();
+        Box::pin(async move {
+            let deadline = deadline.map(Deadline::after);
+            let control = ExecutionControl::new(CancellationToken::new(), deadline);
+            let mut lane = None;
+            service
+                .execute_query_controlled(
+                    QueryMode::Write,
+                    src,
+                    HashMap::new(),
+                    None,
+                    &mut lane,
+                    control,
+                )
+                .await
+                .map(drop)
+                .map_err(|error| format!("{error:?}"))
+        })
+    }
+
+    /// The indexed properties.
+    fn indexed(run: &Run) -> Vec<String> {
+        let db = run.service.db_cell().clone_db();
+        let indexes = db.indexes().expect("the indexes");
+        indexes.value().iter().map(|i| i.property.clone()).collect()
+    }
+
+    #[test]
+    fn index_statements_and_profiled_writes_wait_for_a_compaction() {
+        bounded(|| {
+            let run = Run::new("statements-wait");
+            run.commit(&runtime());
+            for (src, after) in [
+                ("CREATE INDEX ON :L(name)", &["name"][..]),
+                ("DROP INDEX ON :L(name)", &[]),
+                ("PROFILE CREATE (:L)", &[]),
+            ] {
+                let (pause, running) = held_compaction(&run);
+                let mut sent = statement(&run.service, src, None);
+                assert!(poll_once(&mut sent).is_pending(), "{src}");
+                // Not refused: it reaches the queue for the lane, which the run holds.
+                wait_for_the_lane(&run);
+                assert!(poll_once(&mut sent).is_pending(), "{src}");
+
+                pause.release();
+                runtime().block_on(running).expect("a report");
+                runtime().block_on(sent).expect(src);
+                assert_eq!(indexed(&run), after, "{src}");
+            }
+            assert_shut_down(shut_down(&run.service), &[]);
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn an_index_statement_that_expires_behind_a_compaction_stores_nothing() {
+        bounded(|| {
+            let run = Run::new("statements-expire");
+            run.commit(&runtime());
+            let kept = statement(&run.service, "CREATE INDEX ON :L(kept)", None);
+            runtime().block_on(kept).expect("an index to drop");
+            let (pause, running) = held_compaction(&run);
+            // Long enough for the writer to take the job up before it expires.
+            let deadline = Duration::from_secs(2);
+            for src in ["CREATE INDEX ON :L(name)", "DROP INDEX ON :L(kept)"] {
+                let sent = statement(&run.service, src, Some(deadline));
+                let refused = runtime().block_on(sent).expect_err(src);
+                assert!(refused.contains("DeadlineExceeded"), "{src}: {refused}");
+            }
+            pause.release();
+            runtime().block_on(running).expect("a report");
+            assert_eq!(indexed(&run), ["kept"]);
+            assert_shut_down(shut_down(&run.service), &[]);
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn a_shutdown_refuses_an_index_statement_waiting_for_the_lane() {
+        bounded(|| {
+            for src in ["CREATE INDEX ON :L(name)", "DROP INDEX ON :L(name)"] {
+                let mut run = Run::new("statements-shutdown");
+                let commits = run.hold(DurableOp::Commits, false);
+                run.commit(&runtime());
+                let (pause, running) = held_compaction(&run);
+                let mut sent = statement(&run.service, src, None);
+                assert!(poll_once(&mut sent).is_pending(), "{src}");
+                wait_for_the_lane(&run);
+
+                let shutdown = shut_down(&run.service);
+                // It ends while the run still holds the lane, so it cannot have stored anything.
+                let refused = runtime().block_on(sent).expect_err(src);
+                assert!(refused.contains("Cancelled"), "{src}: {refused}");
+                // The run's own cancellation is the last made.
+                commits.wait_until_arrived();
+                pause.release();
+                commits.open();
+                assert_stopped(running);
+                assert_shut_down(shutdown, &[]);
+            }
         });
     }
 
@@ -2226,8 +2420,10 @@ mod tests {
             matches!(result, Err(CompactionError::Panicked)),
             "{result:?}"
         );
+        run.service.operator().join();
         let lines = OPERATION_EVENTS.lock().unwrap().clone();
-        assert_eq!(lines.len(), 1, "{lines:?}");
+        // The panic's warning, then the line every end has.
+        assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(
             lines[0].contains("operation_panicked")
                 && lines[0].contains("hosted.rs:")
@@ -2258,7 +2454,8 @@ mod tests {
             matches!(result, Err(CompactionError::Panicked)),
             "{result:?}"
         );
-        assert_eq!(OPERATION_EVENTS.lock().unwrap().len(), 1);
+        run.service.operator().join();
+        assert_eq!(OPERATION_EVENTS.lock().unwrap().len(), 2);
         runtime()
             .block_on(run.service.compact())
             .expect("the next compaction");
@@ -2491,6 +2688,33 @@ mod tests {
             );
             assert_shut_down(shutdown, &[]);
             run.assert_released();
+        });
+    }
+
+    #[test]
+    fn a_compaction_stopped_by_shutdown_is_counted_as_cancelled() {
+        bounded(|| {
+            let mut run = Run::new("counted-cancelled");
+            run.commit(&runtime());
+            let (pause, running) = held_compaction(&run);
+            // Reached once the run has been cancelled.
+            let commits = run.hold(DurableOp::Commits, false);
+            let shutdown = shut_down(&run.service);
+            commits.wait_until_arrived();
+            pause.release();
+            assert_stopped(running);
+            commits.open();
+            assert_shut_down(shutdown, &[]);
+
+            let mut text = String::new();
+            run.service.operator().metrics.write(&mut text);
+            let compaction = "store_operator_requests_total{operation=\"compaction\",";
+            let counted: Vec<_> = text
+                .lines()
+                .filter_map(|line| line.strip_prefix(compaction))
+                .filter(|rest| !rest.ends_with(" 0"))
+                .collect();
+            assert_eq!(counted, ["outcome=\"cancelled\"} 1"]);
         });
     }
 
@@ -2842,6 +3066,107 @@ mod tests {
         });
     }
 
+    /// Start a backup labelled `a` on a thread and hold it in the engine's checkpoint, which
+    /// cannot be interrupted, with the write lane held.
+    fn backup_in_the_checkpoint(
+        run: &Run,
+    ) -> (
+        MaintenancePause,
+        Receiver<Result<grax::BackupReport, BackupError>>,
+    ) {
+        let pause = run.release.0.arm_checkpoint_pause();
+        let service = Arc::clone(&run.service);
+        let (done, result) = mpsc::channel();
+        std::thread::spawn(move || {
+            let backed = runtime().block_on(service.backup("a"));
+            // Before the result is out, so that the caller holds the only service left.
+            drop(service);
+            done.send(backed)
+        });
+        assert!(
+            pause.wait_until_paused(BOUND),
+            "no checkpoint was asked for"
+        );
+        (pause, result)
+    }
+
+    #[test]
+    fn shutdown_waits_for_a_backup_held_in_the_engine_s_checkpoint() {
+        bounded(|| {
+            let mut run = Run::new("backup-checkpoint");
+            run.commit(&runtime());
+            let root = rooted(&run, "checkpoint");
+            let (pause, backed) = backup_in_the_checkpoint(&run);
+            // Reached once the run's token is cancelled.
+            let commits = run.hold(DurableOp::Commits, false);
+            let (taken, joining) = mpsc::channel();
+            *run.service.operator().before_join.lock().expect("probe") =
+                Some(Box::new(move || taken.send(()).expect("heard")));
+
+            let shutdown = shut_down(&run.service);
+            commits.wait_until_arrived();
+            commits.open();
+            joining
+                .recv_timeout(BOUND)
+                .expect("shutdown waits for the operation");
+            run.assert_left_open();
+            pause.release();
+
+            let result = backed.recv_timeout(BOUND).expect("a result");
+            assert!(matches!(result, Err(BackupError::Cancelled)), "{result:?}");
+            let report = assert_shut_down(shutdown, &[]);
+            let operation = report.operation_at_shutdown().expect("an operation");
+            assert_eq!(
+                (operation.kind, operation.outcome),
+                (OperationKind::Backup, OperationOutcome::Stopped)
+            );
+            assert_eq!(root.names(), Vec::<std::ffi::OsString>::new());
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn a_write_waits_for_a_backup_held_in_the_engine_and_a_second_operation_is_refused() {
+        bounded(|| {
+            let run = Run::new("backup-held");
+            run.commit(&runtime());
+            let root = rooted(&run, "held");
+            ready(&run.service);
+            let (pause, backed) = backup_in_the_checkpoint(&run);
+            let write = run.write();
+            wait_for_the_lane(&run);
+
+            // The backup holds the write lane and refuses no read, and readiness says no maintenance.
+            let reasons = answer(&run.service).1;
+            assert!(!reasons.contains(&Reason::Maintenance), "{reasons:?}");
+            let read = runtime()
+                .block_on(
+                    run.service
+                        .execute_read("RETURN 1".to_owned(), HashMap::new()),
+                )
+                .expect("a read is admitted");
+            drop(read);
+
+            let second = runtime().block_on(run.service.backup("b"));
+            assert!(
+                matches!(second, Err(BackupError::AlreadyRunning)),
+                "{second:?}"
+            );
+            let during = runtime().block_on(run.service.compact());
+            assert!(
+                matches!(during, Err(CompactionError::AlreadyRunning)),
+                "{during:?}"
+            );
+            assert!(backed.try_recv().is_err(), "the backup is not held");
+            pause.release();
+
+            let report = backed.recv_timeout(BOUND).expect("a result");
+            report.expect("a backup");
+            runtime().block_on(write).expect("the write");
+            assert_eq!(root.names(), ["a"]);
+        });
+    }
+
     #[test]
     fn shutdown_cancels_a_backup_and_says_so() {
         bounded(|| {
@@ -2979,9 +3304,11 @@ mod tests {
                 let result = runtime().block_on(run.service.backup("a"));
 
                 assert!(matches!(result, Err(BackupError::Panicked)), "{result:?}");
+                run.service.operator().join();
                 let events = OPERATION_EVENTS.lock().unwrap().clone();
+                // The panic's warning, then the line every end has.
                 assert!(
-                    events.len() == 1 && events[0].contains("operation=\"backup\""),
+                    events.len() == 2 && events[0].contains("operation=\"backup\""),
                     "{events:?}"
                 );
                 run.commit(&runtime());
@@ -3023,7 +3350,7 @@ mod tests {
             assert_eq!(report.release_status(), Some(ReleaseStatus::NotCompleted));
             assert_eq!(report.steps_finished_late(), Some(&[][..]));
             assert_eq!(run.lifecycle().durable_runs(), ALL_OPERATIONS[..3]);
-            assert!(!run.log_closed.load(Ordering::SeqCst));
+            assert_eq!(run.log_closed(), Some(false));
             assert!(!run.service.finish_durable_work());
         });
     }
@@ -3309,7 +3636,6 @@ mod tests {
                 WriterHook::default(),
                 Lifecycle::new_with_test_event_sender(events_tx),
                 None,
-                None,
             )
             .expect("embedded start");
             let runtime = runtime();
@@ -3363,7 +3689,6 @@ mod tests {
                 WriterHook::default(),
                 Lifecycle::new(),
                 Some(reader_drain(DEADLINE)),
-                None,
             )
             .expect("hosted start");
             let runtime = runtime();
@@ -3596,8 +3921,7 @@ mod tests {
     }
 
     const CLOSED_LOGS: LogOutcomes = LogOutcomes {
-        service: LogOutcome::Completed,
-        host: LogOutcome::Absent,
+        host: LogOutcome::Completed,
     };
 
     /// The drain-limit events seen since the last call.
@@ -3609,15 +3933,9 @@ mod tests {
     }
 
     #[test]
-    fn a_log_step_that_unwound_leaves_both_logs_for_the_late_close() {
+    fn a_log_step_that_unwound_leaves_the_log_for_the_late_close() {
         bounded(|| {
             let mut run = Run::new("late-logs");
-            let sinks = MemoryGovernor::new(256 << 20);
-            run.service
-                .adopt_host_log(host_log(&sinks))
-                .expect("adopted");
-            let held = sinks.in_use_by(MemoryOwner::Logging);
-            assert!(held > 0);
 
             // `JoinWriter`, then `JoinLog` running it first.
             let report = run.shut_down_unfinished(DurableOp::Writer, 2);
@@ -3631,7 +3949,6 @@ mod tests {
                 ])
             );
             assert_eq!(report.log_outcomes(), None);
-            assert_eq!(sinks.in_use_by(MemoryOwner::Logging), held);
             run.assert_left_open();
 
             // Finishing the work first leaves the late close still to do.
@@ -3641,17 +3958,12 @@ mod tests {
             let close = run.hold(DurableOp::Close, false);
             let status = late_close(&run.service);
             close.wait_until_arrived();
-            // Both logs are closed by the time the database is.
-            assert!(run.log_closed.load(Ordering::SeqCst), "service log open");
-            assert_eq!(sinks.in_use_by(MemoryOwner::Logging), 0);
+            // The log is closed by the time the database is.
+            assert_eq!(run.log_closed(), Some(true), "log open");
             close.open();
             let late = ran(status.recv_timeout(BOUND).expect("the late close returns"));
 
-            let both = LogOutcomes {
-                service: LogOutcome::Completed,
-                host: LogOutcome::Completed,
-            };
-            assert_eq!(late.log_outcomes(), Some(both));
+            assert_eq!(late.log_outcomes(), Some(CLOSED_LOGS));
             assert_eq!(late.reader_drain(), None);
             assert_eq!(late.release_status(), RELEASED);
             assert_eq!(late.close_detail(), None);
@@ -3668,12 +3980,14 @@ mod tests {
                 (DurableOp::Scheduler, 4, false),
                 (DurableOp::Writer, 2, true),
             ] {
-                let run = Run::start_with(
+                let mut run = Run::start_with(
                     "late-drain",
                     WriterHook::default(),
                     grax_storage::FaultPlan::new(),
                     reader_drain(WAIT),
                 );
+                // Holds the late close just before it closes the log, however long it takes to get there.
+                let logs = run.hold(DurableOp::LateLogs, false);
                 let runtime = runtime();
                 let hold = run.service.hold_reads_until_dropped();
                 let _context = runtime.enter();
@@ -3690,13 +4004,11 @@ mod tests {
 
                 let started = Instant::now();
                 let status = late_close(&run.service);
-                if !waited {
-                    while !matches!(
-                        run.events.recv_timeout(BOUND).expect("the late drain"),
-                        TestEvent::ReaderDrainBounded(limit) if limit == WAIT
-                    ) {}
-                    assert!(!run.log_closed.load(Ordering::SeqCst), "log closed first");
-                }
+                logs.wait_until_arrived();
+                let drained = drain_waits(&run.events);
+                assert_eq!(drained, usize::from(!waited), "the drain comes first");
+                assert_eq!(run.log_closed(), Some(false), "log closed first");
+                logs.open();
                 let late = ran(status.recv_timeout(BOUND).expect("the late close returns"));
 
                 assert_eq!(drain_waits(&run.events), 0, "a second drain");
@@ -3799,7 +4111,7 @@ mod tests {
             assert_eq!(late.release_status(), RELEASED);
             assert_eq!(late.close_detail(), None);
             assert_eq!(returned(&run.service), LateCloseStatus::Ran(late));
-            assert!(!run.log_closed.load(Ordering::SeqCst), "run again");
+            assert_eq!(run.log_closed(), Some(false), "run again");
             run.assert_closed_late();
 
             let run = Run::new("late-release-unwind");
@@ -3957,5 +4269,261 @@ mod tests {
             assert_eq!(run.report(), report, "the report is as published");
             run.assert_closed_late();
         });
+    }
+
+    // ---- the operator documents, from what a hosted service gave ------------------------------
+
+    use crate::{backup_document, compaction_document};
+    use grax_wire::{
+        decode_backup_report, decode_compaction_report, decode_operation_refusal, to_json,
+        WireBusyAges, WireCompactionEnd, WireCompactionReport, WireCompactionWork, WireErrorCode,
+        WireFigure, WireFilesChanged, WireObservedAge, WireOperationRefusal,
+    };
+
+    /// The document of `refused`, which says nothing but what the refusal holds.
+    fn refusal_of<'a, E>(refused: &'a E) -> WireOperationRefusal
+    where
+        WireOperationRefusal: From<&'a E>,
+    {
+        let refusal = WireOperationRefusal::from(refused);
+        let text = to_json(&refusal).expect("encodes");
+        assert_eq!(decode_operation_refusal(text.as_bytes()), Ok(refusal));
+        refusal
+    }
+
+    /// The document of `report`, checked against the report it was made from.
+    fn compaction_of(report: &MaintenanceReport) -> WireCompactionReport {
+        let document = compaction_document(report);
+        let text = to_json(&document).expect("encodes");
+        assert_eq!(decode_compaction_report(text.as_bytes()), Ok(document));
+        assert_eq!(u128::from(document.waited_ms), report.waited.as_millis());
+        assert_eq!(
+            u128::from(document.duration_ms),
+            report.duration.as_millis()
+        );
+        for (sent, read) in [
+            (document.reclaimable_figure, &report.reclaimable_estimate),
+            (document.pending_figure, &report.pending_compaction),
+            (document.headroom_figure, &report.disk_headroom),
+        ] {
+            let read = match read {
+                Ok(grax_storage::MeasurementAvailability::Available(bytes)) => {
+                    WireFigure::Available { bytes: *bytes }
+                }
+                Ok(grax_storage::MeasurementAvailability::Unavailable) => WireFigure::Unavailable,
+                Err(_) => WireFigure::Failed,
+            };
+            assert_eq!(sent, read);
+        }
+        document
+    }
+
+    #[test]
+    fn a_completed_compaction_is_sent_as_it_ended() {
+        bounded(|| {
+            let run = Run::new("wire-compaction");
+            run.commit(&runtime());
+            let mut works = Vec::new();
+            for _ in 0..2 {
+                let report = runtime().block_on(run.service.compact()).expect("a report");
+                let MaintenanceEnd::Completed(outcome) = report.end else {
+                    panic!("{:?}", report.end);
+                };
+                let work = match outcome {
+                    grax::MaintenanceOutcome::WorkPerformed => WireCompactionWork::Performed,
+                    grax::MaintenanceOutcome::AlreadyAtFixedPoint => {
+                        WireCompactionWork::AlreadyCompact
+                    }
+                };
+                assert_eq!(
+                    compaction_of(&report).run_end,
+                    WireCompactionEnd::Completed { work }
+                );
+                works.push(work);
+            }
+            assert_eq!(works[1], WireCompactionWork::AlreadyCompact);
+        });
+    }
+
+    #[test]
+    fn a_stopped_compaction_is_sent_without_where_it_stopped() {
+        bounded(|| {
+            let run = Run::new("wire-stopped");
+            run.commit(&runtime());
+            let (pause, running) = held_compaction(&run);
+            let shutdown = shut_down(&run.service);
+            pause.release();
+            let report = runtime().block_on(running).expect("a report");
+            let MaintenanceEnd::Stopped { files_changed, .. } = report.end else {
+                panic!("{:?}", report.end);
+            };
+            let files_changed = match files_changed {
+                Ok(true) => WireFilesChanged::Yes,
+                Ok(false) => WireFilesChanged::No,
+                Err(_) => WireFilesChanged::Unknown,
+            };
+            assert_eq!(
+                compaction_of(&report).run_end,
+                WireCompactionEnd::Stopped { files_changed }
+            );
+            assert_shut_down(shutdown, &[]);
+            let after = runtime()
+                .block_on(run.service.compact())
+                .expect_err("shutting down");
+            assert_eq!(refusal_of(&after), WireOperationRefusal::ShuttingDown);
+        });
+    }
+
+    #[test]
+    fn a_backup_and_its_refusals_are_sent_without_label_or_path() {
+        const LABEL: &str = "MARKERlabel";
+        bounded(|| {
+            let run = Run::new("wire-backup");
+            run.commit(&runtime());
+            let none = runtime()
+                .block_on(run.service.backup(LABEL))
+                .expect_err("no root");
+            assert_eq!(refusal_of(&none), WireOperationRefusal::NotConfigured);
+
+            let root = rooted(&run, "wire-MARKER");
+            let report = runtime()
+                .block_on(run.service.backup(LABEL))
+                .expect("a backup");
+            let document = backup_document(&report);
+            let text = to_json(&document).expect("encodes");
+            assert_eq!(decode_backup_report(text.as_bytes()), Ok(document));
+            assert!(!text.contains("MARKER"), "{text}");
+            assert_eq!(document.database_id, report.database_id);
+            assert_eq!(document.commit_seq, report.commit_seq);
+            assert_eq!(document.store_schema, report.schema);
+            assert_eq!(document.size_bytes, report.size_bytes);
+            assert_eq!(document.files_linked, report.cost.files_linked);
+            assert_eq!(document.files_copied, report.cost.files_copied);
+            assert_eq!(
+                document.new_table_file_observed,
+                report.cost.new_level0_file_observed
+            );
+            assert_eq!(
+                u128::from(document.elapsed_ms),
+                report.cost.elapsed.as_millis()
+            );
+            assert_eq!(
+                u128::from(document.lane_held_ms),
+                report.cost.lane_held.as_millis()
+            );
+            assert!(document.shares_files());
+
+            for (label, refusal) in [
+                (LABEL, WireOperationRefusal::DestinationExists),
+                ("MARKER/..", WireOperationRefusal::InvalidLabel),
+            ] {
+                let refused = runtime()
+                    .block_on(run.service.backup(label))
+                    .expect_err("refused");
+                assert_eq!(refusal_of(&refused), refusal);
+            }
+            std::fs::remove_dir_all(&root.0).expect("remove the root");
+            let lost = runtime()
+                .block_on(run.service.backup("b"))
+                .expect_err("no directory");
+            let BackupError::Failed(under) = &lost else {
+                panic!("{lost:?}");
+            };
+            let code = WireErrorCode::from(under.code());
+            assert_eq!(refusal_of(&lost), WireOperationRefusal::Failed { code });
+            let text = to_json(&refusal_of(&lost)).expect("encodes");
+            assert!(!text.contains("MARKER"), "{text}");
+        });
+    }
+
+    #[test]
+    fn every_other_refusal_is_sent_as_its_own_word() {
+        use WireOperationRefusal as Refusal;
+        let age = |ms| Observed::Present(Duration::from_millis(ms));
+        let ages = WireBusyAges {
+            writer_age: WireObservedAge::Present { age_ms: 7 },
+            oldest_read_age: WireObservedAge::NotExamined,
+        };
+        for (cause, refusal) in [
+            (MaintenanceCause::AlreadyRunning, Refusal::AlreadyRunning),
+            (
+                MaintenanceCause::SchedulerOutlivedBound,
+                Refusal::BusyScheduler(ages),
+            ),
+            (
+                MaintenanceCause::WriterOutlivedBound,
+                Refusal::BusyWriter(ages),
+            ),
+            (
+                MaintenanceCause::WriteQueueFull,
+                Refusal::WriteQueueFull(ages),
+            ),
+            (MaintenanceCause::ReadsOpen, Refusal::BusyReads(ages)),
+        ] {
+            let busy = grax::MaintenanceBusy {
+                cause,
+                writer_age: age(7),
+                oldest_read_age: Observed::NotExamined,
+            };
+            let refused = CompactionError::Refused(MaintenanceError::Busy(busy));
+            assert_eq!(refusal_of(&refused), refusal);
+        }
+        let reads_only = grax::MaintenanceBusy {
+            cause: MaintenanceCause::ReadsOpen,
+            writer_age: Observed::Absent,
+            oldest_read_age: age(9),
+        };
+        assert_eq!(
+            refusal_of(&CompactionError::Refused(MaintenanceError::Busy(
+                reads_only
+            ))),
+            Refusal::BusyReads(WireBusyAges {
+                writer_age: WireObservedAge::Absent,
+                oldest_read_age: WireObservedAge::Present { age_ms: 9 },
+            })
+        );
+        for (under, code) in [
+            (StorageError::NoSpace, WireErrorCode::IoError),
+            (
+                StorageError::Corrupt("MARKER".into()),
+                WireErrorCode::Corruption,
+            ),
+        ] {
+            let error = CompactionError::Refused(MaintenanceError::Storage(under));
+            let refusal = refusal_of(&error);
+            assert_eq!(refusal, Refusal::Failed { code }, "{error:?}");
+            let text = to_json(&refusal).expect("encodes");
+            assert!(!text.contains("MARKER"), "{text}");
+        }
+        let failed = Refusal::Failed {
+            code: WireErrorCode::InternalError,
+        };
+        for (error, refusal) in [
+            (CompactionError::AlreadyRunning, Refusal::AlreadyRunning),
+            (CompactionError::NotHosted, failed),
+            (CompactionError::NotStarted, failed),
+            (CompactionError::Panicked, failed),
+            (
+                CompactionError::Refused(MaintenanceError::Storage(StorageError::Cancelled)),
+                Refusal::Cancelled,
+            ),
+            (
+                CompactionError::Refused(MaintenanceError::Storage(StorageError::DeadlineExceeded)),
+                Refusal::LimitReached,
+            ),
+        ] {
+            assert_eq!(refusal_of(&error), refusal, "{error:?}");
+        }
+        for (error, refusal) in [
+            (BackupError::AlreadyRunning, Refusal::AlreadyRunning),
+            (BackupError::ShuttingDown, Refusal::ShuttingDown),
+            (BackupError::Cancelled, Refusal::Cancelled),
+            (BackupError::LimitReached, Refusal::LimitReached),
+            (BackupError::NotHosted, failed),
+            (BackupError::NotStarted, failed),
+            (BackupError::Panicked, failed),
+        ] {
+            assert_eq!(refusal_of(&error), refusal, "{error:?}");
+        }
     }
 }

@@ -1,0 +1,19 @@
+[package]
+name = "rocks-readback"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "Apache-2.0"
+publish = false
+description = "Reads back every row of a closed Grax RocksDB store."
+
+# A workspace of its own, so that the test features of the storage crate never join the build of
+# the measured programs.
+[workspace]
+
+[dependencies]
+grax-storage = { path = "../../crates/grax-storage", default-features = false, features = ["fault-injection"] }
+sha2 = "=0.10.9"
+
+[dev-dependencies]
+grax-core = { path = "../../crates/grax-core" }

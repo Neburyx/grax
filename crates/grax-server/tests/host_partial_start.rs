@@ -25,7 +25,7 @@ const REFUSED: (i32, &str) = (4, "service_refused");
 /// A selector, the exit it gives and the start of its `detail=`.
 type Selected = (&'static str, (i32, &'static str), &'static str);
 
-const REFUSALS: [Selected; 8] = [
+const REFUSALS: [Selected; 7] = [
     ("scheduler-fail", (3, "storage_refused"), "io "),
     ("facade-refused", REFUSED, "service error=Resource"),
     ("log-refused", REFUSED, "logging error=AlreadyInitialized"),
@@ -33,7 +33,6 @@ const REFUSALS: [Selected; 8] = [
     ("grpc-line", REFUSED, "logging error=BrokenPipe"),
     ("report-line", REFUSED, "logging error=BrokenPipe"),
     ("service-claimed", REFUSED, "service error=Core"),
-    ("service-capacity", REFUSED, "service error=Resource"),
 ];
 
 const PANICS: [Selected; 5] = [

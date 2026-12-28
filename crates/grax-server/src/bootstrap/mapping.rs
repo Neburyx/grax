@@ -8,6 +8,7 @@ impl BootstrapConfig {
         ServerConfig {
             default_query_deadline: self.default_query_deadline,
             max_query_deadline: self.max_query_deadline,
+            slow_client_timeout: self.slow_client_timeout,
             ..ServerConfig::default()
         }
     }

@@ -26,8 +26,9 @@ use crate::kv::{
     write::WriteSession,
 };
 use crate::{
-    prop_index::IndexState, tables, GraphStats, IndexReadProduct, RefCatalog, SegmentOutcome,
-    SnapshotRead, StorageError, StoreGraphStats, TopologyReadProduct, TraversalScanProduct,
+    prop_index::IndexState, tables, AdjShare, GraphStats, IndexReadProduct, RefCatalog,
+    SegmentOutcome, SnapshotRead, StorageError, StoreGraphStats, TopologyReadProduct,
+    TraversalScanProduct,
 };
 use crate::{Catalog, QueryReadProduct};
 
@@ -2030,7 +2031,7 @@ fn a_damaged_table_finishes_a_public_cursor_at_its_first_engine_error() {
             .collect();
         crate::kv::plant_rows_for_test(path, &rows);
         crate::kv::damage_nodes_tables_for_test(path);
-        Database::open_with_limits(path, WriteLimits::default())
+        Database::open_uncompacted_for_test(path, true)
     })
     .unwrap();
     let db = owned.handle();
@@ -2993,6 +2994,544 @@ fn the_integrity_check_fails_on_one_missing_or_extra_row_of_every_derived_family
             matches!(&checked, Err(StorageError::Corrupt(message)) if message.contains(said)),
             "case {number}, {family:?}: expected {said:?}, got {checked:?}"
         );
+        owned.close().unwrap();
+    }
+}
+
+/// Two properties of a node, and how many gets reached the engine for them.
+fn two_property_reads(view: &SnapshotRead, node: NodeId) -> u64 {
+    use rocksdb::perf::{set_perf_stats, PerfContext, PerfMetric, PerfStatsLevel};
+    set_perf_stats(PerfStatsLevel::EnableCount);
+    let mut context = PerfContext::default();
+    context.reset();
+    for key in [1, 2] {
+        QueryReadProduct::node_property(view, node, grax_core::PropKeyId(key))
+            .unwrap()
+            .unwrap();
+    }
+    context.metric(PerfMetric::GetFromMemtableCount)
+}
+
+#[test]
+fn a_record_up_to_the_limit_is_read_from_the_engine_once() {
+    let owned = owned_db("record-slots", WriteLimits::default());
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    let node_of = |length: usize| {
+        let text = Value::Str("x".repeat(length));
+        db.create_node(vec![], PropMap::from([(grax_core::PropKeyId(1), text)]))
+            .unwrap()
+    };
+    let (kept, long) = (node_of(2_000), node_of(2_048));
+    let view = db.snapshot_read().unwrap();
+    assert_eq!(two_property_reads(&view, kept), 1);
+    assert_eq!(view.records_held_for_test(), 1);
+    assert_eq!(two_property_reads(&view, long), 2);
+    assert_eq!(view.records_held_for_test(), 1);
+
+    // A held record answers no more than the engine would.
+    db.force_read_failures_for_test(true);
+    let read = QueryReadProduct::node_property(&view, kept, grax_core::PropKeyId(1));
+    assert!(matches!(read, Err(StorageError::Io(_))), "{read:?}");
+    assert!(QueryReadProduct::node(&view, kept, db.database_id()).is_err());
+}
+
+#[test]
+fn a_label_test_keeps_the_record_for_the_property_read_after_it() {
+    let owned = owned_db("label-slots", WriteLimits::default());
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    let (label, other) = (grax_core::LabelId(1), grax_core::LabelId(2));
+    let key = grax_core::PropKeyId(1);
+    let props = PropMap::from([(key, Value::Int(7))]);
+    let node = db.create_node(vec![label], props.clone()).unwrap();
+    let view = db.snapshot_read().unwrap();
+    let before = view.node_reads_for_test();
+    let has = |id, label| QueryReadProduct::node_has_label(&view, id, label).unwrap();
+    assert_eq!(has(node, label), Some(true));
+    assert_eq!(has(node, other), Some(false));
+    let found = QueryReadProduct::node_property(&view, node, key).unwrap();
+    assert!(matches!(found, Some(Some(Value::Int(7)))), "{found:?}");
+    assert_eq!(view.node_reads_for_test() - before, 1);
+    assert_eq!(has(NodeId(node.0 + 1), label), None);
+
+    // A write reads its own pending node.
+    let writing = db.begin_write().unwrap();
+    let pending = writing.create_node(vec![label], props).unwrap();
+    let read = writing.local_read();
+    let pending = QueryReadProduct::node_has_label(&read, pending, label);
+    assert_eq!(pending.unwrap(), Some(true));
+
+    // A held record answers no more than the engine would.
+    db.force_read_failures_for_test(true);
+    let read = QueryReadProduct::node_has_label(&view, node, label);
+    assert!(matches!(read, Err(StorageError::Io(_))), "{read:?}");
+}
+
+#[test]
+fn a_write_answers_a_label_test_from_what_it_has_changed() {
+    let owned = owned_db("label-pending", WriteLimits::default());
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    let label = grax_core::LabelId(1);
+    let relabelled = db.create_node(vec![label], PropMap::new()).unwrap();
+    let deleted = db.create_node(vec![label], PropMap::new()).unwrap();
+    let writing = db.begin_write().unwrap();
+    let has = |node| {
+        let read = writing.local_read();
+        QueryReadProduct::node_has_label(&read, node, label).unwrap()
+    };
+    assert_eq!((has(relabelled), has(deleted)), (Some(true), Some(true)));
+    writing.remove_label(relabelled, label).unwrap();
+    writing.delete_node(deleted).unwrap();
+    assert_eq!((has(relabelled), has(deleted)), (Some(false), None));
+}
+
+type Rows = Vec<(u64, u64, u32)>;
+
+/// The outgoing rows of `node` through the iterator `share` holds.
+fn shared_rows(view: &SnapshotRead, share: &mut AdjShare, node: NodeId, ty: Option<u32>) -> Rows {
+    view.shared_cursor(share, true, node.0, ty, None)
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// The same through an iterator of its own.
+fn own_rows(view: &SnapshotRead, node: NodeId, ty: Option<u32>) -> Rows {
+    let cursor = view.out_cursor(node.0, ty, None).unwrap();
+    cursor.collect::<Result<_, _>>().unwrap()
+}
+
+/// How often `read` sought, and how many removed records it passed over.
+fn moves(read: impl FnOnce()) -> (u64, u64) {
+    use rocksdb::perf::{set_perf_stats, PerfContext, PerfMetric, PerfStatsLevel};
+    set_perf_stats(PerfStatsLevel::EnableCount);
+    let mut context = PerfContext::default();
+    context.reset();
+    read();
+    (
+        context.metric(PerfMetric::SeekOnMemtableCount),
+        context.metric(PerfMetric::InternalDeleteSkippedCount),
+    )
+}
+
+/// Nodes with the given numbers of outgoing relationships, their types alternating.
+fn sources(db: &Database, degrees: &[usize]) -> Vec<(NodeId, Vec<EdgeId>)> {
+    let writing = db.begin_write().unwrap();
+    let to = writing.create_node(vec![], PropMap::new()).unwrap();
+    let made = degrees
+        .iter()
+        .map(|degree| {
+            let from = writing.create_node(vec![], PropMap::new()).unwrap();
+            let edges = (0..*degree).map(|i| {
+                let ty = RelTypeId(i as u32 % 2);
+                writing.create_edge(from, to, ty, PropMap::new()).unwrap()
+            });
+            (from, edges.collect())
+        })
+        .collect();
+    writing.commit().unwrap();
+    made
+}
+
+#[test]
+fn sources_share_one_iterator_in_any_order_and_get_their_own_rows() {
+    let owned = owned_db("shared-adjacency", WriteLimits::default());
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    let degrees: Vec<usize> = (0..40).map(|i| i % 4).collect();
+    let nodes: Vec<NodeId> = sources(db, &degrees).iter().map(|s| s.0).collect();
+    let view = db.snapshot_read().unwrap();
+    let absent = NodeId(nodes[39].0 + 9);
+    let ascending = || nodes.iter().copied();
+    for ty in [None, Some(0), Some(1)] {
+        let mut share = AdjShare::default();
+        let order = ascending()
+            .chain([absent, absent])
+            .chain(ascending().rev())
+            .chain(ascending().flat_map(|node| [node, node]))
+            .chain(ascending().step_by(7));
+        for node in order {
+            let found = shared_rows(&view, &mut share, node, ty);
+            assert_eq!(found, own_rows(&view, node, ty), "{node} {ty:?}");
+        }
+    }
+
+    // One seek at the start of the shared iterator and one for the first source's own.
+    let mut share = AdjShare::default();
+    let shared = moves(|| {
+        for node in ascending() {
+            shared_rows(&view, &mut share, node, None);
+        }
+    });
+    let own = moves(|| {
+        for node in ascending() {
+            own_rows(&view, node, None);
+        }
+    });
+    assert_eq!(own.0, 40);
+    assert!(shared.0 <= 3, "{shared:?}");
+}
+
+#[test]
+fn removed_relationships_neither_end_a_source_early_nor_cost_more_than_a_bounded_walk() {
+    let owned = owned_db("shared-removed", WriteLimits::default());
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    // A source, a long range to remove, one more source; then two sources to remove from.
+    let made = sources(db, &[4, 4, 1000, 4, 600, 600]);
+    let writing = db.begin_write().unwrap();
+    let removed = made[2].1.iter();
+    // Edge ids ascend within a type, so these are runs of keys: the first 200 and a middle 200.
+    let by_key = |of: usize| {
+        let mut edges = made[of].1.clone();
+        edges.sort_by_key(|edge| {
+            (
+                made[of].1.iter().position(|e| e == edge).unwrap() % 2,
+                edge.0,
+            )
+        });
+        edges
+    };
+    let (front, middle) = (by_key(4), by_key(5));
+    for edge in removed.chain(&front[..200]).chain(&middle[200..400]) {
+        writing.delete_edge(*edge).unwrap();
+    }
+    writing.commit().unwrap();
+    let view = db.snapshot_read().unwrap();
+    let node = |of: usize| made[of].0;
+
+    // Between two sources: the first's end is found through a bounded iterator.
+    let mut share = AdjShare::default();
+    shared_rows(&view, &mut share, node(0), None);
+    let mut found = Vec::new();
+    let shared = moves(|| {
+        for of in [1, 3] {
+            found.push(shared_rows(&view, &mut share, node(of), None));
+        }
+    });
+    let own = moves(|| {
+        for of in [1, 3] {
+            own_rows(&view, node(of), None);
+        }
+    });
+    assert_eq!(
+        found,
+        [
+            own_rows(&view, node(1), None),
+            own_rows(&view, node(3), None)
+        ]
+    );
+    assert!(shared.1 > 0, "{shared:?}");
+    assert!(shared.1 <= own.1 + 129, "{shared:?} {own:?}");
+
+    // Inside a source's rows, before its first and between two.
+    for of in [4, 5] {
+        let mut share = AdjShare::default();
+        shared_rows(&view, &mut share, node(0), None);
+        let mut found = Vec::new();
+        let skipped = moves(|| found = shared_rows(&view, &mut share, node(of), None));
+        assert_eq!(found.len(), 400, "source {of}");
+        assert_eq!(found, own_rows(&view, node(of), None), "source {of}");
+        assert!(skipped.1 > 128, "it gave up: {skipped:?}");
+    }
+}
+
+#[test]
+fn a_shared_iterator_reports_a_failed_read_and_is_let_go_with_its_share() {
+    let owned = owned_db("shared-release", WriteLimits::default());
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    let made = sources(db, &[2, 2]);
+    let governor = MemoryGovernor::new(1 << 20);
+    let held = || governor.in_use_by(MemoryOwner::Query);
+    let view = db.snapshot_read().unwrap();
+    let mut share = AdjShare::default();
+    let mut open = |node: NodeId| {
+        view.shared_cursor(&mut share, true, node.0, None, Some(&governor))
+            .unwrap()
+    };
+    open(made[0].0).for_each(drop);
+
+    let mut failing = open(made[1].0);
+    assert!(matches!(failing.next(), Some(Ok(_))));
+    db.force_read_failures_for_test(true);
+    let next = failing.next();
+    assert!(matches!(next, Some(Err(StorageError::Io(_)))), "{next:?}");
+    assert!(failing.next().is_none());
+    db.force_read_failures_for_test(false);
+    drop(failing);
+
+    // Left early, then kept by the share alone.
+    assert!(open(made[1].0).next().is_some());
+    drop(view);
+    assert_eq!(db.lease_observation_for_test().live_leases, 1);
+    assert!(held() > 0);
+    drop(share);
+    assert_eq!(db.lease_observation_for_test().live_leases, 0);
+    assert_eq!(held(), 0);
+}
+
+#[test]
+fn a_share_used_for_both_directions_gives_each_its_own_rows() {
+    let owned = owned_db("shared-directions", WriteLimits::default());
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    let writing = db.begin_write().unwrap();
+    let [seven, eight, nine] = [(); 3].map(|()| {
+        let props = PropMap::new();
+        writing.create_node(vec![], props).unwrap()
+    });
+    let ty = RelTypeId(0);
+    let out = writing
+        .create_edge(seven, eight, ty, PropMap::new())
+        .unwrap();
+    let inc = writing
+        .create_edge(nine, seven, ty, PropMap::new())
+        .unwrap();
+    writing.commit().unwrap();
+    let view = db.snapshot_read().unwrap();
+    let mut share = AdjShare::default();
+    let mut rows = |outgoing| -> Rows {
+        let cursor = view.shared_cursor(&mut share, outgoing, seven.0, None, None);
+        cursor.unwrap().collect::<Result<_, _>>().unwrap()
+    };
+    let (out, inc) = ([(out.0, eight.0, ty.0)], [(inc.0, nine.0, ty.0)]);
+    for outgoing in [true, true, false, false, true, false] {
+        assert_eq!(rows(outgoing), if outgoing { out } else { inc });
+    }
+}
+
+#[test]
+fn a_source_left_part_read_or_at_the_end_of_the_family_is_read_again_in_full() {
+    let owned = owned_db("shared-again", WriteLimits::default());
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    // The last node: its rows are the last of the family.
+    let (node, edges) = sources(db, &[0, 3]).pop().unwrap();
+    let view = db.snapshot_read().unwrap();
+    // Types alternate, so by key: edges 0 and 2 of type 0, then edge 1 of type 1.
+    let all = [edges[0], edges[2], edges[1]].map(|edge| edge.0);
+    let typed = |ty| own_rows(&view, node, Some(ty));
+    for read in 0..=4 {
+        let mut share = AdjShare::default();
+        // The first source reads through its own iterator: warm the share.
+        shared_rows(&view, &mut share, node, None);
+        for ty in [None, Some(0), Some(1)] {
+            // Dropped before a row, on each row, and after it ran off the family's end.
+            let mut left = view
+                .shared_cursor(&mut share, true, node.0, None, None)
+                .unwrap();
+            for _ in 0..read {
+                left.next();
+            }
+            drop(left);
+            if let Some(ty) = ty {
+                let found = shared_rows(&view, &mut share, node, Some(ty));
+                assert_eq!(found, typed(ty), "after {read} rows, type {ty}");
+            }
+            let found = shared_rows(&view, &mut share, node, None);
+            let found: Vec<u64> = found.iter().map(|row| row.0).collect();
+            assert_eq!(found, all, "after {read} rows, then {ty:?}");
+        }
+    }
+}
+
+#[test]
+fn a_kept_iterator_counts_among_the_open_snapshots() {
+    let limits = WriteLimits {
+        max_open_read_txns: 1,
+        ..WriteLimits::default()
+    };
+    let owned = owned_db("shared-counted", limits);
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    let made = sources(db, &[2, 2]);
+    let view = db.snapshot_read().unwrap();
+    let mut share = AdjShare::default();
+    for (node, _) in &made {
+        shared_rows(&view, &mut share, *node, None);
+    }
+    drop(view);
+    let refused = db.snapshot_read().err();
+    assert!(refused.is_some(), "the kept iterator holds the one place");
+    drop(share);
+    assert!(db.snapshot_read().is_ok());
+}
+
+#[test]
+fn ascending_node_reads_go_through_one_iterator_which_is_let_go() {
+    use rocksdb::perf::{set_perf_stats, PerfContext, PerfMetric, PerfStatsLevel};
+    let owned = owned_db("ascending-reads", WriteLimits::default());
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    let key = grax_core::PropKeyId(1);
+    let ids: Vec<NodeId> = (0..400)
+        .map(|i| {
+            db.create_node(vec![], PropMap::from([(key, Value::Int(i))]))
+                .unwrap()
+        })
+        .collect();
+    let deleted = |i: usize| i % 7 == 3;
+    for i in (0..400).filter(|i| deleted(*i)) {
+        db.delete_node(ids[i]).unwrap();
+    }
+    let view = db.snapshot_read().unwrap();
+    // Committed after the view was taken: its iterator must see none of it.
+    let writing = db.begin_write().unwrap();
+    for i in (0..400).filter(|i| !deleted(*i) && i % 5 == 0) {
+        writing.set_node_prop(ids[i], key, Value::Int(-1)).unwrap();
+    }
+    for i in (0..400).filter(|i| !deleted(*i) && i % 5 == 1) {
+        writing.delete_node(ids[i]).unwrap();
+    }
+    writing.commit().unwrap();
+    let read = |i: usize| {
+        let found = QueryReadProduct::node_property(&view, ids[i], key).unwrap();
+        let expected = (!deleted(i)).then_some(Some(i as i64));
+        let found = found.map(|value| match value {
+            Some(Value::Int(v)) => Some(v),
+            _ => None,
+        });
+        assert_eq!(found, expected, "node {i}");
+    };
+    let open = || view.record_iterator_open_for_test();
+
+    set_perf_stats(PerfStatsLevel::EnableCount);
+    let mut context = PerfContext::default();
+    context.reset();
+    read(0);
+    read(1);
+    assert!(!open());
+    (2..300).for_each(read);
+    assert!(open());
+    let gets = context.metric(PerfMetric::GetFromMemtableCount);
+    assert!(gets <= 3, "gets: {gets}");
+
+    // A held iterator answers no more than the engine would.
+    db.force_read_failures_for_test(true);
+    let failed = QueryReadProduct::node_property(&view, ids[301], key);
+    assert!(matches!(failed, Err(StorageError::Io(_))), "{failed:?}");
+    db.force_read_failures_for_test(false);
+
+    read(5);
+    assert!(!open(), "an earlier node ends the run");
+    (6..100).for_each(read);
+    assert!(open());
+    QueryReadProduct::scan_ended(&view);
+    assert!(!open(), "so does the end of the scan");
+
+    // Nodes far apart: seeking stops paying, and it is some time before the next attempt.
+    let before = db.iterators_opened_for_test();
+    (100..340).step_by(10).for_each(read);
+    assert!(!open());
+    assert_eq!(db.iterators_opened_for_test(), before + 1);
+    QueryReadProduct::forget_records(&view);
+    assert!(!open());
+
+    // A record too long to keep, asked for twice before the scan moves on.
+    let text = |i: usize| format!("{i}{}", "x".repeat(3000));
+    let long: Vec<NodeId> = (0..10)
+        .map(|i| {
+            let props = PropMap::from([(key, Value::Str(text(i)))]);
+            db.create_node(vec![], props).unwrap()
+        })
+        .collect();
+    let view = db.snapshot_read().unwrap();
+    context.reset();
+    for (i, id) in long.iter().enumerate().flat_map(|pair| [pair; 2]) {
+        let found = QueryReadProduct::node_property(&view, *id, key).unwrap();
+        assert!(
+            matches!(&found, Some(Some(Value::Str(s))) if *s == text(i)),
+            "node {i}"
+        );
+    }
+    assert!(view.record_iterator_open_for_test());
+    let gets = context.metric(PerfMetric::GetFromMemtableCount);
+    assert!(gets <= 6, "gets: {gets}");
+}
+
+/// Records 1 to 300 in one table file, their contents too mixed to shrink, with one byte of its
+/// middle damaged. With `overwritten` every record is written again afterwards: a point read is
+/// then answered by the newer copy, and only an iterator, which merges both, meets the damage.
+fn damaged_middle(path: &std::path::Path, overwritten: bool) {
+    drop(Database::create_with_limits(path, WriteLimits::default()).unwrap());
+    let mut state = 1u64;
+    let mut letter = move || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        char::from(b'!' + (state >> 57) as u8 % 90)
+    };
+    let rows: Vec<Row> = (1..=300u64)
+        .map(|id| {
+            let text = Value::Str((0..1000).map(|_| letter()).collect());
+            let record = crate::record::NodeRecord {
+                labels: vec![],
+                props: PropMap::from([(PropKeyId(1), text)]),
+            };
+            let value = crate::record::encode(&record).unwrap();
+            (CfId::Nodes, id.to_be_bytes().to_vec(), value)
+        })
+        .collect();
+    crate::kv::plant_rows_for_test(path, &rows);
+    crate::kv::damage_nodes_tables_at_for_test(path, 150_000);
+    if overwritten {
+        crate::kv::plant_rows_for_test(path, &rows);
+    }
+}
+
+#[test]
+fn an_engine_error_under_the_iterator_is_the_reads_result_and_is_latched() {
+    let open = |overwritten| {
+        let target = TemporaryDatabaseTarget::reserve("iterator-error").unwrap();
+        OwnedTemporaryDatabase::create(&TemporaryCleanupAuthority::new(target), |path| {
+            damaged_middle(path, overwritten);
+            Database::open_uncompacted_for_test(path, true)
+        })
+        .unwrap()
+    };
+    let read = |view: &SnapshotRead, id: u64| {
+        QueryReadProduct::node_property(view, NodeId(id), PropKeyId(1)).map(drop)
+    };
+    // The last record before the damaged block.
+    let owned = open(false);
+    let view = owned.handle().snapshot_read().unwrap();
+    let damaged = (1..=300).find(|id| read(&view, *id).is_err()).unwrap();
+    let last_good = damaged - 1;
+    drop(view);
+    owned.close().unwrap();
+
+    let approaches: [(&str, Vec<u64>, u64); 3] = [
+        ("opening", vec![last_good - 1, last_good], last_good + 3),
+        ("step", (last_good - 3..=last_good).collect(), last_good + 1),
+        (
+            "seek",
+            (last_good - 103..=last_good - 100).collect(),
+            last_good + 3,
+        ),
+    ];
+    for (name, before, beyond) in approaches {
+        let owned = open(true);
+        let db = owned.handle();
+        let view = db.snapshot_read().unwrap();
+        for id in before {
+            read(&view, id).expect(name);
+        }
+        db.create_node(vec![], PropMap::new()).expect(name);
+        let failed = read(&view, beyond);
+        assert!(
+            matches!(failed, Err(StorageError::Corrupt(_))),
+            "{name}: {failed:?}"
+        );
+        assert!(!view.record_iterator_open_for_test(), "{name}");
+        let refused = db.create_node(vec![], PropMap::new());
+        assert!(
+            matches!(refused, Err(StorageError::WriteRefused { .. })),
+            "{name}: {refused:?}"
+        );
+        drop(view);
         owned.close().unwrap();
     }
 }

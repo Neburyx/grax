@@ -51,6 +51,7 @@ mod scan;
 mod setprop;
 mod shortestpath;
 mod sort;
+mod stored;
 #[cfg(test)]
 mod test_ops;
 mod timed;
@@ -76,12 +77,13 @@ pub use pipe::{Filter, Limit, Predicate, Project, ProjectFn, ScopeMark, Skip};
 pub use preflight::{hydrate_reserved_rows_product, preflight_rows_extra_bytes_product};
 pub use profile::{CollectProfile, NoProfile, ProfileSink};
 pub use remove::{Remove, RemoveItemSpec};
-pub use scan::{AllNodesScan, LabelScan, NodesByIds};
+pub use scan::{AllNodesScan, IndexSeek, LabelScan, NodesByIds, SeekCandidates, SeekOpenFn};
 pub use setprop::{SetItemSpec, SetProp};
 pub use shortestpath::ShortestPath;
 pub use sort::{Sort, SortColumn};
+pub use stored::{StoredCount, TotalFn};
 pub use timed::Timed;
-pub use unwind::{ApplyUnwind, UnwindSource};
+pub use unwind::{ApplyUnwind, ItemFn, UnwindExpr, UnwindSource};
 pub use varlen::{VarLengthExpand, VarTarget};
 pub use writefirst::{AfterWrites, WriteClause};
 

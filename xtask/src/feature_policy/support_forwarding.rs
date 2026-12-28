@@ -1,13 +1,13 @@
 //! Confinement of the test-only features along the packages that reach `grax-storage`: the consumers
-//! (`grax-testkit`, `grax-index`, `grax-topology`, `grax-traverse`, `grax-query`, `grax`, `grax-cli`,
-//! `grax-server` and the benchmark harness), and `grax-storage`'s own dev edges.
+//! (`grax-testkit`, `grax-index`, `grax-topology`, `grax-traverse`, `grax-query`, `grax-import`,
+//! `grax`, `grax-cli`, `grax-server` and the benchmark harness), and `grax-storage`'s own dev edges.
 //!
-//! A test-only feature (`fault-injection`, `control-test`, `host-selectors`,
-//! `occupier-hold`) is requested only by a
-//! pinned dependency edge, and no feature table turns one on. Both are read from the declarations in
-//! `cargo metadata`, so an unreviewed edge, a feature request on an edge, or a `default` that enables
-//! a test feature is visible there. The support crates' own builds are also read from the resolved
-//! graph in `cargo tree`: what `grax-storage` actually resolves in them.
+//! A test-only feature (`fault-injection`, `control-test`, `host-selectors`, `occupier-hold`,
+//! `edge-id-skip`) is requested only by a pinned dependency edge, and no feature table turns one on,
+//! except as [`FORWARDS`] pins. Both are read from the declarations in `cargo metadata`, so an
+//! unreviewed edge, a feature request on an edge, or a `default` that enables a test feature is
+//! visible there. The support crates' own builds are also read from the resolved graph in
+//! `cargo tree`: what `grax-storage` actually resolves in them.
 //!
 //! The edges are written as path dependencies with `default-features = false`, because a member's
 //! `default-features = false` on a `workspace = true` inherit is ignored.
@@ -20,7 +20,7 @@ use super::{
 };
 
 /// A package that reaches `grax-storage`, with the test-only features it declares. Each must forward
-/// nothing, and the package may declare no other feature.
+/// what [`FORWARDS`] pins for it and otherwise nothing, and the package may declare no other feature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Consumer {
     pub name: &'static str,
@@ -35,7 +35,7 @@ const fn consumer(name: &'static str) -> Consumer {
 }
 
 /// The packages that reach `grax-storage`.
-pub const CONSUMERS: [Consumer; 9] = [
+pub const CONSUMERS: [Consumer; 10] = [
     consumer("grax-testkit"),
     consumer("grax-index"),
     consumer("grax-topology"),
@@ -44,14 +44,23 @@ pub const CONSUMERS: [Consumer; 9] = [
         features: &["control-test"],
     },
     consumer("grax-query"),
+    consumer("grax-import"),
     consumer("grax"),
     consumer("grax-cli"),
     Consumer {
         name: "grax-server",
         features: &["host-selectors", "occupier-hold"],
     },
-    consumer("graxbench"),
+    Consumer {
+        name: "graxbench",
+        features: &["edge-id-skip"],
+    },
 ];
+
+/// The test-only features that turn one on: (package, its feature, the member). The harness's is off
+/// by default, like the storage feature it names, so that no ordinary build has either.
+pub const FORWARDS: [(&str, &str, &str); 1] =
+    [("graxbench", "edge-id-skip", "grax-storage/edge-id-skip")];
 
 /// Whether a dependency on `name` makes the dependent backend-aware: `grax-storage` and every
 /// consumer.
@@ -91,7 +100,7 @@ const fn with_features(
 /// its self-reference, which enables the test-only `fault-injection` feature), and each consumer's
 /// edges to `grax-storage` and to the other consumers. An edge that is not listed fails the rule, so
 /// a new one is a reviewed change.
-pub const EDGES: [Edge; 45] = [
+pub const EDGES: [Edge; 49] = [
     edge(STORAGE, "grax-testkit", DependencyKind::Dev),
     edge(STORAGE, "grax-index", DependencyKind::Dev),
     edge(STORAGE, "grax-topology", DependencyKind::Dev),
@@ -122,6 +131,14 @@ pub const EDGES: [Edge; 45] = [
         DependencyKind::Dev,
         &["control-test"],
     ),
+    edge("grax-import", "grax-query", DependencyKind::Normal),
+    edge("grax-import", STORAGE, DependencyKind::Normal),
+    with_features(
+        "grax-import",
+        STORAGE,
+        DependencyKind::Dev,
+        &["fault-injection"],
+    ),
     edge("grax", "grax-index", DependencyKind::Normal),
     edge("grax", "grax-query", DependencyKind::Normal),
     edge("grax", STORAGE, DependencyKind::Normal),
@@ -130,6 +147,7 @@ pub const EDGES: [Edge; 45] = [
     with_features("grax", STORAGE, DependencyKind::Dev, &["fault-injection"]),
     edge("grax", "grax-testkit", DependencyKind::Dev),
     edge("grax-cli", "grax", DependencyKind::Normal),
+    edge("grax-cli", "grax-import", DependencyKind::Normal),
     edge("grax-cli", "grax-query", DependencyKind::Normal),
     edge("grax-cli", STORAGE, DependencyKind::Normal),
     edge("grax-cli", "grax-testkit", DependencyKind::Dev),
@@ -270,13 +288,20 @@ fn expected_feature_table(consumer: &Consumer) -> BTreeMap<String, BTreeSet<Stri
     consumer
         .features
         .iter()
-        .map(|feature| ((*feature).to_owned(), BTreeSet::new()))
+        .map(|feature| {
+            let members = FORWARDS
+                .iter()
+                .filter(|(from, name, _)| *from == consumer.name && name == feature)
+                .map(|(_, _, member)| (*member).to_owned())
+                .collect();
+            ((*feature).to_owned(), members)
+        })
         .collect()
 }
 
-/// Each consumer declares exactly its named test-only features, each forwarding nothing. Every pinned
-/// edge is declared once, plainly, without defaults and with only the features it is allowed, and no
-/// other edge reaches a package that reaches `grax-storage`.
+/// Each consumer declares exactly its named test-only features, each forwarding what is pinned.
+/// Every pinned edge is declared once, plainly, without defaults and with only the features it is
+/// allowed, and no other edge reaches a package that reaches `grax-storage`.
 pub fn check_support_forwarding(evidence: &ManifestEvidence) -> Vec<Violation> {
     let mut violations = Vec::new();
     for consumer in &CONSUMERS {
@@ -476,8 +501,8 @@ mod tests {
     fn package(name: &str) -> Value {
         let mut features = json!({});
         if let Some(consumer) = CONSUMERS.iter().find(|consumer| consumer.name == name) {
-            for feature in consumer.features {
-                features[*feature] = json!([]);
+            for (feature, members) in expected_feature_table(consumer) {
+                features[feature] = json!(members);
             }
         }
         let dependencies: Vec<Value> = EDGES
@@ -638,7 +663,7 @@ mod tests {
     }
 
     #[test]
-    fn a_named_extra_must_exist_and_forward_nothing() {
+    fn a_named_extra_must_exist_and_forward_only_what_is_pinned() {
         for consumer in CONSUMERS
             .iter()
             .filter(|consumer| !consumer.features.is_empty())

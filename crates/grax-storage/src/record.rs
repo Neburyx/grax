@@ -2,10 +2,11 @@
 //! stored record (only `grax_core::Value`).
 
 use grax_core::{LabelId, NodeId, PropKeyId, RelTypeId, Value};
-use serde::de::{self, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
+use serde::de::{self, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::marker::PhantomData;
 use std::mem::size_of;
 
 /// A stored node: labels + inline properties.
@@ -32,6 +33,22 @@ pub fn encode<T: Serialize>(rec: &T) -> Result<Vec<u8>, super::StorageError> {
 /// Decode a postcard record.
 pub fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, super::StorageError> {
     postcard::from_bytes(bytes).map_err(|e| super::StorageError::Codec(e.to_string()))
+}
+
+/// The bytes of [`encode`], onto the end of `bytes`.
+pub fn encode_onto<T: Serialize>(rec: &T, bytes: Vec<u8>) -> Result<Vec<u8>, super::StorageError> {
+    postcard::to_extend(rec, bytes).map_err(|e| super::StorageError::Codec(e.to_string()))
+}
+
+/// [`decode`] of bytes that hold one record and nothing after it.
+pub fn decode_whole<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, super::StorageError> {
+    match postcard::take_from_bytes(bytes) {
+        Ok((record, [])) => Ok(record),
+        Ok(_) => Err(super::StorageError::Codec(
+            "bytes after a record".to_owned(),
+        )),
+        Err(e) => Err(super::StorageError::Codec(e.to_string())),
+    }
 }
 
 // --------------------------------------------------------------------------------------------
@@ -83,6 +100,56 @@ pub fn edge_record_extra_bytes(bytes: &[u8]) -> Result<usize, super::StorageErro
     let probe: EdgeExtra =
         postcard::from_bytes(bytes).map_err(|e| super::StorageError::Codec(e.to_string()))?;
     probe.0.finish()
+}
+
+/// What a record's property map says of itself, for a check of stored records that builds none.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PropFacts {
+    /// Every map's keys ascend, so none is repeated.
+    pub(crate) ordered: bool,
+    /// A property, not an element of one, is null.
+    pub(crate) null: bool,
+    pub(crate) max_key: Option<PropKeyId>,
+}
+
+/// Reads a node record as the size probe does, handing each of its labels to `label`.
+pub(crate) fn probe_node(
+    bytes: &[u8],
+    label: impl FnMut(LabelId),
+) -> Result<PropFacts, super::StorageError> {
+    walk_node(
+        &mut postcard::Deserializer::from_bytes(bytes),
+        label,
+        PhantomData::<PropsExtra>,
+    )
+    .map(|props| props.facts())
+    .map_err(|e| super::StorageError::Codec(e.to_string()))
+}
+
+/// An edge record's ends and type, read as the size probe does.
+pub(crate) fn probe_edge(
+    bytes: &[u8],
+) -> Result<(NodeId, NodeId, RelTypeId, PropFacts), super::StorageError> {
+    walk_edge(
+        &mut postcard::Deserializer::from_bytes(bytes),
+        PhantomData::<PropsExtra>,
+    )
+    .map(|(src, dst, ty, props)| (src, dst, ty, props.facts()))
+    .map_err(|e| super::StorageError::Codec(e.to_string()))
+}
+
+/// Hands `take` the properties of a node record that `wanted` names.
+pub(crate) fn node_record_picked(
+    bytes: &[u8],
+    wanted: impl Fn(PropKeyId) -> bool,
+    take: impl FnMut(PropKeyId, Value),
+) -> Result<(), super::StorageError> {
+    walk_node(
+        &mut postcard::Deserializer::from_bytes(bytes),
+        |_| {},
+        PickProps(wanted, take),
+    )
+    .map_err(|e| super::StorageError::Codec(e.to_string()))
 }
 
 /// A size-probe result: the accounted extra bytes a parsed subtree contributes, plus whether a
@@ -143,87 +210,176 @@ impl Probe {
     }
 }
 
+/// Reads a [`NodeRecord`]'s fields in wire order, handing each label to `label` and the property
+/// map to `props`. Every read of a record that builds none goes through here.
+fn walk_node<'de, D: Deserializer<'de>, P: DeserializeSeed<'de>>(
+    d: D,
+    label: impl FnMut(LabelId),
+    props: P,
+) -> Result<P::Value, D::Error> {
+    struct V<L, P>(L, P);
+    impl<'de, L: FnMut(LabelId), P: DeserializeSeed<'de>> Visitor<'de> for V<L, P> {
+        type Value = P::Value;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a NodeRecord (labels, props)")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<P::Value, A::Error> {
+            const WHAT: &str = "a NodeRecord (labels, props)";
+            seq.next_element_seed(LabelsSeed(&mut self.0))?
+                .ok_or_else(|| de::Error::invalid_length(0, &WHAT))?;
+            seq.next_element_seed(self.1)?
+                .ok_or_else(|| de::Error::invalid_length(1, &WHAT))
+        }
+    }
+    d.deserialize_struct("NodeRecord", &["labels", "props"], V(label, props))
+}
+
+/// As [`walk_node`], for an [`EdgeRecord`]: its ends, its type and what `props` makes of the map.
+fn walk_edge<'de, D: Deserializer<'de>, P: DeserializeSeed<'de>>(
+    d: D,
+    props: P,
+) -> Result<(NodeId, NodeId, RelTypeId, P::Value), D::Error> {
+    struct V<P>(P);
+    impl<'de, P: DeserializeSeed<'de>> Visitor<'de> for V<P> {
+        type Value = (NodeId, NodeId, RelTypeId, P::Value);
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an EdgeRecord (src, dst, ty, props)")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            const WHAT: &str = "an EdgeRecord (src, dst, ty, props)";
+            // The scalars are read with their real (Copy, non-allocating) types.
+            let src: NodeId = seq
+                .next_element()?
+                .ok_or_else(|| de::Error::invalid_length(0, &WHAT))?;
+            let dst: NodeId = seq
+                .next_element()?
+                .ok_or_else(|| de::Error::invalid_length(1, &WHAT))?;
+            let ty: RelTypeId = seq
+                .next_element()?
+                .ok_or_else(|| de::Error::invalid_length(2, &WHAT))?;
+            let props = seq
+                .next_element_seed(self.0)?
+                .ok_or_else(|| de::Error::invalid_length(3, &WHAT))?;
+            Ok((src, dst, ty, props))
+        }
+    }
+    d.deserialize_struct("EdgeRecord", &["src", "dst", "ty", "props"], V(props))
+}
+
+/// Hands on the properties the first function names and skips every other value without
+/// allocating. The whole map is read, so a damaged record fails as a full decode does, and a
+/// repeated key is handed on each time.
+struct PickProps<W, F>(W, F);
+
+impl<'de, W: Fn(PropKeyId) -> bool, F: FnMut(PropKeyId, Value)> DeserializeSeed<'de>
+    for PickProps<W, F>
+{
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        struct V<W, F>(W, F);
+        impl<'de, W: Fn(PropKeyId) -> bool, F: FnMut(PropKeyId, Value)> Visitor<'de> for V<W, F> {
+            type Value = ();
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a map of PropKeyId to Value")
+            }
+            fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
+                while let Some(key) = map.next_key::<PropKeyId>()? {
+                    if (self.0)(key) {
+                        (self.1)(key, map.next_value()?);
+                    } else {
+                        map.next_value::<ValueExtra>()?;
+                    }
+                }
+                Ok(())
+            }
+        }
+        d.deserialize_map(V(self.0, self.1))
+    }
+}
+
+/// Whether a postcard-encoded [`NodeRecord`] has `label`. The properties are walked and not
+/// built, so a damaged record fails as a full decode does.
+pub fn node_record_has_label(bytes: &[u8], label: LabelId) -> Result<bool, super::StorageError> {
+    let mut found = false;
+    walk_node(
+        &mut postcard::Deserializer::from_bytes(bytes),
+        |at| found |= at == label,
+        PickProps(|_| false, |_, _| {}),
+    )
+    .map_err(|e| super::StorageError::Codec(e.to_string()))?;
+    Ok(found)
+}
+
+/// One property of a postcard-encoded [`NodeRecord`], `None` when the node does not have it.
+pub fn node_record_property(
+    bytes: &[u8],
+    key: PropKeyId,
+) -> Result<Option<Value>, super::StorageError> {
+    // The last of a repeated key wins, as it does in the decoded `BTreeMap`.
+    let mut found = None;
+    node_record_picked(bytes, |at| at == key, |_, value| found = Some(value))?;
+    Ok(found)
+}
+
+/// One property of a postcard-encoded [`EdgeRecord`], `None` when it does not have it.
+pub fn edge_record_property(
+    bytes: &[u8],
+    key: PropKeyId,
+) -> Result<Option<Value>, super::StorageError> {
+    let mut found = None;
+    walk_edge(
+        &mut postcard::Deserializer::from_bytes(bytes),
+        PickProps(|at| at == key, |_, value| found = Some(value)),
+    )
+    .map_err(|e| super::StorageError::Codec(e.to_string()))?;
+    Ok(found)
+}
+
 /// Shadow of [`NodeRecord`]: `labels` slot cost + `props` recursive cost. Holds only the running
 /// [`Probe`] (accounted bytes + duplicate-key flag); no field payload is retained.
 struct NodeExtra(Probe);
 
 impl<'de> Deserialize<'de> for NodeExtra {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = NodeExtra;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a NodeRecord (labels, props)")
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<NodeExtra, A::Error> {
-                let labels: LabelsExtra = seq
-                    .next_element()?
-                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
-                let props: PropsExtra = seq
-                    .next_element()?
-                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
-                Ok(NodeExtra(Probe::leaf(labels.0).merge(props.0)))
-            }
-        }
-        d.deserialize_struct("NodeRecord", &["labels", "props"], V)
+        let mut labels = 0usize;
+        let count = |_| labels = labels.saturating_add(size_of::<LabelId>());
+        let props = walk_node(d, count, PhantomData::<PropsExtra>)?;
+        Ok(NodeExtra(Probe::leaf(labels).merge(props.0)))
     }
 }
 
-/// Shadow of [`EdgeRecord`]: consumes the inline `src`/`dst`/`ty` scalars (which carry no extra
-/// bytes) and keeps only the `props` recursive [`Probe`] (bytes + duplicate-key flag).
+/// Shadow of [`EdgeRecord`]: keeps only the `props` recursive [`Probe`]; the inline scalars carry
+/// no extra bytes.
 struct EdgeExtra(Probe);
 
 impl<'de> Deserialize<'de> for EdgeExtra {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = EdgeExtra;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("an EdgeRecord (src, dst, ty, props)")
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<EdgeExtra, A::Error> {
-                // Consume the inline scalar fields with their real (Copy, non-allocating) types so
-                // the byte stream stays aligned; their contents are irrelevant to sizing.
-                let _src: NodeId = seq
-                    .next_element()?
-                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
-                let _dst: NodeId = seq
-                    .next_element()?
-                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
-                let _ty: RelTypeId = seq
-                    .next_element()?
-                    .ok_or_else(|| de::Error::invalid_length(2, &self))?;
-                let props: PropsExtra = seq
-                    .next_element()?
-                    .ok_or_else(|| de::Error::invalid_length(3, &self))?;
-                Ok(EdgeExtra(props.0))
-            }
-        }
-        d.deserialize_struct("EdgeRecord", &["src", "dst", "ty", "props"], V)
+        Ok(EdgeExtra(walk_edge(d, PhantomData::<PropsExtra>)?.3 .0))
     }
 }
 
-/// Shadow of `Vec<LabelId>`: `labels.len() * size_of::<LabelId>()`. Each `LabelId` is consumed with
-/// its real type (a `Copy` u32 newtype — no allocation).
-struct LabelsExtra(usize);
+/// Reads a `Vec<LabelId>`, handing on each with its real type (a `Copy` u32 newtype).
+struct LabelsSeed<'a, F>(&'a mut F);
 
-impl<'de> Deserialize<'de> for LabelsExtra {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = LabelsExtra;
+impl<'de, F: FnMut(LabelId)> DeserializeSeed<'de> for LabelsSeed<'_, F> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        struct V<'a, F>(&'a mut F);
+        impl<'de, F: FnMut(LabelId)> Visitor<'de> for V<'_, F> {
+            type Value = ();
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("a sequence of LabelId")
             }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<LabelsExtra, A::Error> {
-                let mut count = 0usize;
-                while seq.next_element::<LabelId>()?.is_some() {
-                    count = count.saturating_add(1);
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while let Some(label) = seq.next_element::<LabelId>()? {
+                    (self.0)(label);
                 }
-                Ok(LabelsExtra(count.saturating_mul(size_of::<LabelId>())))
+                Ok(())
             }
         }
-        d.deserialize_seq(V)
+        d.deserialize_seq(V(self.0))
     }
 }
 
@@ -250,7 +406,17 @@ impl<'de> Deserialize<'de> for LabelsExtra {
 /// [`Probe`]'s flag — which [`node_record_extra_bytes`]/[`edge_record_extra_bytes`] turn into a
 /// descriptive codec error. The flag is used instead of an inline `de::Error::custom` because
 /// postcard discards custom deserialization messages.
-struct PropsExtra(Probe);
+struct PropsExtra(Probe, bool, Option<PropKeyId>);
+
+impl PropsExtra {
+    fn facts(&self) -> PropFacts {
+        PropFacts {
+            ordered: !self.0.dup,
+            null: self.1,
+            max_key: self.2,
+        }
+    }
+}
 
 impl<'de> Deserialize<'de> for PropsExtra {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -263,6 +429,7 @@ impl<'de> Deserialize<'de> for PropsExtra {
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<PropsExtra, A::Error> {
                 let mut probe = Probe::default();
                 let mut prev: Option<PropKeyId> = None;
+                let (mut null, mut max) = (false, None);
                 // The key is an interned id (a `Copy` u32 newtype), not a string, so it charges only
                 // its slot cost — no key length, unlike a string-keyed `Value::Map`.
                 while let Some(key) = map.next_key::<PropKeyId>()? {
@@ -278,8 +445,10 @@ impl<'de> Deserialize<'de> for PropsExtra {
                         probe = probe.mark_dup();
                     }
                     prev = Some(key);
+                    null |= val.1;
+                    max = max.max(Some(key));
                 }
-                Ok(PropsExtra(probe))
+                Ok(PropsExtra(probe, null, max))
             }
         }
         d.deserialize_map(V)
@@ -290,7 +459,7 @@ impl<'de> Deserialize<'de> for PropsExtra {
 /// [`Probe`] so a duplicate key in any nested `Value::Map` bubbles up. Scalars
 /// (`Null`/`Bool`/`Int`/`Float`) cost `0`; `Str`/`Bytes` cost their logical length; `List`/`Map`
 /// recurse.
-struct ValueExtra(Probe);
+struct ValueExtra(Probe, bool);
 
 /// Postcard variant discriminant captured from the enum's leading varint.
 struct VariantIdx(u32);
@@ -337,42 +506,42 @@ impl<'de> Deserialize<'de> for ValueExtra {
                     // Null: unit variant, no payload, no extra bytes.
                     0 => {
                         variant.unit_variant()?;
-                        Ok(ValueExtra(Probe::default()))
+                        Ok(ValueExtra(Probe::default(), true))
                     }
                     // Bool: 1 payload byte, no extra bytes.
                     1 => {
                         variant.newtype_variant::<ConsumeBool>()?;
-                        Ok(ValueExtra(Probe::default()))
+                        Ok(ValueExtra(Probe::default(), false))
                     }
                     // Int: zigzag varint payload, no extra bytes.
                     2 => {
                         variant.newtype_variant::<ConsumeI64>()?;
-                        Ok(ValueExtra(Probe::default()))
+                        Ok(ValueExtra(Probe::default(), false))
                     }
                     // Float: fixed 8-byte payload (NOT a varint), no extra bytes.
                     3 => {
                         variant.newtype_variant::<ConsumeF64>()?;
-                        Ok(ValueExtra(Probe::default()))
+                        Ok(ValueExtra(Probe::default(), false))
                     }
                     // Str: length-prefixed; extra = the logical byte length.
                     4 => {
                         let len: StrLen = variant.newtype_variant()?;
-                        Ok(ValueExtra(Probe::leaf(len.0)))
+                        Ok(ValueExtra(Probe::leaf(len.0), false))
                     }
                     // Bytes: length-prefixed; extra = the logical byte length.
                     5 => {
                         let len: BytesLen = variant.newtype_variant()?;
-                        Ok(ValueExtra(Probe::leaf(len.0)))
+                        Ok(ValueExtra(Probe::leaf(len.0), false))
                     }
                     // List: recurse.
                     6 => {
                         let inner: ListExtra = variant.newtype_variant()?;
-                        Ok(ValueExtra(inner.0))
+                        Ok(ValueExtra(inner.0, false))
                     }
                     // Map: recurse.
                     7 => {
                         let inner: ValueMapExtra = variant.newtype_variant()?;
-                        Ok(ValueExtra(inner.0))
+                        Ok(ValueExtra(inner.0, false))
                     }
                     other => Err(de::Error::custom(format!(
                         "unknown Value variant index {other}"
@@ -1109,5 +1278,101 @@ mod phase5_tests {
             err.to_string().contains("duplicate"),
             "out-of-order distinct-key error should still surface via the same codec message, got: {err}"
         );
+    }
+}
+
+#[cfg(test)]
+mod property_read_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn value() -> impl Strategy<Value = Value> {
+        let leaf = prop_oneof![
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::Bool),
+            any::<i64>().prop_map(Value::Int),
+            any::<f64>().prop_map(Value::Float),
+            ".{0,8}".prop_map(Value::Str),
+            prop::collection::vec(any::<u8>(), 0..8).prop_map(Value::Bytes),
+        ];
+        leaf.prop_recursive(3, 24, 4, |inner| {
+            prop_oneof![
+                prop::collection::vec(inner.clone(), 0..4).prop_map(Value::List),
+                prop::collection::btree_map(".{0,3}", inner, 0..4).prop_map(Value::Map),
+            ]
+        })
+    }
+
+    fn props() -> impl Strategy<Value = BTreeMap<PropKeyId, Value>> {
+        prop::collection::btree_map((0u32..8).prop_map(PropKeyId), value(), 0..6)
+    }
+
+    /// The skipping reads of `bytes` against the full decodes, values and errors alike. Compared
+    /// as text, so that a `NaN` equals itself.
+    fn agrees(bytes: &[u8]) {
+        for label in [0, 1, 7, 299].map(LabelId) {
+            let node = decode::<NodeRecord>(bytes).map(|r| r.labels.contains(&label));
+            let walked = node_record_has_label(bytes, label);
+            assert_eq!(format!("{walked:?}"), format!("{node:?}"), "{bytes:?}");
+        }
+        for key in (0..9).map(PropKeyId) {
+            let node = decode::<NodeRecord>(bytes).map(|mut r| r.props.remove(&key));
+            let picked = node_record_property(bytes, key);
+            assert_eq!(format!("{picked:?}"), format!("{node:?}"), "{bytes:?}");
+            let edge = decode::<EdgeRecord>(bytes).map(|mut r| r.props.remove(&key));
+            let picked = edge_record_property(bytes, key);
+            assert_eq!(format!("{picked:?}"), format!("{edge:?}"), "{bytes:?}");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn a_single_property_read_equals_the_full_decode(
+            labels in prop::collection::vec(
+                prop_oneof![0u32..8, Just(299u32)].prop_map(LabelId),
+                0..4,
+            ),
+            props in props(),
+            damage in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..4),
+            cut in any::<prop::sample::Index>(),
+        ) {
+            let node = encode(&NodeRecord { labels, props: props.clone() }).unwrap();
+            let edge = encode(&EdgeRecord {
+                src: NodeId(1),
+                dst: NodeId(u64::MAX),
+                ty: RelTypeId(3),
+                props,
+            })
+            .unwrap();
+            for bytes in [node, edge] {
+                agrees(&bytes);
+                agrees(&bytes[..cut.index(bytes.len())]);
+                let mut damaged = bytes;
+                for (at, byte) in &damage {
+                    let at = at.index(damaged.len());
+                    damaged[at] = *byte;
+                }
+                agrees(&damaged);
+            }
+        }
+    }
+
+    #[test]
+    fn a_label_test_fails_on_properties_that_are_cut_off() {
+        // Label 1; one property, a string of two bytes with one of them missing.
+        let bytes = [1, 1, 1, 2, 4, 2, b'a'];
+        assert!(node_record_has_label(&bytes, LabelId(1)).is_err());
+        agrees(&bytes);
+    }
+
+    #[test]
+    fn the_last_of_a_repeated_key_wins_as_in_the_decoded_map() {
+        // Labels: none. Two entries, both key 2: `Int(1)` then `Int(2)`.
+        let bytes = [0, 2, 2, 2, 2, 2, 2, 4];
+        assert!(matches!(
+            node_record_property(&bytes, PropKeyId(2)),
+            Ok(Some(Value::Int(2)))
+        ));
+        agrees(&bytes);
     }
 }

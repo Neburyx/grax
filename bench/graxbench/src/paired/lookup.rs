@@ -11,8 +11,9 @@ use grax_storage::Database;
 use serde::{Deserialize, Serialize};
 
 use super::{
+    latency,
     observe::WARM_UP_SEED,
-    second::{mix::mix, Stream},
+    second::{each_list, mix::mix, Stream, HELD},
     Outcome,
 };
 
@@ -25,8 +26,47 @@ const MAX_SAMPLE: u64 = 1_000_000;
 pub enum Observation {
     /// After the last write, with nothing between.
     PostBurst,
-    /// After `maintain`. That the engine is then quiet is not shown here.
+    /// After the engine was seen quiet, with no `maintain` since the last write.
+    NaturallyQuiescent,
+    /// After `maintain` and then after the engine was seen quiet.
     AfterCompaction,
+}
+
+/// What has been done to a store, as far as an observation asks. A run's phases are told to it in
+/// order, when its expectations are made and again when its record is checked.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Since {
+    burst: bool,
+    compacted: bool,
+    quiet: bool,
+}
+
+impl Since {
+    pub fn apply(&mut self, wrote: bool) {
+        self.burst = wrote;
+        if wrote {
+            (self.compacted, self.quiet) = (false, false);
+        }
+    }
+
+    pub fn maintain(&mut self) {
+        (self.burst, self.compacted, self.quiet) = (false, true, false);
+    }
+
+    pub fn quiesce(&mut self) {
+        (self.burst, self.quiet) = (false, true);
+    }
+
+    /// Whether the phases so far make `observation`. A lookup ends the burst.
+    pub fn lookup(&mut self, observation: Observation) -> bool {
+        let made = match observation {
+            Observation::PostBurst => self.burst,
+            Observation::NaturallyQuiescent => self.quiet && !self.compacted,
+            Observation::AfterCompaction => self.quiet && self.compacted,
+        };
+        self.burst = false;
+        made
+    }
 }
 
 /// What the lookups of one sample returned: how many edges, and a digest of each answer in turn.
@@ -81,19 +121,32 @@ fn distinct_nodes(seed: u64, count: u64, nodes: u64) -> u64 {
 
 /// What the sample must find in a store holding the first `edges` edges of `stream`.
 pub fn expected_answers(stream: &Stream, edges: u64, seed: u64, count: u64) -> Answers {
-    let sampled: BTreeSet<_> = sample_nodes(seed, count, stream.nodes()).collect();
-    let mut out: BTreeMap<u64, Vec<_>> = BTreeMap::new();
-    for edge in (0..edges).filter_map(|id| stream.edge(id)) {
-        if sampled.contains(&edge.src) {
-            out.entry(edge.src)
-                .or_default()
-                .push((edge.id, edge.relation, edge.dst));
+    answers_within(stream, edges, seed, count, HELD)
+}
+
+/// [`expected_answers`], with [`each_list`] holding at most `limit` entries.
+fn answers_within(stream: &Stream, edges: u64, seed: u64, count: u64, limit: u64) -> Answers {
+    let held = || (0..edges).filter_map(|id| stream.edge(id));
+    let mut leaving: BTreeMap<u64, u64> = sample_nodes(seed, count, stream.nodes())
+        .map(|node| (node, 0))
+        .collect();
+    for edge in held() {
+        if let Some(leaving) = leaving.get_mut(&edge.src) {
+            *leaving += 1;
         }
     }
     let mut found = Found::default();
-    for node in sample_nodes(seed, count, stream.nodes()) {
-        found.add(node, out.get(&node).map_or(&[], Vec::as_slice));
-    }
+    each_list(
+        sample_nodes(seed, count, stream.nodes()),
+        |node| leaving[&node],
+        held,
+        limit,
+        |node, out| {
+            found.add(node, out);
+            Ok(())
+        },
+    )
+    .expect("nothing is refused");
     Answers {
         found,
         distinct: distinct_nodes(seed, count, stream.nodes()),
@@ -119,13 +172,16 @@ pub fn read_sample(
     let mut latencies = Vec::with_capacity(if clock.is_some() { count as usize } else { 0 });
     let mut answers = Found::default();
     for node in sample_nodes(seed, count, nodes) {
-        let start = clock.as_mut().map(|clock| clock());
-        let found = database.out_neighbors(NodeId(node))?;
-        if let (Some(clock), Some(start)) = (clock.as_mut(), start) {
-            let taken = clock()
-                .checked_sub(start)
-                .ok_or("the clock went backwards")?;
-            latencies.push(taken);
+        let timer = clock
+            .as_mut()
+            .map(|clock| &mut **clock as &mut dyn FnMut() -> Duration);
+        let (found, span) = latency::timed(timer, || {
+            let found = database.out_neighbors(NodeId(node));
+            latency::note("looked up");
+            found
+        })?;
+        if let Some((start, end)) = span {
+            latencies.push(end.checked_sub(start).ok_or("the clock went backwards")?);
         }
         let mut out: Vec<_> = found
             .into_iter()
@@ -196,6 +252,11 @@ mod tests {
         let sampled: BTreeSet<_> = sample_nodes(7, 6, stream.nodes()).collect();
         assert_eq!(expected.distinct, sampled.len() as u64);
         assert!(by_hand.edges > 0);
+        // A block at a time, with repeats of a node in and across blocks.
+        for limit in [1, 9] {
+            let long = answers_within(&stream, 20, 7, 60, limit);
+            assert_eq!(long, expected_answers(&stream, 20, 7, 60));
+        }
         // Another prefix, another seed and another count each answer otherwise.
         assert_ne!(expected_answers(&stream, 30, 7, 6).found, by_hand);
         assert_ne!(expected_answers(&stream, 20, 8, 6).found, by_hand);

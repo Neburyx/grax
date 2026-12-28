@@ -15,7 +15,7 @@ use super::{cargo_stdout, check_pinned, Violation};
 const PACKAGE: &str = "graxbench";
 
 /// Every target the package has, as (kind, name).
-const TARGETS: [(&str, &str); 42] = [
+const TARGETS: [(&str, &str); 44] = [
     ("lib", "graxbench"),
     ("bin", "db-space"),
     ("bin", "gen-csv"),
@@ -36,6 +36,7 @@ const TARGETS: [(&str, &str); 42] = [
     ("bin", "paired-driver"),
     ("example", "probe-edge-creation"),
     ("test", "end_to_end"),
+    ("test", "paired_runner"),
     ("test", "phase0_slice1_artifact_admission"),
     ("test", "phase6b_diff"),
     ("test", "phase6b_final_orchestration"),
@@ -58,10 +59,11 @@ const TARGETS: [(&str, &str); 42] = [
     ("test", "phase_r_slice7c_benchmark_measurements"),
     ("test", "restore_m1_read_smoke"),
     ("test", "spec_parity"),
+    ("test", "write_verdicts"),
 ];
 
 /// Every normal dependency, by name.
-const NORMAL_DEPENDENCIES: [&str; 10] = [
+const NORMAL_DEPENDENCIES: [&str; 11] = [
     "grax",
     "grax-core",
     "grax-index",
@@ -69,6 +71,7 @@ const NORMAL_DEPENDENCIES: [&str; 10] = [
     "grax-server",
     "grax-storage",
     "grax-traverse",
+    "rocksdb-spike-workload",
     "serde",
     "serde_json",
     "tokio",
@@ -244,7 +247,7 @@ mod tests {
             expected_shape()
         );
         let expected = expected_shape();
-        assert_eq!(expected.lines().count(), 42 + 10 + 1);
+        assert_eq!(expected.lines().count(), 44 + 11 + 1);
         assert!(!expected.contains(" requires "), "{expected}");
     }
 

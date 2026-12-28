@@ -13,6 +13,7 @@ use grax_storage::{path_is_claimed_for_test, Database as Storage, FaultPlan};
 use super::open_tests::{in_module_children, input, prepared, Captured, Cases};
 use super::{run_host, ExitClass, HostInput, HostRun, HostStop};
 use crate::hosted::ReleaseStatus;
+use crate::readiness::{plant_spawn_failure, Spawned};
 use crate::ListenerOutcome;
 
 const NOTICE: &str = "event=stopping phase=startup";
@@ -74,8 +75,6 @@ enum Failing {
     LogInstalled,
     /// Less memory is left than the log reserves.
     LogCapacity,
-    /// Enough is left for the host's log, and not for the service's after it.
-    ServiceCapacity,
     IdentityLine,
     ServiceClaimed,
     HttpTaken,
@@ -86,12 +85,11 @@ enum Failing {
     WhileServing,
 }
 
-const FAILING: [Failing; 13] = [
+const FAILING: [Failing; 12] = [
     Failing::FacadeRefused,
     Failing::PanicBeforeFacade,
     Failing::LogInstalled,
     Failing::LogCapacity,
-    Failing::ServiceCapacity,
     Failing::IdentityLine,
     Failing::ServiceClaimed,
     Failing::HttpTaken,
@@ -136,15 +134,11 @@ fn failed_start(failing: Failing, existing: bool) {
             input.probes.before_construction = Some(Box::new(|_: &Storage| panic!("injected")));
         }
         Failing::LogInstalled => {}
-        Failing::LogCapacity | Failing::ServiceCapacity => {
+        Failing::LogCapacity => {
             let fill = Arc::clone(&filled);
-            let left = match failing {
-                Failing::LogCapacity => 100,
-                _ => 100 << 20,
-            };
             input.probes.after_construction = Some(Box::new(move |database: &Database| {
                 let governor = database.governor();
-                let room = governor.cap() - governor.in_use() - left;
+                let room = governor.cap() - governor.in_use() - 100;
                 *fill.lock().unwrap() =
                     Some(governor.try_reserve(MemoryOwner::Query, room).unwrap());
             }));
@@ -186,7 +180,6 @@ fn failed_start(failing: Failing, existing: bool) {
         Failing::PanicBeforeFacade => (panicked, "startup location=", none),
         Failing::LogInstalled => (refused, "logging error=AlreadyInitialized", none),
         Failing::LogCapacity => (refused, "logging error=ResourceLimit", none),
-        Failing::ServiceCapacity => (refused, "service error=Resource", none),
         Failing::IdentityLine => (refused, "logging error=BrokenPipe", none),
         Failing::ServiceClaimed => (refused, "service error=Core", none),
         Failing::HttpTaken => (bind, "listener protocol=http error=AddrInUse", none),
@@ -205,10 +198,6 @@ fn failed_start(failing: Failing, existing: bool) {
     assert_eq!(said(&lines, "event=failed "), 1, "{context}: {lines:?}");
     let failed = format!("event=failed exit={} detail={detail}", name(class));
     assert_eq!(said(&lines, &failed), 1, "{context}: {lines:?}");
-    if let Failing::ServiceCapacity = failing {
-        // The host's own log fitted.
-        assert_eq!(said(&lines, "event=identity"), 1, "{context}: {lines:?}");
-    }
     // A start that failed before the report has none; the run that serves wrote it.
     let served = matches!(failing, Failing::WhileServing);
     assert_eq!(reported(&lines), served, "{context}: {lines:?}");
@@ -367,5 +356,45 @@ fn a_stop_during_the_start_releases_what_was_acquired() {
         "a_stop_during_the_start_releases_what_was_acquired",
         STOPS.len() * 2,
         |taken| on_both(taken, &STOPS, stopped_start),
+    );
+}
+
+/// The service's readiness poller spawns two threads; each in turn is refused.
+fn refused_readiness_thread(thread: Spawned, existing: bool) {
+    let fixture = prepared("no-readiness-thread", existing);
+    let context = format!("{thread:?} existing={existing}");
+    let error = Captured::default();
+    let input = input(&fixture.root, &[], &error);
+    plant_spawn_failure(thread);
+
+    let run = run_host(input);
+
+    let lines = error.lines();
+    assert_eq!(
+        run.exit_class(),
+        ExitClass::ServiceRefused,
+        "{context}: {lines:?}"
+    );
+    assert_eq!(
+        said(&lines, "event=failed exit=service_refused detail=service "),
+        1,
+        "{context}: {lines:?}"
+    );
+    assert!(!listening(&lines, "http"), "{context}: {lines:?}");
+    assert!(released(&run), "{context}: {lines:?}");
+    drop(run);
+    assert_free(&fixture.database());
+}
+
+#[test]
+fn a_readiness_thread_that_cannot_start_refuses_the_service_and_releases_the_database() {
+    in_module_children(
+        "start_tests",
+        "a_readiness_thread_that_cannot_start_refuses_the_service_and_releases_the_database",
+        4,
+        |taken| {
+            let both = [Spawned::Probe, Spawned::Publisher];
+            on_both(taken, &both, refused_readiness_thread);
+        },
     );
 }

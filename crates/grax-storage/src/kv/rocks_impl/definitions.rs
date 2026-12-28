@@ -119,6 +119,11 @@ const fn table_profile(family: Option<CfId>) -> TableProfile {
     }
 }
 
+/// Whether the table files of `family` carry a filter.
+pub(super) const fn has_filter(family: CfId) -> bool {
+    table_profile(Some(family)).bloom_filter
+}
+
 /// The native memory objects one store is built on: one block cache of the combined store budget,
 /// and one write-buffer manager whose reservations are charged to that cache. Every family's
 /// options carry the cache; the database options carry the manager. The handles are cloned into
@@ -409,6 +414,30 @@ fn limit_compaction(options: &mut Options, resources: &StoreResources) {
     if resources.no_automatic_compaction {
         options.set_disable_auto_compactions(true);
     }
+}
+
+/// The extra family a store holds while it is being filled. A normal open takes only the exact
+/// family set, so it refuses the store until this family is dropped.
+pub(super) const UNFINISHED_FAMILY: &str = "import_unfinished";
+
+/// Opens a store that holds [`UNFINISHED_FAMILY`], or with `create` makes one in an empty
+/// directory, the marker before the Grax families. Every other option is that of a normal open.
+pub(super) fn open_unfinished(
+    path: &Path,
+    wal_flush_trigger_bytes: u64,
+    resources: &StoreResources,
+    create: bool,
+    adjust: impl FnOnce(&mut Options),
+) -> Result<NativeDb, rocksdb::Error> {
+    let mut options = recovery_options(wal_flush_trigger_bytes, resources)?;
+    options.create_if_missing(create);
+    options.create_missing_column_families(create);
+    options.set_error_if_exists(create);
+    adjust(&mut options);
+    let mut descriptors = column_family_descriptors(resources);
+    let marker = resources.family_options(None);
+    descriptors.insert(1, ColumnFamilyDescriptor::new(UNFINISHED_FAMILY, marker));
+    NativeDb::open_cf_descriptors(&options, path, descriptors)
 }
 
 /// Creating open for a path that must not hold a store: the engine itself refuses an existing one.

@@ -119,6 +119,37 @@ async fn sampled_scrape(app: &axum::Router) -> String {
     }
 }
 
+#[tokio::test]
+async fn the_listed_metric_names_are_the_ones_a_scrape_shows() {
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("metrics-names").unwrap());
+    let database =
+        OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+    let service =
+        ExecutionService::start(database.handle().clone(), ServerConfig::default()).unwrap();
+    let app = router(service.clone(), grax_wire::MIN_RESPONSE_BYTES);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // The scheduler's state is shown once the store has been polled.
+    let text = loop {
+        let text = scrape(app.clone()).await.1;
+        if text.contains("\n# TYPE store_scheduler_state ") {
+            break text;
+        }
+        assert!(Instant::now() < deadline, "{text}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let shown: BTreeSet<&str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("# TYPE "))
+        .filter_map(|line| line.split(' ').next())
+        .collect();
+    let listed = grax_server::scrape_metric_names();
+    let distinct: BTreeSet<&str> = listed.iter().copied().collect();
+    assert_eq!(distinct.len(), listed.len(), "{listed:?}");
+    assert_eq!(shown, distinct);
+    grax_server::shutdown(service).await.unwrap();
+}
+
 fn value<T: Copy + Into<u64>>(figure: &Figure<T>) -> u64 {
     match figure {
         Ok(Availability::Available(value)) => (*value).into(),
@@ -260,5 +291,36 @@ async fn every_published_value_is_the_one_its_source_gives() {
         let line = format!("{series} {figure}");
         assert!(text.lines().any(|shown| shown == line), "{line}\n{text}");
     }
+    grax_server::shutdown(service).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_held_write_and_a_held_read_do_not_stop_the_route() {
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("metrics-held").unwrap());
+    let owned =
+        OwnedTemporaryDatabase::create(&authority, |path| StorageDatabase::create(path)).unwrap();
+    let storage = owned.handle();
+    let database = Database::from_storage(storage.clone(), SchedulerConfig::default()).unwrap();
+    let write = storage.begin_write().unwrap();
+    write.create_node(Vec::new(), Default::default()).unwrap();
+    let read = storage.begin_read().unwrap();
+    let service = ExecutionService::start(database, ServerConfig::default()).unwrap();
+    let app = router(service.clone(), grax_wire::MIN_RESPONSE_BYTES);
+
+    let ages = ["engine", "files", "index", "process"]
+        .map(|group| format!("store_sample_age_seconds{{group=\"{group}\"}}"));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (parts, text) = scrape(app.clone()).await;
+        assert_eq!(parts.status(), StatusCode::OK);
+        if ages.iter().all(|age| text.contains(age.as_str())) {
+            assert!(text.contains("\nstore_wal_bytes "), "{text}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{text}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop((write, read));
     grax_server::shutdown(service).await.unwrap();
 }

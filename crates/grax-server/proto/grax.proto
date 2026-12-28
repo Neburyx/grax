@@ -96,8 +96,7 @@ message MapEntry {
 
 // ============================================================================================
 // Canonical control, deadline, and terminal-reason values plus the version-first owner-cancel
-// envelope. `CancelRequest`/`CancelResponse` are live on `service Grax`; requested-deadline behavior
-// remains reserved for S3a-c.
+// envelope. `CancelRequest`/`CancelResponse` are live on `service Grax`.
 // ============================================================================================
 
 // The protobuf mirror of grax-wire's WireQueryHandle.

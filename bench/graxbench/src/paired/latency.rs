@@ -12,6 +12,40 @@ const PARTS: u64 = 1 << PARTS_LOG2;
 /// Values below `2 * PARTS` have a bucket each; every further power of two has `PARTS`.
 const BUCKETS: usize = ((64 - PARTS_LOG2 + 1) as usize) << PARTS_LOG2;
 
+#[cfg(test)]
+thread_local! {
+    static NOTED: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Notes a clock reading of a timed span, or the end of the work inside one, so that a test can
+/// tell their order.
+pub fn note(_what: &'static str) {
+    #[cfg(test)]
+    NOTED.with(|noted| noted.borrow_mut().push(_what));
+}
+
+/// What this thread noted since it last asked.
+#[cfg(test)]
+pub fn noted() -> Vec<&'static str> {
+    NOTED.with(|noted| noted.take())
+}
+
+/// Runs `work` between two readings of `clock`, both taken here, so that what `work` does lies
+/// inside the span. With no clock, no time is read.
+pub fn timed<T, E>(
+    clock: Option<&mut dyn FnMut() -> Duration>,
+    work: impl FnOnce() -> Result<T, E>,
+) -> Result<(T, Option<(Duration, Duration)>), E> {
+    let Some(clock) = clock else {
+        return Ok((work()?, None));
+    };
+    note("clock");
+    let start = clock();
+    let done = work()?;
+    note("clock");
+    Ok((done, Some((start, clock()))))
+}
+
 /// What a measuring run states of the commits of each `apply` phase.
 pub const COMMIT_FIGURES: [&str; 6] = [
     "commit_samples",
@@ -110,6 +144,17 @@ impl Histogram {
 #[cfg(test)]
 mod tests {
     use super::{super::second::mix::mix, *};
+
+    #[test]
+    fn a_timed_span_holds_the_work_between_its_two_readings() {
+        let now = std::cell::Cell::new(Duration::ZERO);
+        let work = Duration::from_nanos(5);
+        let done = timed(Some(&mut || now.get()), || {
+            now.set(now.get() + work);
+            Ok::<_, ()>(())
+        });
+        assert_eq!(done, Ok(((), Some((Duration::ZERO, work)))));
+    }
 
     fn of(samples: &[u64]) -> Histogram {
         let mut histogram = Histogram::new();

@@ -18,6 +18,8 @@ impl RocksDatabaseOwner {
     pub(super) fn checkpoint_to(&self, destination: &Path) -> Result<(), StorageError> {
         let checkpoint = Checkpoint::new(&*self.inner)
             .map_err(|error| self.latch.engine_status(&error, Site::Checkpoint))?;
+        #[cfg(any(test, feature = "fault-injection"))]
+        self.pause_checkpoint_for_test();
         checkpoint
             .create_checkpoint(destination)
             .map_err(|error| self.latch.engine_status(&error, Site::Checkpoint))

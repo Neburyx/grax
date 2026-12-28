@@ -13,11 +13,12 @@
 //! semantic no-space byte budget, a persistent intermittent commit failure, a persistent
 //! blocked-commit barrier with both counter-poll and blocking-wait observation, a one-shot
 //! named-thread commit panic, and a one-shot durability-stage panic, a one-shot hold of a
-//! maintenance run at one of five points, and persistent answers for the figures of a maintenance
-//! report (a value, no value, or a failed reading), and a one-shot failure of the Nth maintenance
-//! step of a kind, and a one-shot stop of a run right after the Nth step of a kind passed its check
-//! (by its token, or without one by its limit), and a one-shot failure of the Nth listing of the
-//! live table files. Each capability landed alongside its own first real caller -- no unused
+//! maintenance run at one of five points, a one-shot hold of a backup once it has the write lane,
+//! a one-shot hold of a checkpoint just before the engine takes it, and persistent answers for
+//! the figures of a maintenance report (a value, no value, or a failed reading), and a one-shot
+//! failure of the Nth maintenance step of a kind, a one-shot panic of a step, and a one-shot stop
+//! of a run right after the Nth step of a kind passed its check (by its token, or without one by
+//! its limit), and a one-shot failure of the Nth listing of the live table files. Each capability landed alongside its own first real caller -- no unused
 //! capability was ever added ahead of its consumer.
 
 use std::sync::Arc;
@@ -208,6 +209,21 @@ struct Rendezvous {
     changed: std::sync::Condvar,
 }
 
+impl Rendezvous {
+    /// Says that the run arrived and waits until it is released.
+    fn park(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.1 {
+            return;
+        }
+        state.0 = true;
+        self.changed.notify_all();
+        while !state.1 {
+            state = self.changed.wait(state).unwrap();
+        }
+    }
+}
+
 /// The controller of one armed hold. Dropping it releases the hold, so a test that fails before
 /// its explicit release never leaves a run parked.
 #[derive(Debug)]
@@ -280,6 +296,7 @@ pub struct FaultPlan {
 struct FaultState {
     commit_failure: Mutex<Option<CommitFailure>>,
     after_commit_failure: std::sync::atomic::AtomicBool,
+    after_commit_panic: std::sync::atomic::AtomicBool,
     create_step: Mutex<Option<(CreateStep, CreateAction)>>,
     open_record: Mutex<Option<(OpenRecordStep, OpenRecordAction)>>,
     no_space_remaining_bytes: Mutex<Option<u64>>,
@@ -292,9 +309,12 @@ struct FaultState {
     durability_stage_panic_payload: Mutex<Option<String>>,
     durability_stage_panic_armed: std::sync::atomic::AtomicBool,
     maintenance_pauses: Mutex<[Option<Arc<Rendezvous>>; 5]>,
+    backup_pause: Mutex<Option<Arc<Rendezvous>>>,
+    checkpoint_pause: Mutex<Option<Arc<Rendezvous>>>,
     figure_answers: Mutex<std::collections::HashMap<(FigureProperty, usize), FigureAnswer>>,
     headroom_answer: Mutex<Option<FigureAnswer>>,
     step_failure: Mutex<Option<StepFailure>>,
+    step_panic: Mutex<Option<MaintenanceStep>>,
     run_expiry: Mutex<Option<(MaintenanceStep, u64)>>,
     table_listing_failure: Mutex<Option<u64>>,
     close_faults: Mutex<CloseFaults>,
@@ -445,6 +465,20 @@ impl FaultPlan {
         self.state
             .after_commit_failure
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Arm exactly one future write-session commit to panic **after** the engine applied it, so the
+    /// writes are durable and no result is returned. One-shot.
+    pub fn arm_after_commit_panic(&self) {
+        self.state
+            .after_commit_panic
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn take_after_commit_panic(&self) -> bool {
+        self.state
+            .after_commit_panic
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
     }
 
     pub(crate) fn take_after_commit_failure(&self) -> bool {
@@ -689,6 +723,24 @@ impl FaultPlan {
         MaintenancePause { rendezvous }
     }
 
+    /// Arm a one-shot hold of a backup: the next backup of a database sharing this plan parks
+    /// once it has the write lane, until the returned controller releases it (or is dropped).
+    pub fn arm_backup_pause(&self) -> MaintenancePause {
+        let rendezvous = Arc::new(Rendezvous::default());
+        *self.state.backup_pause.lock().unwrap() = Some(rendezvous.clone());
+        MaintenancePause { rendezvous }
+    }
+
+    /// Arm a one-shot hold of a checkpoint: the next one of a database sharing this plan parks
+    /// just before the engine is asked to take it, until the returned controller releases it (or
+    /// is dropped). Nothing is checked between there and the engine's return, so it stands for a
+    /// call that cannot be interrupted.
+    pub fn arm_checkpoint_pause(&self) -> MaintenancePause {
+        let rendezvous = Arc::new(Rendezvous::default());
+        *self.state.checkpoint_pause.lock().unwrap() = Some(rendezvous.clone());
+        MaintenancePause { rendezvous }
+    }
+
     /// Arm a persistent answer for one family's reading of `property`, in place of the engine's.
     /// `family` counts from zero in the order of the store's families. Every reading of it by any
     /// database sharing this plan gets the answer until a later call replaces it. A reading with
@@ -744,6 +796,12 @@ impl FaultPlan {
             kind,
             message: message.to_owned(),
         });
+    }
+
+    /// Arm a one-shot panic of the next maintenance step of kind `step` on any database sharing
+    /// this plan, raised once the step itself has run.
+    pub fn arm_maintenance_step_panic(&self, step: MaintenanceStep) {
+        *self.state.step_panic.lock().unwrap() = Some(step);
     }
 
     /// Arm a run to stop right after the `skip + 1`th step of kind `step`, counted from now across
@@ -852,6 +910,15 @@ impl FaultPlan {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    pub(crate) fn take_step_panic(&self, step: MaintenanceStep) -> bool {
+        let mut armed = self.state.step_panic.lock().unwrap();
+        let fires = *armed == Some(step);
+        if fires {
+            *armed = None;
+        }
+        fires
+    }
+
     /// Consumed by the selected implementation once per step it has run: counts the step against
     /// the armed failure and returns the injected status when this is the step that fails.
     /// `pub(crate)`.
@@ -878,17 +945,22 @@ impl FaultPlan {
     /// never called from outside `grax-storage`.
     pub(crate) fn pause_maintenance_at(&self, point: MaintenancePoint) {
         let armed = self.state.maintenance_pauses.lock().unwrap()[point.slot()].take();
-        let Some(rendezvous) = armed else {
-            return;
-        };
-        let mut state = rendezvous.state.lock().unwrap();
-        if state.1 {
-            return;
+        if let Some(rendezvous) = armed {
+            rendezvous.park();
         }
-        state.0 = true;
-        rendezvous.changed.notify_all();
-        while !state.1 {
-            state = rendezvous.changed.wait(state).unwrap();
+    }
+
+    pub(crate) fn pause_checkpoint(&self) {
+        let armed = self.state.checkpoint_pause.lock().unwrap().take();
+        if let Some(rendezvous) = armed {
+            rendezvous.park();
+        }
+    }
+
+    pub(crate) fn pause_backup(&self) {
+        let armed = self.state.backup_pause.lock().unwrap().take();
+        if let Some(rendezvous) = armed {
+            rendezvous.park();
         }
     }
 }

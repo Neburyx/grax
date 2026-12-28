@@ -49,9 +49,19 @@ impl Write for Parks {
     }
 }
 
+/// Ends a child when it goes out of scope, so that a failed test leaves none behind.
+struct Reaped(Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// A child of this test binary that runs `body` over `fixture`.
 struct Running {
-    child: Child,
+    child: Reaped,
     shown: thread::JoinHandle<String>,
     parked: std::sync::mpsc::Receiver<()>,
 }
@@ -86,7 +96,7 @@ impl Running {
             shown
         });
         let running = Running {
-            child,
+            child: Reaped(child),
             shown,
             parked,
         };
@@ -96,15 +106,11 @@ impl Running {
     /// The exit number and what was written. A child that outlives the bound is killed.
     fn end(mut self) -> (Option<i32>, String) {
         let bound = Instant::now() + BOUND;
-        while self.child.try_wait().unwrap().is_none() {
-            if Instant::now() >= bound {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-                panic!("the child did not exit");
-            }
+        while self.child.0.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < bound, "the child did not exit");
             thread::sleep(Duration::from_millis(10));
         }
-        let status = self.child.wait().unwrap();
+        let status = self.child.0.wait().unwrap();
         (status.code(), self.shown.join().unwrap())
     }
 }
@@ -199,10 +205,7 @@ fn a_run_that_did_not_ask_for_it_is_never_ended() {
     let (mut running, _fixture) = Running::start(NAME);
     running.parked.recv_timeout(BOUND).expect("held");
     thread::sleep(2 * LIMIT);
-    let ended = running.child.try_wait().unwrap();
-    let _ = running.child.kill();
-    let _ = running.child.wait();
-    assert_eq!(ended, None);
+    assert_eq!(running.child.0.try_wait().unwrap(), None);
 }
 
 /// In a child: run `body` over the fixture's root, in a run that must return.

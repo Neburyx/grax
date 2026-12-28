@@ -417,6 +417,78 @@ fn a_seal_during_a_backup_lets_it_finish_and_starts_no_tick() {
     });
 }
 
+/// With the backup held just before the engine's checkpoint, waits for one writer to queue behind
+/// it, which therefore waits for as long as the backup does.
+fn assert_holds_the_lane(db: &Database, commit_seq: u64) {
+    await_writers(db, 1);
+    assert!(db.write_lane_held());
+    assert!(db.scheduler_paused());
+    assert_eq!(db.commit_seq().unwrap(), commit_seq);
+}
+
+#[test]
+fn a_backup_held_in_its_copy_keeps_writers_waiting_and_its_copy_is_from_before_them() {
+    watched(|| {
+        let (store, plan, ..) = create("backup-pause-copy", WriteLimits::default());
+        let destinations = Destinations::new("copy");
+        let db = store.handle();
+        let destination = destinations.join("backup");
+        let before = db.commit_seq().unwrap();
+        let report = std::thread::scope(|scope| {
+            let in_copy = plan.arm_checkpoint_pause();
+            let run = scope.spawn(|| db.backup(&destination));
+            assert!(in_copy.wait_until_paused(WITHIN));
+            let writer = scope.spawn(|| db.create_node(vec![LabelId(2)], PropMap::new()));
+            assert_holds_the_lane(db, before);
+            in_copy.release();
+            writer.join().unwrap().unwrap();
+            run.join().unwrap().unwrap()
+        });
+        assert_eq!(report.commit_seq, before);
+        let copy = Database::open(&destination).unwrap();
+        assert_eq!(copy.commit_seq().unwrap(), before);
+        drop(copy);
+        store.close().unwrap();
+    });
+}
+
+#[test]
+fn a_shutdown_during_the_checkpoint_waits_for_it_and_leaves_no_backup() {
+    watched(|| {
+        let (store, plan, ..) = create("backup-pause-shutdown", WriteLimits::default());
+        let destinations = Destinations::new("shutdown");
+        let db = store.handle();
+        let scheduler = spawn_idle(db);
+        let destination = destinations.join("backup");
+        let before = db.commit_seq().unwrap();
+        let token = CancellationToken::new();
+        std::thread::scope(|scope| {
+            let in_copy = plan.arm_checkpoint_pause();
+            let run = scope.spawn(|| db.backup_with_cancel(&destination, lane_wait(LONG), &token));
+            assert!(in_copy.wait_until_paused(WITHIN));
+            let writer = scope.spawn(|| db.create_node(vec![LabelId(2)], PropMap::new()));
+            assert_holds_the_lane(db, before);
+            db.seal_for_shutdown();
+            token.cancel();
+            // Nothing ends the engine's call, so neither the backup nor the writer can have moved.
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!run.is_finished());
+            assert!(!writer.is_finished());
+            in_copy.release();
+            let cancelled = run.join().unwrap();
+            assert!(
+                matches!(cancelled, Err(StorageError::Cancelled)),
+                "{cancelled:?}"
+            );
+            writer.join().unwrap().unwrap();
+        });
+        assert!(!db.scheduler_paused());
+        let left: Vec<_> = std::fs::read_dir(&destinations.0).unwrap().collect();
+        assert!(left.is_empty(), "{left:?}");
+        close(store, scheduler);
+    });
+}
+
 /// Frees a tick held between batches when a failing test unwinds, before the scheduler is joined.
 struct ReleaseBatchGate(Arc<Database>);
 

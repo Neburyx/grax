@@ -58,7 +58,8 @@ test('Enter only breaks the line, and undo and redo work', async ({ page, app: _
   await paste(page, 'MATCH (n)');
   await page.keyboard.press('ControlOrMeta+z');
   expect(await copied(page)).toBe(typed);
-  await page.keyboard.press('ControlOrMeta+Shift+z');
+  // As a keyboard sends it: with `z`, the editor takes this for undo, except on macOS.
+  await page.keyboard.press('ControlOrMeta+Shift+Z');
   expect(await copied(page)).toBe(`${typed}MATCH (n)`);
   // A key held down repeats, and each repeat breaks the line.
   await page.keyboard.press('ControlOrMeta+End');

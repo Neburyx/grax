@@ -11,22 +11,32 @@
 //! `NULL` when either side is null or incomparable). Grouping/`ORDER BY`'s use of the total order is
 //! slice 14's, not here.
 //!
-//! **Deliberately total** (the executor's `Filter`/`Project` closures need a `Result<_,
-//! TraverseError>`, and a query must never *panic* on a type mismatch): every type error, missing
-//! property, unknown-but-referenced name, integer div/mod-by-zero, or integer arithmetic overflow
-//! evaluates to `NULL` rather than erroring (a *float* div/mod-by-zero follows IEEE — `1.0/0.0` is
+//! **A value that cannot be computed** (a wrong type, integer div/mod-by-zero, integer overflow) is
+//! `NULL` where the result only selects or returns rows, and an error where [`EvalCtx::strict`] is
+//! set: a value a writing statement stores or carries on, since `NULL` there would remove a
+//! property, and the sort keys of its `WITH`s. [`EvalCtx::strict_properties`] is that error for a
+//! property access alone: it is set in every sort key, and everywhere in a writing statement. A label
+//! test on anything but a node, relationship or `NULL` is an error in every context.
+//! A missing property, an unknown name or a `NULL` operand is `NULL` in all of them (a *float* div/mod-by-zero follows IEEE — `1.0/0.0` is
 //! `+Inf`, `1.0 % 0.0` is `NaN` — still total, and both propagate as a definite non-match in
-//! comparisons). The only `Err` this module surfaces is a genuine [`grax_storage`] read failure
+//! comparisons). The other `Err` this module surfaces is a genuine [`grax_storage`] read failure
 //! while hydrating a referenced entity (never conflated with not-found: a missing node ref is a
-//! dangling-reference bug, surfaced as such). Parameters are pre-validated by the executor before
-//! any row is pulled, so a `$name` miss here is treated as `NULL` defensively, not as a
-//! user-visible error.
+//! dangling reference, which the materializer reports as missing if the statement deleted it).
+//! Parameters are pre-validated by the executor before any row is pulled, so a `$name` miss here is
+//! treated as `NULL` defensively, not as a user-visible error.
 
+use std::cell::RefCell;
+use std::collections::hash_map::Entry;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
+use std::rc::Rc;
 
 use grax_core::cmp::{self, Trilean};
-use grax_core::{DatabaseId, NodeId, PropKeyId, Value};
+use grax_core::{
+    CancellationToken, DatabaseId, Deadline, EdgeId, MemoryGovernor, MemoryOwner, NodeId,
+    PropKeyId, Reservation, Value,
+};
 use grax_storage::{Catalog, QueryReadProduct};
 use grax_traverse::{EvalCell, Frame, TraverseError};
 
@@ -43,6 +53,12 @@ pub struct EvalCtx<'a, R: QueryReadProduct> {
     pub params: &'a HashMap<String, Value>,
     pub scope: &'a BTreeMap<String, Slot>,
     pub db: DatabaseId,
+    /// A value that cannot be computed is an error rather than `NULL`.
+    pub strict: bool,
+    /// A property taken from anything but a node, relationship, map or `NULL` is an error.
+    pub strict_properties: bool,
+    /// Where `IN` keeps the lists it has hashed; without one it walks the list on each row.
+    pub in_sets: Option<&'a InSets>,
 }
 
 /// Evaluate `expr` against `frame`, producing an [`EvalCell`]. See the module doc for totality.
@@ -203,18 +219,52 @@ fn from_trilean(t: Trilean) -> EvalCell {
 // Entity hydration + property/label/function access.
 // --------------------------------------------------------------------------------------------
 
-/// One property of a hydrated node, or `NULL` if absent (missing ≡ null, ADR-069 / value-semantics
+/// One property of a stored node, or `NULL` if absent (missing ≡ null, ADR-069 / value-semantics
 /// §3). `prop` must be an interned id; an un-interned key is definitely absent.
-fn read_node_prop<R: QueryReadProduct>(
+pub(crate) fn read_node_prop<R: QueryReadProduct>(
     id: NodeId,
     prop: PropKeyId,
-    ctx: &EvalCtx<'_, R>,
+    view: &R,
 ) -> Result<Value, TraverseError> {
-    let snap = ctx
-        .view
-        .node(id, ctx.db)?
-        .ok_or(TraverseError::Dangling("node"))?;
-    Ok(snap.props.get(&prop).cloned().unwrap_or(Value::Null))
+    let value = view
+        .node_property(id, prop)?
+        .ok_or(TraverseError::DanglingNode(id))?;
+    Ok(value.unwrap_or(Value::Null))
+}
+
+/// As [`read_node_prop`], for a relationship.
+pub(crate) fn read_edge_prop<R: QueryReadProduct>(
+    id: EdgeId,
+    prop: PropKeyId,
+    view: &R,
+) -> Result<Value, TraverseError> {
+    let value = view
+        .edge_property(id, prop)?
+        .ok_or(TraverseError::DanglingEdge(id))?;
+    Ok(value.unwrap_or(Value::Null))
+}
+
+/// `base.key` as an expression reads it, for a caller that holds no expression. The name is looked
+/// up now, so a property that the running statement wrote for the first time is found.
+pub(crate) fn property_of<R: QueryReadProduct>(
+    base: &EvalCell,
+    key: &str,
+    view: &R,
+    catalog: &dyn Catalog,
+    db: DatabaseId,
+    strict_properties: bool,
+) -> Result<EvalCell, TraverseError> {
+    let ctx = EvalCtx {
+        view,
+        catalog,
+        params: &HashMap::new(),
+        scope: &BTreeMap::new(),
+        db,
+        strict: false,
+        strict_properties,
+        in_sets: None,
+    };
+    read_property(base, key, &ctx)
 }
 
 fn read_property<R: QueryReadProduct>(
@@ -241,27 +291,65 @@ fn read_property<R: QueryReadProduct>(
         EvalCell::NodeRef(id) => {
             let prop = ctx.catalog.propkey_id(key)?;
             match prop {
-                Some(pk) => Ok(EvalCell::Value(read_node_prop(*id, pk, ctx)?)),
+                Some(pk) => Ok(EvalCell::Value(read_node_prop(*id, pk, ctx.view)?)),
                 None => Ok(null()),
             }
         }
         EvalCell::EdgeRef(e) => {
-            let prop = ctx.catalog.propkey_id(key)?;
-            let snap = ctx
-                .view
+            if let Some(pk) = ctx.catalog.propkey_id(key)? {
+                return Ok(EvalCell::Value(read_edge_prop(*e, pk, ctx.view)?));
+            }
+            // A key no record has still reads the relationship, which may be gone.
+            ctx.view
                 .edge(*e, ctx.db)?
-                .ok_or(TraverseError::Dangling("edge"))?;
-            Ok(EvalCell::Value(
-                prop.and_then(|pk| snap.props.get(&pk).cloned())
-                    .unwrap_or(Value::Null),
-            ))
+                .ok_or(TraverseError::DanglingEdge(*e))?;
+            Ok(null())
         }
         // A map value's `.key` path reads the surface-name key (e.g. `properties(n).name`).
         EvalCell::Value(Value::Map(m)) => {
             Ok(EvalCell::Value(m.get(key).cloned().unwrap_or(Value::Null)))
         }
         EvalCell::Map(m) => Ok(m.get(key).cloned().unwrap_or_else(null)),
+        other if ctx.strict_properties && !is_null_cell(other) => {
+            Err(TraverseError::OperandType("a property access"))
+        }
+        other => wrong_type(other, "a property access", ctx),
+    }
+}
+
+/// The `NULL` that an operation on `cell`, of the wrong type for it, answers; an error if strict,
+/// unless `cell` is itself `NULL`.
+fn wrong_type<R: QueryReadProduct>(
+    cell: &EvalCell,
+    operation: &'static str,
+    ctx: &EvalCtx<'_, R>,
+) -> Result<EvalCell, TraverseError> {
+    uncomputable(
+        (!is_null_cell(cell)).then_some(TraverseError::OperandType(operation)),
+        ctx,
+    )
+}
+
+/// `NULL`, or `error` if there is one and the evaluation is strict.
+fn uncomputable<R: QueryReadProduct>(
+    error: Option<TraverseError>,
+    ctx: &EvalCtx<'_, R>,
+) -> Result<EvalCell, TraverseError> {
+    match error {
+        Some(error) if ctx.strict => Err(error),
         _ => Ok(null()),
+    }
+}
+
+/// A scalar function's answer when it has no single argument of the right type.
+fn bad_argument<R: QueryReadProduct>(
+    arg: Option<&EvalCell>,
+    function: &'static str,
+    ctx: &EvalCtx<'_, R>,
+) -> Result<EvalCell, TraverseError> {
+    match arg {
+        Some(cell) => wrong_type(cell, function, ctx),
+        None => uncomputable(Some(TraverseError::OperandType(function)), ctx),
     }
 }
 
@@ -273,20 +361,37 @@ fn eval_label_test<R: QueryReadProduct>(
     match base {
         EvalCell::Value(Value::Null) => Ok(null()),
         EvalCell::NodeRef(id) => {
-            let snap = ctx
-                .view
-                .node(*id, ctx.db)?
-                .ok_or(TraverseError::Dangling("node"))?;
+            let dangling = || TraverseError::DanglingNode(*id);
             for name in labels {
-                // An un-interned label name cannot be carried by anything → the conjunction fails.
-                match ctx.catalog.label_id(name)? {
-                    Some(lid) if snap.labels.contains(&lid) => {}
-                    _ => return Ok(bool_cell(false)),
+                // An un-interned label name cannot be carried by anything → the conjunction fails,
+                // for a node that is there.
+                let Some(lid) = ctx.catalog.label_id(name)? else {
+                    ctx.view.node(*id, ctx.db)?.ok_or_else(dangling)?;
+                    return Ok(bool_cell(false));
+                };
+                // Keeps the record for the property reads that follow.
+                if !ctx.view.node_has_label(*id, lid)?.ok_or_else(dangling)? {
+                    return Ok(bool_cell(false));
                 }
             }
             Ok(bool_cell(true))
         }
-        _ => Ok(bool_cell(false)),
+        EvalCell::EdgeRef(id) => {
+            let snap = ctx
+                .view
+                .edge(*id, ctx.db)?
+                .ok_or(TraverseError::DanglingEdge(*id))?;
+            for name in labels {
+                if ctx.catalog.reltype_id(name)? != Some(snap.ty) {
+                    return Ok(bool_cell(false));
+                }
+            }
+            Ok(bool_cell(true))
+        }
+        EvalCell::Empty => Ok(bool_cell(false)),
+        EvalCell::Value(_) | EvalCell::List(_) | EvalCell::Map(_) | EvalCell::PathRef { .. } => {
+            Err(TraverseError::OperandType("a label test"))
+        }
     }
 }
 
@@ -299,11 +404,11 @@ fn eval_function<R: QueryReadProduct>(
     match name {
         "id" => {
             let a = eval1(args, frame, ctx)?;
-            Ok(match a {
-                Some(EvalCell::NodeRef(n)) => EvalCell::Value(Value::Int(n.get() as i64)),
-                Some(EvalCell::EdgeRef(e)) => EvalCell::Value(Value::Int(e.get() as i64)),
-                _ => null(),
-            })
+            match a {
+                Some(EvalCell::NodeRef(n)) => Ok(EvalCell::Value(Value::Int(n.get() as i64))),
+                Some(EvalCell::EdgeRef(e)) => Ok(EvalCell::Value(Value::Int(e.get() as i64))),
+                other => bad_argument(other.as_ref(), "id()", ctx),
+            }
         }
         "labels" => {
             let a = eval1(args, frame, ctx)?;
@@ -312,7 +417,7 @@ fn eval_function<R: QueryReadProduct>(
                     let snap = ctx
                         .view
                         .node(n, ctx.db)?
-                        .ok_or(TraverseError::Dangling("node"))?;
+                        .ok_or(TraverseError::DanglingNode(n))?;
                     let mut out = Vec::with_capacity(snap.labels.len());
                     for l in &snap.labels {
                         if let Some(name) = ctx.catalog.label_name(*l)? {
@@ -321,7 +426,7 @@ fn eval_function<R: QueryReadProduct>(
                     }
                     Ok(EvalCell::Value(Value::List(out)))
                 }
-                _ => Ok(null()),
+                other => bad_argument(other.as_ref(), "labels()", ctx),
             }
         }
         "type" => {
@@ -331,13 +436,13 @@ fn eval_function<R: QueryReadProduct>(
                     let snap = ctx
                         .view
                         .edge(e, ctx.db)?
-                        .ok_or(TraverseError::Dangling("edge"))?;
+                        .ok_or(TraverseError::DanglingEdge(e))?;
                     Ok(match ctx.catalog.reltype_name(snap.ty)? {
                         Some(name) => EvalCell::Value(Value::Str(name)),
                         None => null(),
                     })
                 }
-                _ => Ok(null()),
+                other => bad_argument(other.as_ref(), "type()", ctx),
             }
         }
         "keys" => {
@@ -346,7 +451,7 @@ fn eval_function<R: QueryReadProduct>(
                 Some(EvalCell::NodeRef(n)) => ctx
                     .view
                     .node(*n, ctx.db)?
-                    .ok_or(TraverseError::Dangling("node"))?
+                    .ok_or(TraverseError::DanglingNode(*n))?
                     .props
                     .keys()
                     .copied()
@@ -354,12 +459,12 @@ fn eval_function<R: QueryReadProduct>(
                 Some(EvalCell::EdgeRef(e)) => ctx
                     .view
                     .edge(*e, ctx.db)?
-                    .ok_or(TraverseError::Dangling("edge"))?
+                    .ok_or(TraverseError::DanglingEdge(*e))?
                     .props
                     .keys()
                     .copied()
                     .collect(),
-                _ => return Ok(null()),
+                other => return bad_argument(other.as_ref(), "keys()", ctx),
             };
             let mut out = Vec::with_capacity(keys.len());
             for k in keys {
@@ -375,19 +480,19 @@ fn eval_function<R: QueryReadProduct>(
                 Some(EvalCell::NodeRef(n)) => {
                     ctx.view
                         .node(*n, ctx.db)?
-                        .ok_or(TraverseError::Dangling("node"))?
+                        .ok_or(TraverseError::DanglingNode(*n))?
                         .props
                 }
                 Some(EvalCell::EdgeRef(e)) => {
                     ctx.view
                         .edge(*e, ctx.db)?
-                        .ok_or(TraverseError::Dangling("edge"))?
+                        .ok_or(TraverseError::DanglingEdge(*e))?
                         .props
                 }
                 Some(EvalCell::Value(Value::Map(m))) => {
                     return Ok(EvalCell::Value(Value::Map(m.clone())))
                 }
-                _ => return Ok(null()),
+                other => return bad_argument(other.as_ref(), "properties()", ctx),
             };
             let mut out = BTreeMap::new();
             for (k, v) in props {
@@ -412,8 +517,9 @@ fn eval_function<R: QueryReadProduct>(
     }
 }
 
-/// Evaluate a single-argument function's lone argument, or `None` if the arity is wrong (treated as
-/// null upstream, staying total — the binder does not arity-check the scalar functions).
+/// Evaluate a single-argument function's lone argument, or `None` if the arity is wrong, which the
+/// caller answers as `NULL`, or as an error if strict (the binder does not arity-check the scalar
+/// functions).
 fn eval1<R: QueryReadProduct>(
     args: &[Expr],
     frame: &Frame,
@@ -436,18 +542,29 @@ fn eval_unary<R: QueryReadProduct>(
     ctx: &EvalCtx<'_, R>,
 ) -> Result<EvalCell, TraverseError> {
     let v = eval(expr, frame, ctx)?;
-    Ok(match op {
-        UnaryOp::Not => from_trilean(not3(as_trilean(&v))),
+    match op {
+        UnaryOp::Not => Ok(from_trilean(not3(boolean(&v, "NOT", ctx)?))),
         UnaryOp::Neg => match scalar(&v) {
-            Some(Value::Int(i)) => i
-                .checked_neg()
-                .map(Value::Int)
-                .map(EvalCell::Value)
-                .unwrap_or_else(null),
-            Some(Value::Float(f)) => EvalCell::Value(Value::Float(-f)),
-            _ => null(),
+            Some(Value::Int(i)) => match i.checked_neg() {
+                Some(n) => Ok(EvalCell::Value(Value::Int(n))),
+                None => uncomputable(Some(TraverseError::Arithmetic("negation")), ctx),
+            },
+            Some(Value::Float(f)) => Ok(EvalCell::Value(Value::Float(-f))),
+            _ => wrong_type(&v, "-", ctx),
         },
-    })
+    }
+}
+
+/// `cell` as a predicate operand; if strict, anything but a boolean or `NULL` is an error.
+fn boolean<R: QueryReadProduct>(
+    cell: &EvalCell,
+    operation: &'static str,
+    ctx: &EvalCtx<'_, R>,
+) -> Result<Trilean, TraverseError> {
+    if !matches!(cell, EvalCell::Value(Value::Bool(_))) {
+        wrong_type(cell, operation, ctx)?;
+    }
+    Ok(as_trilean(cell))
 }
 
 fn eval_binary<R: QueryReadProduct>(
@@ -460,19 +577,19 @@ fn eval_binary<R: QueryReadProduct>(
     // AND/OR short-circuit in 3-valued logic, so evaluate operands lazily for them.
     match op {
         BinaryOp::And => {
-            let a = as_trilean(&eval(lhs, frame, ctx)?);
+            let a = boolean(&eval(lhs, frame, ctx)?, "AND", ctx)?;
             if a == Trilean::False {
                 return Ok(bool_cell(false)); // False AND anything = False (no need to eval rhs)
             }
-            let b = as_trilean(&eval(rhs, frame, ctx)?);
+            let b = boolean(&eval(rhs, frame, ctx)?, "AND", ctx)?;
             return Ok(from_trilean(and3(a, b)));
         }
         BinaryOp::Or => {
-            let a = as_trilean(&eval(lhs, frame, ctx)?);
+            let a = boolean(&eval(lhs, frame, ctx)?, "OR", ctx)?;
             if a == Trilean::True {
                 return Ok(bool_cell(true)); // True OR anything = True
             }
-            let b = as_trilean(&eval(rhs, frame, ctx)?);
+            let b = boolean(&eval(rhs, frame, ctx)?, "OR", ctx)?;
             return Ok(from_trilean(or3(a, b)));
         }
         _ => {}
@@ -486,11 +603,11 @@ fn eval_binary<R: QueryReadProduct>(
         BinaryOp::Lte => from_trilean(order_cmp(&a, &b, |o| o.is_le())),
         BinaryOp::Gt => from_trilean(order_cmp(&a, &b, |o| o.is_gt())),
         BinaryOp::Gte => from_trilean(order_cmp(&a, &b, |o| o.is_ge())),
-        BinaryOp::Add => arith_add(&a, &b),
-        BinaryOp::Sub => arith_num(&a, &b, |x, y| x.checked_sub(y), |x, y| x - y),
-        BinaryOp::Mul => arith_num(&a, &b, |x, y| x.checked_mul(y), |x, y| x * y),
-        BinaryOp::Div => arith_num(&a, &b, |x, y| x.checked_div(y), |x, y| x / y),
-        BinaryOp::Mod => arith_num(&a, &b, |x, y| x.checked_rem(y), |x, y| x % y),
+        BinaryOp::Add => arith_add(&a, &b, ctx)?,
+        BinaryOp::Sub => arith_num(&a, &b, ("-", i64::checked_sub, |x, y| x - y), ctx)?,
+        BinaryOp::Mul => arith_num(&a, &b, ("*", i64::checked_mul, |x, y| x * y), ctx)?,
+        BinaryOp::Div => arith_num(&a, &b, ("/", i64::checked_div, |x, y| x / y), ctx)?,
+        BinaryOp::Mod => arith_num(&a, &b, ("%", checked_remainder, |x, y| x % y), ctx)?,
         BinaryOp::StartsWith => str_test(&a, &b, |h, n| h.starts_with(n)),
         BinaryOp::EndsWith => str_test(&a, &b, |h, n| h.ends_with(n)),
         BinaryOp::Contains => str_test(&a, &b, |h, n| h.contains(n)),
@@ -505,6 +622,11 @@ fn eval_in_list<R: QueryReadProduct>(
     ctx: &EvalCtx<'_, R>,
 ) -> Result<EvalCell, TraverseError> {
     let needle = eval(expr, frame, ctx)?;
+    if let Some(sets) = ctx.in_sets {
+        if let Some(answer) = sets.answer(list, &needle, ctx.params)? {
+            return Ok(answer);
+        }
+    }
     let hay = eval(list, frame, ctx)?;
     let items: Vec<EvalCell> = match hay {
         EvalCell::List(cs) => cs,
@@ -512,19 +634,250 @@ fn eval_in_list<R: QueryReadProduct>(
         EvalCell::Value(Value::Null) => return Ok(null()), // `x IN null` → null
         _ => return Ok(bool_cell(false)),                  // non-list right side
     };
+    Ok(in_items(&needle, &items))
+}
+
+fn in_items(needle: &EvalCell, items: &[EvalCell]) -> EvalCell {
     let mut any_unknown = false;
-    for it in &items {
-        match pred_eq_cell(&needle, it) {
-            Trilean::True => return Ok(bool_cell(true)),
+    for it in items {
+        match pred_eq_cell(needle, it) {
+            Trilean::True => return bool_cell(true),
             Trilean::Unknown => any_unknown = true,
             Trilean::False => {}
         }
     }
-    Ok(if any_unknown {
+    if any_unknown {
         null()
     } else {
         bool_cell(false)
-    })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The sets built, and the answers taken from a set.
+    pub(crate) static SET_USE: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The sets of list parameters, which all closures of one statement share.
+#[derive(Clone, Default)]
+pub(crate) struct ParameterSets(Rc<RefCell<HashMap<String, Option<Rc<InSet>>>>>);
+
+/// The lists of `IN` that are the same on every row, each hashed when first read. One belongs to one
+/// compiled closure and must not outlive the expressions it keys by address.
+pub struct InSets {
+    governor: MemoryGovernor,
+    cancel: Option<CancellationToken>,
+    deadline: Option<Deadline>,
+    /// `None` for a list that has to be walked.
+    lists: RefCell<HashMap<*const Expr, Option<Rc<InSet>>>>,
+    parameters: ParameterSets,
+}
+
+impl InSets {
+    pub(crate) fn new(
+        governor: MemoryGovernor,
+        cancel: Option<CancellationToken>,
+        deadline: Option<Deadline>,
+        parameters: ParameterSets,
+    ) -> Self {
+        Self {
+            governor,
+            cancel,
+            deadline,
+            lists: RefCell::default(),
+            parameters,
+        }
+    }
+
+    /// `needle IN list`, or `None` where the list has to be walked.
+    fn answer(
+        &self,
+        list: &Expr,
+        needle: &EvalCell,
+        params: &HashMap<String, Value>,
+    ) -> Result<Option<EvalCell>, TraverseError> {
+        let mut lists = self.lists.borrow_mut();
+        let key: *const Expr = list;
+        let set = match lists.entry(key) {
+            Entry::Occupied(held) => held.into_mut(),
+            Entry::Vacant(free) => free.insert(self.set_of(list, params)?),
+        };
+        #[cfg(test)]
+        if set.is_some() {
+            SET_USE.with(|u| u.set((u.get().0, u.get().1 + 1)));
+        }
+        Ok(set.as_ref().map(|set| set.answer(needle)))
+    }
+
+    fn set_of(
+        &self,
+        list: &Expr,
+        params: &HashMap<String, Value>,
+    ) -> Result<Option<Rc<InSet>>, TraverseError> {
+        let ExprKind::Parameter(name) = &list.kind else {
+            return Ok(self.hash(list, params)?.map(Rc::new));
+        };
+        if let Some(shared) = self.parameters.0.borrow().get(name) {
+            return Ok(shared.clone());
+        }
+        let set = self.hash(list, params)?.map(Rc::new);
+        self.parameters
+            .0
+            .borrow_mut()
+            .insert(name.clone(), set.clone());
+        Ok(set)
+    }
+
+    fn hash(
+        &self,
+        list: &Expr,
+        params: &HashMap<String, Value>,
+    ) -> Result<Option<InSet>, TraverseError> {
+        let Some(items) = constant_items(list, params) else {
+            return Ok(None);
+        };
+        let bytes = items.iter().fold(0usize, |sum, item| {
+            let held = match item {
+                Value::Str(s) => s.len(),
+                Value::Bytes(b) => b.len(),
+                _ => 0,
+            };
+            sum.saturating_add(held).saturating_add(SET_ITEM_BYTES)
+        });
+        // No room for the set is not a refusal: the list is walked, as before.
+        let Ok(charge) = self.governor.try_reserve(MemoryOwner::Query, bytes) else {
+            return Ok(None);
+        };
+        let mut set = InSet {
+            len: items.len(),
+            ..InSet::default()
+        };
+        for (index, item) in items.into_iter().enumerate() {
+            if index % 1024 == 0 {
+                if self.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                    return Err(TraverseError::Cancelled);
+                }
+                if self.deadline.is_some_and(|d| d.is_expired()) {
+                    return Err(TraverseError::DeadlineExceeded);
+                }
+            }
+            if !set.add(item) {
+                return Ok(None);
+            }
+        }
+        // Duplicates took no room.
+        let mut charge = charge;
+        charge.shrink(bytes.saturating_sub(set.held_bytes()));
+        set._charge = Some(charge);
+        #[cfg(test)]
+        SET_USE.with(|u| u.set((u.get().0 + 1, u.get().1)));
+        Ok(Some(set))
+    }
+}
+
+/// What one item of a hashed list is charged, besides the bytes of its text.
+const SET_ITEM_BYTES: usize = 64;
+
+/// The items of a list that is written out or passed as a parameter.
+fn constant_items<'v>(
+    list: &'v Expr,
+    params: &'v HashMap<String, Value>,
+) -> Option<Vec<&'v Value>> {
+    let value = |expr: &'v Expr| match &expr.kind {
+        ExprKind::Literal(value) => Some(value),
+        ExprKind::Parameter(name) => Some(params.get(name).unwrap_or(&Value::Null)),
+        _ => None,
+    };
+    match &list.kind {
+        ExprKind::ListLiteral(items) => items.iter().map(value).collect(),
+        _ => match value(list)? {
+            Value::List(items) => Some(items.iter().collect()),
+            _ => None,
+        },
+    }
+}
+
+/// A list of scalars, held so that equal values meet as `=` has them: an integral float with the
+/// integer of the same value, and `NaN` with nothing.
+#[derive(Default)]
+struct InSet {
+    len: usize,
+    null: bool,
+    bools: [bool; 2],
+    ints: HashSet<i64>,
+    /// The bits of the floats that equal no integer.
+    floats: HashSet<u64>,
+    strings: HashSet<String>,
+    bytes: HashSet<Vec<u8>>,
+    _charge: Option<Reservation>,
+}
+
+fn integral(f: f64) -> Option<i64> {
+    // 2^63 itself is the first float past the last integer.
+    let range = -9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0;
+    (f.fract() == 0.0 && range.contains(&f)).then_some(f as i64)
+}
+
+impl InSet {
+    /// `false` for a list or a map, which this cannot hold.
+    fn add(&mut self, item: &Value) -> bool {
+        match item {
+            Value::Null => self.null = true,
+            Value::Bool(b) => self.bools[usize::from(*b)] = true,
+            Value::Int(i) => {
+                self.ints.insert(*i);
+            }
+            Value::Float(f) => match integral(*f) {
+                Some(i) => {
+                    self.ints.insert(i);
+                }
+                None if f.is_nan() => {}
+                None => {
+                    self.floats.insert(f.to_bits());
+                }
+            },
+            Value::Str(s) => {
+                self.strings.insert(s.clone());
+            }
+            Value::Bytes(b) => {
+                self.bytes.insert(b.clone());
+            }
+            Value::List(_) | Value::Map(_) => return false,
+        }
+        true
+    }
+
+    /// The charge for what the set holds.
+    fn held_bytes(&self) -> usize {
+        let scalars = self.ints.len() + self.floats.len() + self.strings.len() + self.bytes.len();
+        let text: usize = self.strings.iter().map(String::len).sum();
+        let bytes: usize = self.bytes.iter().map(Vec::len).sum();
+        scalars * SET_ITEM_BYTES + text + bytes
+    }
+
+    /// As [`in_items`] over the list's own items. A node, list or map equals none of them.
+    fn answer(&self, needle: &EvalCell) -> EvalCell {
+        let found = match needle {
+            EvalCell::Value(Value::Bool(b)) => self.bools[usize::from(*b)],
+            EvalCell::Value(Value::Int(i)) => self.ints.contains(i),
+            EvalCell::Value(Value::Float(f)) => match integral(*f) {
+                Some(i) => self.ints.contains(&i),
+                None => self.floats.contains(&f.to_bits()),
+            },
+            EvalCell::Value(Value::Str(s)) => self.strings.contains(s),
+            EvalCell::Value(Value::Bytes(b)) => self.bytes.contains(b),
+            _ => false,
+        };
+        let unknown = matches!(needle, EvalCell::Value(Value::Null)) && self.len > 0;
+        if found {
+            bool_cell(true)
+        } else if self.null || unknown {
+            null()
+        } else {
+            bool_cell(false)
+        }
+    }
 }
 
 // --------------------------------------------------------------------------------------------
@@ -559,7 +912,7 @@ fn or3(a: Trilean, b: Trilean) -> Trilean {
 // Comparison over cells (identity for entities, `grax_core::cmp` for values).
 // --------------------------------------------------------------------------------------------
 
-fn pred_eq_cell(a: &EvalCell, b: &EvalCell) -> Trilean {
+pub(crate) fn pred_eq_cell(a: &EvalCell, b: &EvalCell) -> Trilean {
     use EvalCell::*;
     match (a, b) {
         (Value(x), Value(y)) => cmp::pred_eq(x, y), // covers NULL→Unknown, NaN→False, 1==1.0, lists/maps
@@ -698,45 +1051,60 @@ fn scalar(c: &EvalCell) -> Option<&Value> {
 // --------------------------------------------------------------------------------------------
 
 /// `+`: numeric addition (exact `Int` while both sides are `Int`, else `Float`), **or** string
-/// concatenation if either side is a string (Cypher's overloaded `+`). Any other combination, or a
-/// `NULL` operand, or `Int` overflow → `NULL`.
-fn arith_add(a: &EvalCell, b: &EvalCell) -> EvalCell {
-    let (x, y) = match (scalar(a), scalar(b)) {
-        (Some(x), Some(y)) => (x, y),
-        _ => return null(),
-    };
-    if matches!(x, Value::Null) || matches!(y, Value::Null) {
-        return null();
-    }
-    if matches!(x, Value::Str(_)) || matches!(y, Value::Str(_)) {
-        // string concat: stringify a scalar operand; a non-scalar-stringifiable side → null.
-        return match (stringify(x), stringify(y)) {
-            (Some(sx), Some(sy)) => EvalCell::Value(Value::Str(format!("{sx}{sy}"))),
-            _ => null(),
-        };
-    }
-    arith_num(a, b, |p, q| p.checked_add(q), |p, q| p + q)
-}
-
-/// A numeric binary op with exact `Int`/`Float` promotion. `int_op` is the checked `i64` path (both
-/// `Int`), `float_op` the `f64` path (any `Float`). A `NULL`/non-numeric operand, or an `int_op`
-/// that overflows / divides by zero (`checked_*` → `None`), yields `NULL`.
-fn arith_num(
+/// concatenation if either side is a string (Cypher's overloaded `+`). A `NULL` operand gives
+/// `NULL`; any other combination, or `Int` overflow, cannot be computed.
+fn arith_add<R: QueryReadProduct>(
     a: &EvalCell,
     b: &EvalCell,
-    int_op: impl Fn(i64, i64) -> Option<i64>,
-    float_op: impl Fn(f64, f64) -> f64,
-) -> EvalCell {
+    ctx: &EvalCtx<'_, R>,
+) -> Result<EvalCell, TraverseError> {
+    if let (Some(x), Some(y)) = (scalar(a), scalar(b)) {
+        if matches!(x, Value::Str(_)) || matches!(y, Value::Str(_)) {
+            // string concat: stringify a scalar operand.
+            if let (Some(sx), Some(sy)) = (stringify(x), stringify(y)) {
+                return Ok(EvalCell::Value(Value::Str(format!("{sx}{sy}"))));
+            }
+        }
+    }
+    arith_num(a, b, ("+", i64::checked_add, |p, q| p + q), ctx)
+}
+
+/// `checked_rem`, except that `i64::MIN % -1` is 0, its exact answer.
+fn checked_remainder(x: i64, y: i64) -> Option<i64> {
+    (y != 0).then(|| x.wrapping_rem(y))
+}
+
+/// An operator's name, its checked `i64` path (both operands `Int`) and its `f64` path (any
+/// `Float`).
+type NumericOp = (
+    &'static str,
+    fn(i64, i64) -> Option<i64>,
+    fn(f64, f64) -> f64,
+);
+
+/// A numeric binary op with exact `Int`/`Float` promotion. A `NULL` operand gives `NULL`; a
+/// non-numeric operand, or an `Int` pair that overflows / divides by zero, cannot be computed.
+fn arith_num<R: QueryReadProduct>(
+    a: &EvalCell,
+    b: &EvalCell,
+    (name, int_op, float_op): NumericOp,
+    ctx: &EvalCtx<'_, R>,
+) -> Result<EvalCell, TraverseError> {
+    if is_null_cell(a) || is_null_cell(b) {
+        return Ok(null());
+    }
     match (scalar(a), scalar(b)) {
-        (Some(Value::Int(x)), Some(Value::Int(y))) => int_op(*x, *y)
-            .map(Value::Int)
-            .map(EvalCell::Value)
-            .unwrap_or_else(null),
-        (Some(x), Some(y)) => match (as_f64(x), as_f64(y)) {
-            (Some(fx), Some(fy)) => EvalCell::Value(Value::Float(float_op(fx, fy))),
-            _ => null(),
+        (Some(Value::Int(x)), Some(Value::Int(y))) => match int_op(*x, *y) {
+            Some(n) => Ok(EvalCell::Value(Value::Int(n))),
+            None if *y == 0 && matches!(name, "/" | "%") => {
+                uncomputable(Some(TraverseError::DivisionByZero), ctx)
+            }
+            None => uncomputable(Some(TraverseError::Arithmetic(name)), ctx),
         },
-        _ => null(),
+        (x, y) => match (x.and_then(as_f64), y.and_then(as_f64)) {
+            (Some(fx), Some(fy)) => Ok(EvalCell::Value(Value::Float(float_op(fx, fy)))),
+            _ => uncomputable(Some(TraverseError::OperandType(name)), ctx),
+        },
     }
 }
 
@@ -764,5 +1132,144 @@ fn str_test(a: &EvalCell, b: &EvalCell, test: impl Fn(&str, &str) -> bool) -> Ev
     match (scalar(a), scalar(b)) {
         (Some(Value::Str(h)), Some(Value::Str(n))) => bool_cell(test(h, n)),
         _ => null(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::span::Span;
+
+    fn parameter() -> Expr {
+        Expr {
+            kind: ExprKind::Parameter("list".into()),
+            span: Span::new(0, 0),
+        }
+    }
+
+    fn sets(cap: usize) -> InSets {
+        InSets::new(
+            MemoryGovernor::new(cap),
+            None,
+            None,
+            ParameterSets::default(),
+        )
+    }
+
+    #[test]
+    fn a_hashed_list_answers_as_walking_it_does() {
+        let scalars = [
+            Value::Null,
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Int(0),
+            Value::Int(1),
+            Value::Int(i64::MIN),
+            Value::Int(i64::MAX),
+            Value::Int(9_007_199_254_740_993),
+            Value::Float(0.0),
+            Value::Float(-0.0),
+            Value::Float(1.0),
+            Value::Float(1.5),
+            Value::Float(9_007_199_254_740_992.0),
+            Value::Float(9_223_372_036_854_775_808.0),
+            Value::Float(-9_223_372_036_854_775_808.0),
+            Value::Float(f64::INFINITY),
+            Value::Float(f64::NAN),
+            Value::Str(String::new()),
+            Value::Str("1".into()),
+            Value::Str("x".repeat(5000)),
+            Value::Bytes(vec![1]),
+        ];
+        let mut needles: Vec<EvalCell> = scalars.iter().cloned().map(EvalCell::Value).collect();
+        needles.extend([
+            EvalCell::NodeRef(NodeId(1)),
+            EvalCell::Value(Value::List(vec![Value::Int(1)])),
+            EvalCell::Value(Value::Map(BTreeMap::new())),
+            EvalCell::List(vec![EvalCell::NodeRef(NodeId(1))]),
+            EvalCell::Map(BTreeMap::new()),
+        ]);
+        let mut lists = vec![Vec::new(), scalars.to_vec()];
+        for first in &scalars {
+            lists.push(vec![first.clone()]);
+            lists.push(vec![first.clone(), Value::Null]);
+            lists.push(vec![first.clone(), first.clone(), Value::Int(1)]);
+        }
+        let list = parameter();
+        for items in lists {
+            let params = HashMap::from([("list".to_string(), Value::List(items.clone()))]);
+            let cells: Vec<EvalCell> = items.iter().cloned().map(EvalCell::Value).collect();
+            let sets = sets(1 << 20);
+            for needle in &needles {
+                let hashed = sets.answer(&list, needle, &params).unwrap().unwrap();
+                assert_eq!(
+                    format!("{hashed:?}"),
+                    format!("{:?}", in_items(needle, &cells)),
+                    "{needle:?} IN {items:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lists_that_are_walked() {
+        let list = parameter();
+        let needle = EvalCell::Value(Value::Int(1));
+        for value in [
+            Value::Null,
+            Value::Int(1),
+            Value::List(vec![Value::List(Vec::new())]),
+            Value::List(vec![Value::Map(BTreeMap::new())]),
+        ] {
+            let params = HashMap::from([("list".to_string(), value.clone())]);
+            let answer = sets(1 << 20).answer(&list, &needle, &params).unwrap();
+            assert!(answer.is_none(), "{value:?}");
+        }
+        let params = HashMap::from([("list".to_string(), Value::List(vec![Value::Int(1)]))]);
+        assert!(sets(1).answer(&list, &needle, &params).unwrap().is_none());
+    }
+
+    #[test]
+    fn duplicates_are_not_charged() {
+        let governor = MemoryGovernor::new(1 << 20);
+        let sets = InSets::new(governor.clone(), None, None, ParameterSets::default());
+        let params = HashMap::from([("list".into(), Value::List(vec![Value::Int(1); 3000]))]);
+        let needle = EvalCell::Value(Value::Int(1));
+        sets.answer(&parameter(), &needle, &params).unwrap();
+        assert_eq!(governor.in_use(), SET_ITEM_BYTES);
+    }
+
+    #[test]
+    fn hashing_is_charged_and_cancelled() {
+        let list = parameter();
+        let needle = EvalCell::Value(Value::Int(1));
+        let params = HashMap::from([(
+            "list".to_string(),
+            Value::List((0..3000).map(Value::Int).collect()),
+        )]);
+        let governor = MemoryGovernor::new(1 << 20);
+        let token = CancellationToken::new();
+        let sets = InSets::new(
+            governor.clone(),
+            Some(token.clone()),
+            None,
+            ParameterSets::default(),
+        );
+        assert!(sets.answer(&list, &needle, &params).unwrap().is_some());
+        assert_eq!(governor.in_use(), 3000 * SET_ITEM_BYTES);
+        drop(sets);
+        assert_eq!(governor.in_use(), 0);
+        token.cancel();
+        let sets = InSets::new(
+            governor.clone(),
+            Some(token),
+            None,
+            ParameterSets::default(),
+        );
+        assert!(matches!(
+            sets.answer(&list, &needle, &params),
+            Err(TraverseError::Cancelled)
+        ));
+        assert_eq!(governor.in_use(), 0);
     }
 }

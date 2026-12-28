@@ -73,3 +73,11 @@ filter = '''
   + (binary_id(grax-storage::stress_index) & (test(=stress_index_maintenance_write_amplification) + test(=stress_index_scheduler_chaos_under_concurrent_writes)))
 '''
 test-group = 'cpu-heavy'
+
+# One test gets 600 s instead of the default 180 s. It ingests 200,000 nodes twice, once with four
+# indexes, in a debug build. Measured: 95 to 102 s inside full gates on a 16-core Linux host; on a
+# 12-core Linux host 194 to 202 s run alone and up to 390 s beside other builds, so 180 s ended it
+# on unchanged code. A setting not given here (the test group above) still applies.
+[[profile.default.overrides]]
+filter = 'binary_id(grax-storage::stress_index) & test(=stress_index_maintenance_write_amplification)'
+slow-timeout = { period = "60s", terminate-after = 10 }

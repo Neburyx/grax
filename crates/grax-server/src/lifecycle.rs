@@ -327,7 +327,7 @@ pub(crate) enum DurableOp {
     Close,
     /// In a late close, before its wait for readers.
     LateDrain,
-    /// In a late close, before it closes the logs.
+    /// In a late close, before it closes the log.
     LateLogs,
     /// In a late close, before it releases the database.
     LateRelease,
@@ -736,8 +736,11 @@ impl Lifecycle {
     pub(crate) fn cancel_registered_work(&self) -> bool {
         let snapshot: Vec<CancellationToken> = {
             let data = lock_state(&self.inner);
+            // Newest first: a statement still queued behind another is cancelled before the one
+            // whose end would let it be picked up.
             data.work
                 .values()
+                .rev()
                 .map(|work| work.cancellation.clone())
                 .collect()
         };
@@ -1007,11 +1010,11 @@ impl ShutdownReport {
         self.operation_at_shutdown.as_deref().copied()
     }
 
-    /// What became of each log, as of when the report was made: a log that timed out is still being
-    /// closed. `None` for a service started with
+    /// What became of the host's log, as of when the report was made: a log that timed out is still
+    /// being closed. `None` for a service started with
     /// [`ExecutionService::start`](crate::ExecutionService::start), and if the log step did not
-    /// close them: for example because the durable work was unfinished, when the service still
-    /// holds both, or because the step never ran or unwound first.
+    /// close it: for example because the durable work was unfinished, when the service still
+    /// holds it, or because the step never ran or unwound first.
     pub fn log_outcomes(&self) -> Option<LogOutcomes> {
         self.log_outcomes
     }
@@ -1188,7 +1191,7 @@ struct ShutdownRun {
     /// Read from it as the result is published, like `steps_finished_late`.
     durable_work_settled: Option<bool>,
     steps_finished_late: Option<Vec<ShutdownStep>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     faults: Vec<FaultPoint>,
     /// Entered by the first fault to fire, before it panics.
     #[cfg(test)]
@@ -1209,7 +1212,7 @@ enum StepProgress {
 }
 
 /// Where a test can make the coordinator itself panic. Each armed point fires once.
-#[cfg(test)]
+#[cfg(any(test, feature = "host-selectors"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FaultPoint {
     Leadership,
@@ -1281,7 +1284,7 @@ impl ShutdownCoordinator {
                     missed: Vec::new(),
                     durable_work_settled: None,
                     steps_finished_late: None,
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "host-selectors"))]
                     faults: Vec::new(),
                     #[cfg(test)]
                     fault_hold: None,
@@ -1308,7 +1311,7 @@ impl ShutdownCoordinator {
         lock_run(&self.inner).release = Some(release);
     }
 
-    /// Track the logs of a hosted service.
+    /// Track the log of a hosted service.
     pub(crate) fn track_logs(&self, logs: Arc<HostedLogs>) {
         lock_run(&self.inner).logs = Some(logs);
     }
@@ -1421,7 +1424,7 @@ impl ShutdownCoordinator {
         *actions.slot(step) = Some(action);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     pub(crate) fn arm_fault_for_test(&self, point: FaultPoint) {
         lock_run(&self.inner).faults.push(point);
     }
@@ -1441,24 +1444,29 @@ impl ShutdownCoordinator {
         lock_run(&self.inner).faults.clone()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     fn fault_point(&self, point: FaultPoint) {
-        let hold = {
+        {
             let mut run = lock_run(&self.inner);
             let Some(index) = run.faults.iter().position(|armed| *armed == point) else {
                 return;
             };
             run.faults.remove(index);
-            run.fault_hold.take()
-        };
-        if let Some(gate) = hold {
-            gate.enter();
+            #[cfg(test)]
+            if let Some(gate) = run.fault_hold.take() {
+                drop(run);
+                gate.enter();
+            }
         }
-        panic!("injected coordinator panic at {point:?}");
+        #[cfg(feature = "host-selectors")]
+        let what = std::hint::black_box(crate::host::seam_texts::COORDINATOR_PANIC);
+        #[cfg(not(feature = "host-selectors"))]
+        let what = "injected coordinator panic";
+        panic!("{what} at {point:?}");
     }
 
     /// Let `step` do its work and then report that it failed. Only before shutdown has begun.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     pub(crate) fn fail_step_for_test(&self, step: ShutdownStep) {
         let mut run = lock_run(&self.inner);
         let actions = run.actions.as_mut().expect("shutdown has not begun");
@@ -1466,7 +1474,11 @@ impl ShutdownCoordinator {
         let mut real = slot.take().expect("every step has its action");
         *slot = Some(Box::new(move || {
             real()?;
-            Err(ShutdownActionError::new("injected"))
+            #[cfg(feature = "host-selectors")]
+            let what = std::hint::black_box(crate::host::seam_texts::STEP_FAILURE);
+            #[cfg(not(feature = "host-selectors"))]
+            let what = "injected";
+            Err(ShutdownActionError::new(what))
         }));
     }
 
@@ -1546,7 +1558,7 @@ impl ShutdownCoordinator {
         // Leader: drive all nine steps outside the `run` lock, then publish and store the result.
         let guard = LeaderGuard(self);
         let first = catch_unwind(AssertUnwindSafe(|| {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "host-selectors"))]
             self.fault_point(FaultPoint::Leadership);
             self.run_shutdown(&mut actions, None)
         }));
@@ -1581,11 +1593,11 @@ impl ShutdownCoordinator {
             };
             let outcome = match progress {
                 StepProgress::NotStarted => {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "host-selectors"))]
                     self.fault_point(FaultPoint::BeforeCore(step));
                     let core_ok = self.run_core(step);
                     lock_run(&self.inner).progress = StepProgress::CoreDone(core_ok);
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "host-selectors"))]
                     self.fault_point(FaultPoint::AfterCore(step));
                     self.invoke(step, core_ok, actions)
                 }
@@ -1594,10 +1606,10 @@ impl ShutdownCoordinator {
                 StepProgress::Started => ShutdownStepOutcome::Panicked,
                 StepProgress::Returned(outcome) => outcome,
             };
-            #[cfg(test)]
+            #[cfg(any(test, feature = "host-selectors"))]
             self.fault_point(FaultPoint::BeforeBarrier(step));
             let outcome = self.finish_step(step, outcome);
-            #[cfg(test)]
+            #[cfg(any(test, feature = "host-selectors"))]
             self.fault_point(FaultPoint::AfterFinish(step));
             self.record_barrier(step, outcome);
         }
@@ -1638,7 +1650,7 @@ impl ShutdownCoordinator {
         } else {
             ShutdownStepOutcome::Panicked
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "host-selectors"))]
         self.fault_point(FaultPoint::ActionReturned(step));
         lock_run(&self.inner).progress = StepProgress::Returned(outcome.clone());
         outcome
@@ -1807,12 +1819,11 @@ impl ShutdownCoordinator {
             run.progress = StepProgress::NotStarted;
         }
         #[cfg(test)]
-        {
-            self.inner
-                .lifecycle
-                .emit_event(TestEvent::BarrierRecorded(barrier));
-            self.fault_point(FaultPoint::BarrierRecorded(step));
-        }
+        self.inner
+            .lifecycle
+            .emit_event(TestEvent::BarrierRecorded(barrier));
+        #[cfg(any(test, feature = "host-selectors"))]
+        self.fault_point(FaultPoint::BarrierRecorded(step));
     }
 
     /// Construct a coordinator around a fresh, standalone, hook-bearing `Lifecycle`. Phase 5 Slice
@@ -2130,7 +2141,6 @@ mod phase5_tests {
     use super::*;
     use crate::writer::WriterHook;
     use crate::{ExecutionService, ServerConfig};
-    use grax::log::{BoundedLogController, LogConfig};
     use grax::Database;
     use grax_testkit::{
         OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
@@ -2190,6 +2200,28 @@ mod phase5_tests {
             send(&tx, TestEvent::ActionCompleted(step));
             Ok(())
         })
+    }
+
+    #[test]
+    fn registered_work_is_cancelled_newest_first() {
+        let lifecycle = Lifecycle::new();
+        let cancelled = Arc::new(Mutex::new(Vec::new()));
+        let work: Vec<_> = (0..3)
+            .map(|registered| {
+                let token = CancellationToken::new();
+                let seen = Arc::clone(&cancelled);
+                let subscription = token.register(move || seen.lock().unwrap().push(registered));
+                let registration = lifecycle
+                    .register_work(WorkKind::PlainWrite, token)
+                    .expect("admitted");
+                (registration, subscription)
+            })
+            .collect();
+
+        assert!(lifecycle.cancel_registered_work());
+
+        assert_eq!(*cancelled.lock().unwrap(), [2, 1, 0]);
+        drop(work);
     }
 
     #[test]
@@ -3636,24 +3668,6 @@ mod phase5_tests {
         });
     }
 
-    /// A log writer that reports when its worker thread lets go of it.
-    struct SignalOnDrop(Sender<()>);
-    impl std::io::Write for SignalOnDrop {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    impl Drop for SignalOnDrop {
-        fn drop(&mut self) {
-            // Slow, so that a shutdown not waiting for this thread returns before the signal.
-            thread::sleep(Duration::from_millis(200));
-            let _ = self.0.send(());
-        }
-    }
-
     #[test]
     fn coordinator_unwind_still_stops_listeners_and_joins_threads() {
         bounded(|| {
@@ -3669,14 +3683,7 @@ mod phase5_tests {
                     .expect("create db");
                 let db = owned.handle().clone();
                 let (writer_exited_tx, writer_exited) = mpsc::channel();
-                let (log_closed_tx, log_closed) = mpsc::channel();
-                let controller = BoundedLogController::with_writer(
-                    &db.governor().clone(),
-                    LogConfig::default(),
-                    SignalOnDrop(log_closed_tx),
-                )
-                .expect("log controller");
-                let service = ExecutionService::start_with_test_hooks_and_controller(
+                let service = ExecutionService::start_with_test_hooks_and_lifecycle(
                     db.clone(),
                     ServerConfig::default(),
                     crate::read_executor::TestHook::default(),
@@ -3685,11 +3692,9 @@ mod phase5_tests {
                         ..WriterHook::default()
                     },
                     Lifecycle::new(),
-                    controller,
                 )
                 .expect("service starts");
                 assert_eq!(writer_exited.try_recv(), Err(mpsc::TryRecvError::Empty));
-                assert_eq!(log_closed.try_recv(), Err(mpsc::TryRecvError::Empty));
                 let loopback = "127.0.0.1:0".parse().expect("address");
                 let http = crate::listener::spawn_http_listener(
                     Arc::clone(&service),
@@ -3737,9 +3742,8 @@ mod phase5_tests {
                 let report = coord.project_shutdown_report();
                 assert_eq!(report.step_outcomes(), all_completed());
                 assert_eq!(db.scheduler_state(), grax::SchedulerState::Stopped);
-                // Without waiting: both threads had finished when shutdown returned.
+                // Without waiting: the writer thread had finished when shutdown returned.
                 assert_eq!(writer_exited.try_recv(), Ok(()));
-                assert_eq!(log_closed.try_recv(), Ok(()));
                 assert!(!db.is_serving(), "the serving claim is released");
                 drop((service, db));
                 owned.close().expect("close temporary database");

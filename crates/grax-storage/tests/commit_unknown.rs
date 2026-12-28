@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use grax_core::{ErrorCode, PropMap};
-use grax_storage::{Database, FaultPlan, StorageError, WriteTxn};
+use grax_storage::{watch_commits, CommitMark, Database, FaultPlan, StorageError, WriteTxn};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
 type Commit = for<'db> fn(WriteTxn<'db>) -> Result<u64, StorageError>;
@@ -89,4 +89,40 @@ fn a_failure_ahead_of_the_engine_commit_keeps_its_own_code() {
         assert!(matches!(error, StorageError::Io(_)), "{name}: {error:?}");
         assert!(db.node(node).unwrap().is_none(), "{name}");
     }
+}
+
+/// The mark a writer watches: up from the engine's commit on, and only while it is watched.
+#[test]
+fn a_watched_mark_is_raised_by_the_engine_commit_and_nothing_ahead_of_it() {
+    let authority = authority("commit-mark");
+    let plan = FaultPlan::new();
+    let owned = create(&authority, &plan);
+    let db = owned.handle();
+    let commit = |mark: &CommitMark| {
+        let txn = db.begin_write().unwrap();
+        txn.create_node(vec![], PropMap::new()).unwrap();
+        let _watching = watch_commits(vec![mark.clone()]);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| txn.commit()))
+    };
+
+    let refused = CommitMark::default();
+    plan.arm_next_commit_failure();
+    assert!(commit(&refused).unwrap().is_err());
+    assert!(!refused.is_raised(), "a failure ahead of the commit");
+
+    let panicked = CommitMark::default();
+    plan.configure_panic_at_durability_stage("ahead of the commit");
+    plan.arm_panic_at_durability_stage();
+    assert!(commit(&panicked).is_err());
+    assert!(!panicked.is_raised(), "a panic ahead of the commit");
+
+    let applied = CommitMark::default();
+    plan.arm_after_commit_panic();
+    assert!(commit(&applied).is_err());
+    assert!(applied.is_raised(), "a panic after the commit");
+
+    let unwatched = CommitMark::default();
+    drop(watch_commits(vec![unwatched.clone()]));
+    db.begin_write().unwrap().commit().unwrap();
+    assert!(!unwatched.is_raised(), "a commit after the watch");
 }

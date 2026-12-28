@@ -9,7 +9,7 @@ use crate::{
     kv::{
         codec::LogicalValue,
         family::CfId,
-        latch::WriteLatch,
+        latch::{Apart, WriteLatch},
         point::{PointRead, ValueGuard},
         traversal::TraversalBounds,
     },
@@ -91,7 +91,11 @@ impl<'txn> RocksLocalRead<'txn> {
             return Err(unsupported_borrowing_family(family));
         }
         let handle = self.owner.family_handle(family)?;
-        let scan = Scan::new(family, bounds, Arc::clone(&self.owner.latch))?;
+        let scan = Scan::new(
+            family,
+            bounds,
+            Arc::new(Apart(Arc::clone(&self.owner.latch))),
+        )?;
         Ok(RocksBorrowingTraversal::open(
             self.txn, self.live, &handle, scan,
         ))

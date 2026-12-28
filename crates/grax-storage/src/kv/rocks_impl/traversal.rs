@@ -12,7 +12,7 @@ use crate::{
     kv::{
         codec::Codec,
         family::CfId,
-        latch::WriteLatch,
+        latch::ReaderLatch,
         traversal::{BorrowingCursor, TraversalBound, TraversalBounds, TraversalEntry},
     },
     StorageError,
@@ -147,14 +147,14 @@ pub(super) struct Scan {
     /// The removed records one move of the iterator may pass over, 0 for any number.
     pub(super) skip_limit: u64,
     /// Where a failure of the iterator is recorded: the scan has no owner to reach it through.
-    latch: Arc<WriteLatch>,
+    latch: ReaderLatch,
 }
 
 impl Scan {
     pub(super) fn new(
         family: CfId,
         bounds: TraversalBounds<'_>,
-        latch: Arc<WriteLatch>,
+        latch: ReaderLatch,
     ) -> Result<Self, StorageError> {
         Ok(Self {
             latch,

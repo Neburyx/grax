@@ -19,7 +19,11 @@ use rocksdb::{
 };
 
 use crate::{
-    kv::{family::CfId, latch::WriteLatch, traversal::TraversalEntry},
+    kv::{
+        family::CfId,
+        latch::{Apart, ReaderLatch, WriteLatch},
+        traversal::TraversalEntry,
+    },
     StorageError,
 };
 
@@ -143,12 +147,26 @@ impl Lease {
     }
 }
 
+/// What one reader of a lease counts its cursors on, apart from the lease's other readers. A
+/// cursor takes a share of the reader and of its latch, and none of the lease itself.
+struct Reader {
+    lease: Arc<Lease>,
+    latch: ReaderLatch,
+}
+
+impl Reader {
+    fn new(lease: Arc<Lease>) -> Arc<Apart<Self>> {
+        let latch = Arc::new(Apart(Arc::clone(&lease.latch)));
+        Arc::new(Apart(Self { lease, latch }))
+    }
+}
+
 /// One share of a lease. Dropping it gives up that share only. It is what the owner's
 /// `begin_read` registers, and what `into_txn` hands from a probe snapshot to the snapshot that
 /// carries the real retention token. Exclusive to one owner at a time: it is not `Clone` and not
 /// `Sync`.
 pub(crate) struct RocksSnapshotHandle {
-    lease: Arc<Lease>,
+    reader: Arc<Apart<Reader>>,
     _exclusive: PhantomData<Cell<()>>,
 }
 
@@ -160,36 +178,44 @@ impl RocksSnapshotHandle {
         latch: &Arc<WriteLatch>,
     ) -> Self {
         Self {
-            lease: Lease::register(Arc::clone(db), registry, Arc::clone(latch)),
+            reader: Reader::new(Lease::register(Arc::clone(db), registry, Arc::clone(latch))),
             _exclusive: PhantomData,
         }
     }
 
-    /// Another share of the same lease.
+    /// Another share of the same lease, for the same reader.
     pub(super) fn share(&self) -> Self {
         Self {
-            lease: Arc::clone(&self.lease),
+            reader: Arc::clone(&self.reader),
+            _exclusive: PhantomData,
+        }
+    }
+
+    /// Another share of the same lease, for another reader.
+    pub(super) fn fork(&self) -> Self {
+        Self {
+            reader: Reader::new(Arc::clone(&self.reader.0.lease)),
             _exclusive: PhantomData,
         }
     }
 
     pub(super) fn db(&self) -> &NativeDb {
-        self.lease.db()
+        self.reader.0.lease.db()
     }
 
-    pub(super) fn latch(&self) -> &Arc<WriteLatch> {
-        &self.lease.latch
+    pub(super) fn latch(&self) -> &ReaderLatch {
+        &self.reader.0.latch
     }
 
     /// The value stored under `key` in `family` at this lease's snapshot. The read options that
     /// carry the snapshot (a raw pointer with no lifetime) never leave this file: each is built,
     /// used and dropped inside an operation that borrows the handle.
     pub(super) fn get(&self, family: CfId, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
-        self.lease.latch.forced_read()?;
+        self.reader.0.lease.latch.forced_read()?;
         let db = self.db();
         let family_handle = bound_family(db, family)?;
-        db.get_cf_opt(&family_handle, key, &self.lease.read_options())
-            .map_err(|error| self.lease.latch.engine_status(&error, Site::Read))
+        db.get_cf_opt(&family_handle, key, &self.reader.0.lease.read_options())
+            .map_err(|error| self.reader.0.lease.latch.engine_status(&error, Site::Read))
     }
 
     /// As [`Self::get`], but lends the engine-pinned bytes to `inspect` instead of copying them.
@@ -199,21 +225,21 @@ impl RocksSnapshotHandle {
         key: &[u8],
         inspect: impl FnOnce(Option<&[u8]>) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
-        self.lease.latch.forced_read()?;
+        self.reader.0.lease.latch.forced_read()?;
         let db = self.db();
         let family_handle = bound_family(db, family)?;
         let value = db
-            .get_pinned_cf_opt(&family_handle, key, &self.lease.read_options())
-            .map_err(|error| self.lease.latch.engine_status(&error, Site::Read))?;
+            .get_pinned_cf_opt(&family_handle, key, &self.reader.0.lease.read_options())
+            .map_err(|error| self.reader.0.lease.latch.engine_status(&error, Site::Read))?;
         inspect(value.as_deref())
     }
 
     /// The number of rows in `family` at this lease's snapshot, by iterating them.
     pub(super) fn count(&self, family: CfId) -> Result<u64, StorageError> {
-        self.lease.latch.forced_read()?;
+        self.reader.0.lease.latch.forced_read()?;
         let db = self.db();
         let family_handle = bound_family(db, family)?;
-        let mut iter = db.raw_iterator_cf_opt(&family_handle, self.lease.read_options());
+        let mut iter = db.raw_iterator_cf_opt(&family_handle, self.reader.0.lease.read_options());
         iter.seek_to_first();
         let mut count = 0u64;
         while iter.valid() {
@@ -221,7 +247,7 @@ impl RocksSnapshotHandle {
             iter.next();
         }
         iter.status()
-            .map_err(|error| self.lease.latch.engine_status(&error, Site::Read))?;
+            .map_err(|error| self.reader.0.lease.latch.engine_status(&error, Site::Read))?;
         Ok(count)
     }
 }
@@ -254,7 +280,7 @@ impl LeasedIter {
         family: CfId,
         scan: &mut Scan,
     ) -> Result<Self, StorageError> {
-        let lease = Arc::clone(&handle.lease);
+        let lease = Arc::clone(&handle.reader.0.lease);
         #[cfg(test)]
         lease
             ._registration
@@ -283,7 +309,7 @@ impl LeasedIter {
     pub(super) fn reads(&self, handle: &RocksSnapshotHandle) -> bool {
         let inner = self.inner.as_ref();
         let inner = inner.expect("the iterator is present until drop");
-        Arc::ptr_eq(inner.borrow_lease(), &handle.lease)
+        Arc::ptr_eq(inner.borrow_lease(), &handle.reader.0.lease)
     }
 
     pub(super) fn advance(&mut self, scan: &mut Scan) -> Result<bool, StorageError> {
@@ -1049,16 +1075,17 @@ mod tests {
         let second = snapshot
             .traverse(CfId::OutAdj, TraversalBounds::UNBOUNDED)
             .unwrap();
+        assert_eq!(witness.strong_count(), 1, "the reader holds the token once");
         assert_eq!(
-            witness.strong_count(),
+            snapshot.token_holders(),
             3,
-            "the parent and each cursor hold one"
+            "the parent and each cursor share that hold"
         );
         assert_eq!(collect_owned(&mut first), vec![sample_row(CfId::Nodes)]);
         assert_eq!(
-            witness.strong_count(),
+            snapshot.token_holders(),
             2,
-            "a drained cursor gives up its token clone"
+            "a drained cursor gives up its share"
         );
 
         drop(snapshot);

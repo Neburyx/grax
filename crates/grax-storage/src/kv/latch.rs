@@ -9,6 +9,27 @@ use std::sync::{
 
 use crate::StorageError;
 
+/// A value on cache lines of its own. In an `Arc` it keeps the two counts clear of every other
+/// allocation's: each reader's are written for every cursor it opens, and two readers' on one
+/// line would pass it between their threads each time. 128 bytes is the line of the widest
+/// processor the server is built for.
+#[derive(Default)]
+#[repr(align(128))]
+pub(crate) struct Apart<T>(pub(crate) T);
+
+impl<T> std::ops::Deref for Apart<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+/// The latch as one reader of the store holds it, for its cursors to keep a share of. Each
+/// reader's is counted apart, so that threads do not meet on the store's one count for every
+/// cursor they open.
+pub(crate) type ReaderLatch = std::sync::Arc<Apart<std::sync::Arc<WriteLatch>>>;
+
 #[derive(Debug, Default)]
 pub(crate) struct WriteLatch {
     /// The first report that the store cannot be relied on. It outranks `degraded`.

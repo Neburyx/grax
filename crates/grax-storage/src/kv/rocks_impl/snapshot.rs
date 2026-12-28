@@ -13,7 +13,7 @@ use crate::{
     kv::{
         codec::LogicalValue,
         family::CfId,
-        latch::WriteLatch,
+        latch::{Apart, ReaderLatch},
         point::PointRead,
         traversal::{
             OwnedTraversal, SnapshotDiagnostics, SnapshotTraversal, TraversalBound,
@@ -107,7 +107,8 @@ fn stored_bytes_supported(family: CfId) -> bool {
 /// from is gone. A cursor holds its share until its own terminal result or its drop.
 pub(crate) struct RocksSnapshot<R> {
     handle: Option<RocksSnapshotHandle>,
-    retention: Option<R>,
+    /// Held by an `Arc` of this reader's own, which is what its cursors keep a share of.
+    retention: Option<Arc<Apart<R>>>,
 }
 
 impl RocksSnapshot<()> {
@@ -124,7 +125,7 @@ impl<R> RocksSnapshot<R> {
     pub(crate) fn new(handle: RocksSnapshotHandle, retention: R) -> Self {
         Self {
             handle: Some(handle),
-            retention: Some(retention),
+            retention: Some(Arc::new(Apart(retention))),
         }
     }
 
@@ -150,19 +151,29 @@ impl<R> RocksSnapshot<R> {
     }
 }
 
-impl<R: Clone> RocksSnapshot<R> {
-    fn retention(&self) -> R {
-        self.retention
-            .as_ref()
-            .expect("snapshot retention accessed after release")
-            .clone()
+#[cfg(test)]
+impl<R> RocksSnapshot<R> {
+    /// This reader and each of its cursors that has not given the token up.
+    pub(super) fn token_holders(&self) -> usize {
+        self.retention.as_ref().map_or(0, Arc::strong_count)
     }
 }
 
 impl<R: Clone> RocksSnapshot<R> {
-    /// Another share of the same native snapshot and retention token.
+    fn retention(&self) -> Arc<Apart<R>> {
+        Arc::clone(
+            self.retention
+                .as_ref()
+                .expect("snapshot retention accessed after release"),
+        )
+    }
+}
+
+impl<R: Clone> RocksSnapshot<R> {
+    /// Another share of the same native snapshot and retention token, for another thread: its
+    /// cursors are counted apart from this one's.
     pub(crate) fn fork(&self) -> Self {
-        Self::new(self.handle().share(), self.retention())
+        Self::new(self.handle().fork(), R::clone(&self.retention().0))
     }
 
     /// An iterator over `family` at this snapshot that stops at `end`, for seeking to and fro.
@@ -190,7 +201,7 @@ impl<R: Clone> RocksSnapshot<R> {
 /// no retention token of its own, so the snapshot it came from must outlive it.
 pub(crate) struct KeyProbe {
     iter: LeasedIter,
-    latch: Arc<WriteLatch>,
+    latch: ReaderLatch,
     #[cfg(test)]
     family: CfId,
 }
@@ -276,7 +287,7 @@ impl<R> PointRead for RocksSnapshot<R> {
 pub(crate) struct RocksTraversal<R> {
     iter: Option<LeasedIter>,
     scan: Scan,
-    retention: Option<R>,
+    retention: Option<Arc<Apart<R>>>,
     /// Set while the rows come from an expansion's shared iterator.
     sharing: Option<Box<Sharing>>,
 }
@@ -413,7 +424,7 @@ impl<R> Drop for RocksTraversal<R> {
     }
 }
 
-impl<R: Clone + Send + 'static> RocksSnapshot<R> {
+impl<R: Clone + Send + Sync + 'static> RocksSnapshot<R> {
     /// As `traverse` from `start` to `end`, both included, for one source of the expansion that
     /// holds `share`. The sources after the first are read through one iterator.
     pub(crate) fn traverse_shared(
@@ -458,7 +469,7 @@ impl<R: Clone + Send + 'static> RocksSnapshot<R> {
     }
 }
 
-impl<R: Clone + Send + 'static> SnapshotTraversal for RocksSnapshot<R> {
+impl<R: Clone + Send + Sync + 'static> SnapshotTraversal for RocksSnapshot<R> {
     type Cursor = RocksTraversal<R>;
 
     fn traverse(
@@ -587,6 +598,22 @@ mod tests {
 
         drop(cursor);
         drop(PathLock::acquire(&resolved).unwrap());
+    }
+
+    #[test]
+    fn a_cursor_of_a_fork_adds_to_no_count_the_first_reader_counts_on() {
+        let dir = ScratchDir::new();
+        let owner = fresh_owner(&dir);
+        let first = owner.begin_read().unwrap();
+        let fork = first.fork();
+        let own = first.handle().latch();
+        assert!(!Arc::ptr_eq(own, fork.handle().latch()));
+        assert!(Arc::ptr_eq(&own.0, &fork.handle().latch().0));
+        let counts = || (Arc::strong_count(own), Arc::strong_count(&own.0));
+        let before = counts();
+        let cursor = fork.traverse(CfId::OutAdj, unbounded()).unwrap();
+        assert_eq!(counts(), before);
+        drop(cursor);
     }
 
     #[test]

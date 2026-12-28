@@ -12,7 +12,7 @@ use crate::{
         batch::MutationBatch,
         codec::LogicalValue,
         family::CfId,
-        latch::WriteLatch,
+        latch::{Apart, WriteLatch},
         point::PointRead,
         traversal::{BorrowingTraversal, TraversalBounds},
     },
@@ -279,7 +279,7 @@ impl BorrowingTraversal for RocksMutationBatch<'_> {
         if !batch_traversal_supported(family) {
             return Err(unsupported_borrowing_family(family));
         }
-        let scan = Scan::new(family, bounds, Arc::clone(self.latch))?;
+        let scan = Scan::new(family, bounds, Arc::new(Apart(Arc::clone(self.latch))))?;
         Ok(RocksBorrowingTraversal::open(
             self.txn,
             self.live,

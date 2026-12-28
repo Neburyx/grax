@@ -8,11 +8,13 @@ A pnpm workspace with one application and three packages:
   as JSON. Each result is a card: its statement at the head with the buttons to download, to put it
   back in the editor, to pin, to fold and to close, under it how it ended, how many rows came and
   how long it took, and then its views. Under the editor stand `Run`, `Explain`, `Profile`, the
-  Read-only switch, `Time limit`, `Parameters` and `Save`. A `PROFILE` is asked about before it is sent. A result can be folded or closed, and its statement put
-  back in the editor. `Explain` and `Profile` send the editor's statement with that word before it, and leave the text as it is.
-  A run that failed with a part of its plan shows that part under the error. It keeps 10 results, and no more than 150 MiB of streamed
-  rows. Up to 5 results can be pinned, listed first and kept besides those 10, within the same
-  150 MiB; a pin is refused where it would leave no room for the next run.
+  Read-only switch, `Time limit`, `Parameters` and `Save`. A `PROFILE` is asked about before it is
+  sent. A result can be folded or closed, and its statement put back in the editor. `Explain` and
+  `Profile` send the editor's statement with that word before it, and leave the text as it is.
+  A run that failed with a part of its plan shows that part under the error. It keeps 10 results,
+  and no more than 150 MiB of streamed rows. Up to 5 results can be pinned, listed first and kept
+  besides those 10, within the same 150 MiB; a pin is refused where it would leave no room for the
+  next run.
   An ended result that has a table can be downloaded as CSV or JSON, with the rows the page kept.
   In CSV a text or column name that a spreadsheet could take for a formula gets a `'` in front.
   It has a read-only switch, a time limit for one run, a request to reload where the server speaks
@@ -31,6 +33,15 @@ A pnpm workspace with one application and three packages:
   Choosing a statement puts it in the editor and does not run it. **Clear local data**, in Saved,
   asks first, then deletes the saved statements, the history and whatever else is stored for this
   address and port; the database is not touched.
+  **Admin**, at the foot of the rail, lies over the console, which stays as it was, a run going on
+  included; a drawer's button goes back to it. **Overview** shows whether the server says it is
+  ready, and why not, then figures of its work, storage, space and index builds; a figure the server
+  cannot give is "Unavailable" with why, never 0. **Indexes** lists the indexes with their states,
+  creates one from a label and a property, and drops one after asking; the jobs started from this
+  page are read every second until they end. Read-only turns off both changes. The page sends each
+  change once, and after a refusal or a lost answer says what the list holds. What an admin page
+  shows is read again 10 s after the last read ended, not while the page is hidden or after 5
+  minutes without input; `Refresh` reads at any time. None of it is stored.
   What is stored in the browser: saved statements, with their names and without parameter values, in
   `localStorage`, for this address and port, and beside them how labels and relationship types are to
   look (their names, the names of properties and the choices, never a value of the database); the
@@ -39,6 +50,8 @@ A pnpm workspace with one application and three packages:
 - `packages/language` (`@grax/language`): the editor's look, its colouring and its completion.
 - `packages/graph-view` (`@grax/graph-view`): the graph of a result, its layout in a worker and its
   drawing with Sigma on WebGL 2. The page loads the drawing code only when a graph is first shown.
+- `packages/wire` (`@grax/wire`): the wire format. It imports nothing else and makes no requests.
+- `packages/client` (`@grax/client`): the only package that makes requests.
 
 A finished result with a node, a relationship or a path in any cell opens on **Graph**. Each node and
 relationship is drawn once. A node has the colour of its first
@@ -86,8 +99,6 @@ A label has one colour in the whole page: the Schema list, the drawing and the p
 table. A label gets its colour when the page first meets it, as a rule in the order the database
 lists the labels; a result drawn before that list has arrived gives its own order, and then a reload
 may colour its labels differently. Colours repeat when there are more than six.
-- `packages/wire` (`@grax/wire`): the wire format. It imports nothing else and makes no requests.
-- `packages/client` (`@grax/client`): the only package that makes requests.
 
 `test-page/` is a minimal page that runs a statement through the client. Of a streamed result the client
 keeps at most 10,000 rows and 50 MiB of header and row records, and says that it cut the result; of a
@@ -140,11 +151,11 @@ argument is the database folder, whatever it is):
 cargo run -p grax-server --example serve -- <folder> 127.0.0.1:8080
 ```
 
-Each serves on `http://127.0.0.1:5173` and forwards `GET /health`, `GET /schema`, `POST /query`
-and `POST /query/cancel` to a
-database server on `127.0.0.1:8080`, for requests of its own page only. That check is development and
-test tooling: a local program can forge the headers it reads, and it does not protect the database
-server's own port.
+Each serves on `http://127.0.0.1:5173` and forwards to a database server on `127.0.0.1:8080`, for
+requests of its own page only: `GET /health`, `GET /schema`, `GET /metrics`, `GET
+/index-jobs/<number>`, `GET`, `POST` and `DELETE /indexes`, `POST /query` and `POST /query/cancel`.
+That check is development and test tooling: a local program can forge the headers it reads, and it
+does not protect the database server's own port.
 
 The database server has no authentication. It refuses a request with an `Origin` header or one not
 addressed to an IP address or `localhost`, and over HTTP a method other than `GET` or `HEAD` without

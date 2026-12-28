@@ -4,28 +4,36 @@
  */
 import type { IndexDescriptor } from '@grax/wire';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { bounded, pieces } from '../format/text.ts';
+import { COLUMNS, page } from '../format/window.ts';
+import { middle, shorten } from '../shorten.ts';
 import { isReadOnly, isStale, READ_ONLY_SAID, subscribeConsole } from '../state/admin.ts';
 import {
+  type Asked,
   type Drop,
+  dismissDrop,
   drop,
   get,
+  getDrop,
   getDrops,
+  getLost,
   type IndexList,
+  lastReadAt,
   read,
+  replaced,
   sameIndex,
+  sendable,
   subscribe,
   type Target,
+  withdraw,
 } from '../state/indexes.ts';
 import { DbText } from './db-text.tsx';
 import { Dialog } from './dialog.tsx';
-import { useRead } from './fresh.tsx';
+import { timeOf, useRead } from './fresh.tsx';
 import { EndMark } from './mark.tsx';
 
-/** A name draws no more than this in the list, and this in the question. */
+/** A name draws no more than this many characters in the list, its start and its end. */
 const DRAWN = 200;
-const ASKED = 2000;
-/** And this in the question's title, which is one text. */
+/** And this in the question and its title; a longer one is also given whole, in a box of its own. */
 const TITLED = 60;
 
 const STATES: Record<
@@ -38,22 +46,20 @@ const STATES: Record<
   dropping: { mark: 'Running', label: 'Being dropped', said: 'being dropped' },
 };
 
-/** A name in a plain text: its controls as escapes, and only its beginning. */
-const plain = (name: string) => {
-  const { shown, more } = bounded(name, TITLED);
-  const drawn = pieces(shown)
-    .map((piece) => piece.text)
-    .join('')
-    .replaceAll('\n', ' ');
-  return more ? `${drawn}…` : drawn;
-};
+/** A name in a plain text: its controls as escapes, and no more than its two ends. */
+const plain = (name: string) => shorten(name, TITLED).replaceAll('\n', ' ');
 
 /** The same, where it is seen among other words: its direction its own. */
 const isolated = (name: string) => `\u2068${plain(name)}\u2069`;
 
+/** A name cut to `most` characters, drawn: a character may take two units. */
+const Cut = ({ name, most }: { name: string; most: number }) => (
+  <DbText text={middle(name, most)} limit={2 * most} />
+);
+
 const Index = ({ label, property }: Target) => (
   <code className="ix" dir="ltr">
-    :<DbText text={label} limit={DRAWN} />(<DbText text={property} limit={DRAWN} />)
+    :<Cut name={label} most={DRAWN} />(<Cut name={property} most={DRAWN} />)
   </code>
 );
 
@@ -82,56 +88,89 @@ function Holds({
   );
 }
 
-function Notice({ of, list, stale }: { of: Drop; list: IndexList; stale: boolean }) {
+/** The tone, the title and the text of what there is to say of a drop. */
+function said(of: Drop, list: IndexList, stale: boolean) {
   const name = <Index label={of.label} property={of.property} />;
   switch (of.state) {
     case 'held':
-      return (
-        <div className="note warn">
-          <b>Nothing was sent for {name}</b>
-          <p>{READ_ONLY_SAID}</p>
-        </div>
-      );
+      return ['warn', <>Nothing was sent for {name}</>, READ_ONLY_SAID] as const;
     case 'unsendable':
-      return (
-        <div className="note warn">
-          <b>Nothing was sent for {name}</b>
-          <p>This page cannot send this name.</p>
-        </div>
-      );
+      return [
+        'warn',
+        <>Nothing was sent for {name}</>,
+        'This page cannot send this name.',
+      ] as const;
+    case 'changed':
+      return [
+        'warn',
+        <>Nothing was sent for {name}</>,
+        'The list no longer holds the index that was asked about. It may have been dropped, or dropped and created again.',
+      ] as const;
     case 'refused':
-      return (
-        <div className="note warn">
-          <b>The server answered the drop of {name} with a refusal</b>
-          <p>
-            <code>{of.code}</code> A browser can send a request twice, so this alone does not say
-            what became of the index. <Holds of={of} list={list} stale={stale} />
-          </p>
-        </div>
-      );
+      return [
+        'warn',
+        <>The server answered the drop of {name} with a refusal</>,
+        <>
+          <code>{of.code}</code> A browser can send a request twice, so this alone does not say what
+          became of the index. <Holds of={of} list={list} stale={stale} />
+        </>,
+      ] as const;
     case 'unknown':
-      return (
-        <div className="note unk">
-          <b>Outcome unknown: the drop of {name}</b>
-          <p>
-            No clear answer came. The change may still be waiting on the server, so the list can
-            still change. <Holds of={of} list={list} stale={stale} />
-          </p>
-        </div>
-      );
+      return [
+        'unk',
+        <>Outcome unknown: the drop of {name}</>,
+        <>
+          No clear answer came. The change may still be waiting on the server, so the list can still
+          change. <Holds of={of} list={list} stale={stale} />
+        </>,
+      ] as const;
     default:
-      return null;
+      return undefined;
   }
+}
+
+function Notice({
+  of,
+  list,
+  stale,
+  onDismiss,
+}: {
+  of: Drop;
+  list: IndexList;
+  stale: boolean;
+  onDismiss: () => void;
+}) {
+  const note = said(of, list, stale);
+  if (!note) return null;
+  const [tone, title, text] = note;
+  return (
+    <div className={`note ${tone}`}>
+      <b>{title}</b>
+      <p>{text}</p>
+      <button
+        type="button"
+        aria-label={`Dismiss the note on the drop of ${plain(of.label)}, ${plain(of.property)}`}
+        onClick={({ detail }) => {
+          if (detail <= 1) onDismiss();
+        }}
+      >
+        Dismiss
+      </button>
+    </div>
+  );
 }
 
 export function AdminIndexes() {
   useRead(read);
   const list = useSyncExternalStore(subscribe, get, get);
   const drops = useSyncExternalStore(subscribe, getDrops, getDrops);
+  const lost = useSyncExternalStore(subscribe, getLost, getLost);
   const readOnly = useSyncExternalStore(subscribeConsole, isReadOnly, isReadOnly);
   const stale = useSyncExternalStore(subscribeConsole, isStale, isStale);
   /** The index the question is about, as it was at the press. */
-  const [asked, setAsked] = useState<Target>();
+  const [asked, setAsked] = useState<Asked>();
+  const [from, setFrom] = useState(0);
+  const cancel = useRef<HTMLButtonElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const after = useRef<'open' | 'sent' | undefined>(undefined);
 
@@ -145,8 +184,26 @@ export function AdminIndexes() {
     after.current = undefined;
   }, [asked]);
 
+  // After the dialog has opened: the box of long names would otherwise take the focus.
+  useEffect(() => {
+    if (asked) cancel.current?.focus();
+  }, [asked]);
+
+  // A list read while the question is open may show its index gone, or another in its place.
+  useEffect(() => {
+    if (!asked || list.state !== 'read' || !replaced(asked)) return;
+    after.current = 'sent';
+    setAsked(undefined);
+    withdraw(asked);
+  }, [asked, list]);
+
   const off = readOnly ? 'drop-off' : stale ? 'stale' : undefined;
   const indexes = list.state === 'read' ? list.indexes : [];
+  // A list that got shorter under a later page shows its last one.
+  const last = Math.max(0, Math.floor((indexes.length - 1) / COLUMNS) * COLUMNS);
+  const [start, end] = page(Math.min(from, last), indexes.length);
+  const readSince = lastReadAt();
+  const long = asked && (asked.label.length > TITLED || asked.property.length > TITLED);
 
   return (
     <section className="indexes">
@@ -162,12 +219,22 @@ export function AdminIndexes() {
         </p>
       )}
       <div role="status">
+        {lost > 0 && (
+          <p className="quiet">
+            {lost.toLocaleString('en-US')} older notes on drops with no known outcome are no longer
+            kept.
+          </p>
+        )}
         {drops.map((each) => (
           <Notice
             key={JSON.stringify([each.label, each.property])}
             of={each}
             list={list}
             stale={stale}
+            onDismiss={() => {
+              dismissDrop(each);
+              heading.current?.focus();
+            }}
           />
         ))}
       </div>
@@ -183,6 +250,33 @@ export function AdminIndexes() {
         </p>
       ) : (
         <div className="tw">
+          {indexes.length > COLUMNS && (
+            <div className="schema-pages">
+              {/* Not `disabled`, which would drop the focus at an end. */}
+              <button
+                type="button"
+                className="plain"
+                aria-label="Previous indexes"
+                aria-disabled={start === 0}
+                onClick={() => setFrom(Math.max(0, start - COLUMNS))}
+              >
+                Previous
+              </button>
+              <span role="status">
+                {(start + 1).toLocaleString('en-US')}–{end.toLocaleString('en-US')} of{' '}
+                {indexes.length.toLocaleString('en-US')}
+              </span>
+              <button
+                type="button"
+                className="plain"
+                aria-label="Next indexes"
+                aria-disabled={end === indexes.length}
+                onClick={() => setFrom(Math.min(last, start + COLUMNS))}
+              >
+                Next
+              </button>
+            </div>
+          )}
           <table className="list" aria-labelledby="indexes-title">
             <thead>
               <tr>
@@ -194,11 +288,9 @@ export function AdminIndexes() {
               </tr>
             </thead>
             <tbody>
-              {indexes.map((index) => {
-                const { label, property, state } = index;
-                const sending = drops.some(
-                  (each) => each.state === 'sending' && sameIndex(each, index),
-                );
+              {indexes.slice(start, end).map((index) => {
+                const { label, property, state, indexId, generation } = index;
+                const sending = getDrop(index)?.state === 'sending';
                 return (
                   <tr key={JSON.stringify([label, property])}>
                     <td>
@@ -211,9 +303,15 @@ export function AdminIndexes() {
                           Statements do not use it. The list does not give the reason.
                         </span>
                       )}
+                      {state !== 'dropping' && !sendable(index) && (
+                        <span className="why">
+                          This page cannot drop it: it sends only names of the letters A to Z,
+                          digits and _ that do not start with a digit.
+                        </span>
+                      )}
                     </td>
                     <td className="r">
-                      {state !== 'dropping' && (
+                      {state !== 'dropping' && sendable(index) && (
                         <button
                           type="button"
                           aria-label={`${sending ? 'Sending the drop of the' : 'Drop'} index on ${plain(label)}, ${plain(property)}`}
@@ -223,7 +321,7 @@ export function AdminIndexes() {
                           onClick={({ detail }) => {
                             if (detail > 1 || sending || off) return;
                             after.current = 'open';
-                            setAsked({ label, property });
+                            setAsked({ label, property, indexId, generation });
                           }}
                           // A held key would answer the question as soon as it is asked.
                           onKeyDown={(event) => {
@@ -253,23 +351,47 @@ export function AdminIndexes() {
               <p>
                 Statements that look up{' '}
                 <b>
-                  <DbText text={asked.label} limit={ASKED} />
+                  <Cut name={asked.label} most={TITLED} />
                 </b>{' '}
                 nodes by{' '}
                 <b>
-                  <DbText text={asked.property} limit={ASKED} />
+                  <Cut name={asked.property} most={TITLED} />
                 </b>{' '}
-                still work, but read every <DbText text={asked.label} limit={ASKED} /> node instead.
-                No data is deleted.
+                still work, but read every <Cut name={asked.label} most={TITLED} /> node instead. No
+                data is deleted.
               </p>
+              {long && (
+                // Reached by key, so that the keys can scroll it.
+                // biome-ignore lint/a11y/useSemanticElements: a `fieldset` is for the controls of a form.
+                <div
+                  className="drop-names"
+                  role="group"
+                  aria-label="The whole label and property"
+                  // biome-ignore lint/a11y/noNoninteractiveTabindex: it scrolls.
+                  tabIndex={0}
+                >
+                  <p>
+                    Label <DbText text={asked.label} limit={asked.label.length} />
+                  </p>
+                  <p>
+                    Property <DbText text={asked.property} limit={asked.property.length} />
+                  </p>
+                </div>
+              )}
               <p>To get the index back it must be built again.</p>
+              {list.state === 'failed' && readSince !== undefined && (
+                <p>
+                  The list could not be read since {timeOf(readSince)}. The index may have changed
+                  after that.
+                </p>
+              )}
             </div>
           )
         }
       >
         <div className="actions">
           {/* First, so that it has the focus when the dialog opens. */}
-          <button type="button" onClick={() => setAsked(undefined)}>
+          <button ref={cancel} type="button" onClick={() => setAsked(undefined)}>
             Cancel
           </button>
           <button

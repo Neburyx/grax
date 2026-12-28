@@ -178,6 +178,38 @@ describe('forwarder', { timeout: 30_000 }, () => {
     expect(seen).toHaveLength(1);
   });
 
+  it('sends a DELETE on with its body framed by its length, and only the listed headers', async () => {
+    const got: { method?: string; url?: string; headers: string[]; body: string }[] = [];
+    const { port } = await guarded(async (incoming, response) => {
+      const { method, url, headers } = incoming;
+      got.push({ method, url, headers: Object.keys(headers).sort(), body: await text(incoming) });
+      response.end('{}');
+    });
+    const ask = async (method: string, path: string, headers: object, body?: string) => {
+      const options = { port, host: '127.0.0.1', method, path, agent: false };
+      const outgoing = request({ ...options, headers: { ...headers } });
+      outgoing.end(body);
+      const response = await answerTo(outgoing);
+      response.resume();
+      return response.statusCode;
+    };
+    const change = { ...sent(port), Cookie: 'c=d', 'Content-Length': '7' };
+    expect(await ask('DELETE', '/indexes', change, '{"a":1}')).toBe(200);
+    // What describes a body does not go with a read.
+    expect(await ask('GET', '/index-jobs/3', sent(port))).toBe(200);
+    expect(await ask('DELETE', '/indexes', sent(port))).toBe(411);
+    expect(await ask('DELETE', '/indexes', { ...change, Origin: 'null' }, '{"a":1}')).toBe(403);
+    expect(got).toEqual([
+      {
+        method: 'DELETE',
+        url: '/indexes',
+        headers: ['connection', 'content-length', 'content-type', 'host'],
+        body: '{"a":1}',
+      },
+      { method: 'GET', url: '/index-jobs/3', headers: ['connection', 'host'], body: '' },
+    ]);
+  });
+
   it('answers an expected continue, and forwards no expectation', async () => {
     const { port, seen } = await guarded(ok);
     const expecting = ['Expect: 100-continue', 'Connection: close', 'Content-Length: 2', '', '{}'];

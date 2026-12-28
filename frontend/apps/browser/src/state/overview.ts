@@ -1,6 +1,7 @@
 /**
  * What the Overview shows: the last answer of `/health` and of `/metrics`, each on its own. A read
- * that fails drops what its source showed before, so that nothing old is shown as current.
+ * that fails drops what its source showed before, so that nothing old is shown as current. Each
+ * keeps the time its own answer came.
  */
 import { type Metrics, parseMetrics, readHealth, readMetricsText } from '@grax/client';
 import type { Health } from '@grax/wire';
@@ -12,7 +13,7 @@ export type Why = 'network' | 'refused' | 'malformed' | 'too-large' | 'overdue' 
 export type Source<T> =
   | { readonly state: 'unread' }
   | { readonly state: 'failed'; readonly why: Why }
-  | { readonly state: 'read'; readonly value: T };
+  | { readonly state: 'read'; readonly value: T; readonly at: number };
 
 export interface Overview {
   readonly health: Source<Health>;
@@ -51,7 +52,7 @@ async function health(mine: number): Promise<boolean> {
     publish({ health: failed(result.failure) });
     return false;
   }
-  publish({ health: { state: 'read', value: result.health } });
+  publish({ health: { state: 'read', value: result.health, at: Date.now() } });
   return true;
 }
 
@@ -71,14 +72,18 @@ async function metrics(mine: number): Promise<boolean> {
     publish({ metrics: failed(parsed.kind) });
     return false;
   }
-  publish({ metrics: { state: 'read', value: parsed } });
+  publish({ metrics: { state: 'read', value: parsed, at: Date.now() } });
   return true;
 }
 
-/** Whether anything was read, as the refresh clock asks. */
-export async function read(): Promise<boolean> {
+/** When the oldest of what is shown was read, as the refresh clock asks; `false` where nothing was. */
+export async function read(): Promise<number | false> {
   if (isStale()) return false;
   newest += 1;
   const done = await Promise.all([health(newest), metrics(newest)]);
-  return done.includes(true);
+  if (!done.includes(true)) return false;
+  const { health: of, metrics: figures } = current;
+  return Math.min(
+    ...[of, figures].flatMap((source) => (source.state === 'read' ? [source.at] : [])),
+  );
 }

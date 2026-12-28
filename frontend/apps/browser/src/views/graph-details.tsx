@@ -1,8 +1,8 @@
 /** The panel beside a drawing: what it holds, or what one chosen node or relationship is. */
 import type { Cell } from '@grax/wire';
 import { useRef, useState } from 'react';
-import { bounded, pieces } from '../format/text.ts';
 import { cellShown, cellText } from '../format/value.ts';
+import { middle, shorten } from '../shorten.ts';
 import { type Kind, labelSlot, type Styles } from '../state/label-colours.ts';
 import { DbText, DrawnJson, DrawnText } from './db-text.tsx';
 import { Details } from './details.tsx';
@@ -68,13 +68,18 @@ interface ChipsProps<K> {
   onStyle: Props['onStyle'];
 }
 
+/** A name in a chip or a tag: a very long one as its start and its end. */
+function Cut({ name }: { name: string }) {
+  const text = middle(name, NAME);
+  return <DbText text={text} limit={text.length} />;
+}
+
 /** A chip with a name is a button, which asks how that name is to look. */
 function Chips<K>({ entries, chip, kind, chosen, onStyle }: ChipsProps<K>) {
   return entries.slice(0, MOST).map(([key, tally]) => {
     const body = (
       <>
-        <DbText text={key === undefined ? 'No label' : String(key)} limit={NAME} />{' '}
-        <span>({count(tally)})</span>
+        <Cut name={key === undefined ? 'No label' : String(key)} /> <span>({count(tally)})</span>
       </>
     );
     return (
@@ -137,10 +142,7 @@ function Overview({ labels, types, idOnly, total, onStyle }: Counts) {
 }
 
 /** A name as a control is called by it: cut, and what cannot be seen as its escape. */
-const said = (name: string) =>
-  pieces(bounded(name, NAME).shown)
-    .map((piece) => piece.text)
-    .join('');
+const said = (name: string) => shorten(name, NAME);
 
 interface ValueProps {
   name: string;
@@ -295,16 +297,22 @@ export function GraphDetails(props: Props) {
           More
         </button>
       )}
-      {node?.entity?.labels?.map((label) => (
+      {node?.entity?.labels?.slice(0, MOST).map((label) => (
         <span key={label} className="graph-tag">
           <span
             ref={tinted(styles.label.get(label)?.colour)}
             className={`graph-dot graph-n${labelSlot(label)}`}
             aria-hidden="true"
           />
-          <DbText text={label} limit={NAME} />
+          <Cut name={label} />
         </span>
       ))}
+      {(node?.entity?.labels?.length ?? 0) > MOST && (
+        <p className="graph-quiet">
+          and {((node?.entity?.labels?.length ?? 0) - MOST).toLocaleString('en-US')} more labels:
+          the Table view holds them
+        </p>
+      )}
       {edge && <span className="graph-tag">Relationship</span>}
       {item && !item.entity && (
         <p className="graph-quiet">

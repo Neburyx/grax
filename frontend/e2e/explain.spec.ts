@@ -203,7 +203,7 @@ test('a held Enter explains once, and asks of a profile once', async ({ page, ap
 test('the time limit goes to a next line as one in a narrow window', async ({ page, app: _ }) => {
   await page.setViewportSize({ width: 800, height: 900 });
   const group = page.locator('.actions .limit');
-  await expect(group.locator('> *')).toHaveCount(3);
+  await expect(group.locator('> select, > label')).toHaveCount(2);
   const middle = async (selector: string) => {
     const box = await group.locator(selector).boundingBox();
     return box ? box.y + box.height / 2 : Number.NaN;

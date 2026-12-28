@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createRefresh, IDLE_MS } from '../src/state/refresh.ts';
 
 /** A clock that moves only when the case says, with the timers set on it. */
@@ -446,5 +446,71 @@ describe('stopping', () => {
     expect(read).toHaveBeenCalledTimes(1);
     expect(time.pending()).toBe(0);
     expect(refresh.get()).toEqual({});
+  });
+});
+
+describe('what the admin pages tell the clock', () => {
+  /** The page's own clock, on a window and a document that only the case moves. */
+  async function watched() {
+    vi.useFakeTimers();
+    // Run last: the clock still looks at the document while the registration is ended.
+    onTestFinished(() => {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    });
+    vi.resetModules();
+    const window = new EventTarget();
+    const document = Object.assign(new EventTarget(), { visibilityState: 'visible' });
+    vi.stubGlobal('window', window);
+    vi.stubGlobal('document', document);
+    const admin = await import('../src/state/admin.ts');
+    const console = { stale: false, readOnly: false };
+    const outdate = vi.fn(() => {
+      console.stale = true;
+    });
+    admin.watch({ get: () => console as never, subscribe: () => () => {}, outdate });
+    const read = reader();
+    onTestFinished(admin.clock.register(read, admin.EVERY_MS));
+    return { admin, window, document, console, read };
+  }
+
+  it.each(['pointerdown', 'pointermove', 'keydown', 'wheel'])(
+    'takes %s for input, which ends the idle pause',
+    async (kind) => {
+      const { admin, window, read } = await watched();
+      await vi.advanceTimersByTimeAsync(IDLE_MS);
+      expect(admin.clock.get().paused).toBe('idle');
+      const before = read.mock.calls.length;
+      window.dispatchEvent(new Event(kind));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(read).toHaveBeenCalledTimes(before + 1);
+    },
+  );
+
+  it.each(['visibilitychange', 'focus', 'pageshow'])(
+    'looks again on %s whether the page is hidden',
+    async (kind) => {
+      const { admin, window, document, read } = await watched();
+      const tell = () =>
+        (kind === 'visibilitychange' ? document : window).dispatchEvent(new Event(kind));
+      await vi.advanceTimersByTimeAsync(0);
+      document.visibilityState = 'hidden';
+      tell();
+      expect(admin.clock.get().paused).toBe('hidden');
+      await vi.advanceTimersByTimeAsync(3 * admin.EVERY_MS);
+      expect(read).toHaveBeenCalledTimes(1);
+      document.visibilityState = 'visible';
+      tell();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(read).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('answers for the console as it is at that moment', async () => {
+    const { admin, console } = await watched();
+    expect([admin.isStale(), admin.isReadOnly()]).toEqual([false, false]);
+    console.readOnly = true;
+    admin.outdate();
+    expect([admin.isStale(), admin.isReadOnly()]).toEqual([true, true]);
   });
 });

@@ -237,3 +237,86 @@ describe('the schema route', () => {
     },
   );
 });
+
+describe('the admin routes', () => {
+  const measured: Headers = [...post, ['Content-Length', '2']];
+  const bare = without(post, 'Content-Type');
+
+  it('forwards the reads and the changes of the page of this server', () => {
+    for (const target of [
+      '/indexes',
+      '/metrics',
+      '/index-jobs/0',
+      `/index-jobs/${'9'.repeat(20)}`,
+    ]) {
+      expect(verdict('GET', target, page)).toBe('forward');
+    }
+    expect(verdict('POST', '/indexes', post)).toBe('forward');
+    expect(verdict('DELETE', '/indexes', measured)).toBe('forward');
+    expect(verdict('delete', '/indexes', measured)).toBe('forward');
+  });
+
+  it.each<[string, string, string]>([
+    ['/indexes', 'HEAD', 'PUT'],
+    ['/indexes', 'PATCH', 'OPTIONS'],
+    ['/metrics', 'POST', 'DELETE'],
+    ['/metrics', 'HEAD', 'OPTIONS'],
+    ['/index-jobs/7', 'POST', 'DELETE'],
+    ['/index-jobs/7', 'HEAD', 'OPTIONS'],
+  ])('refuses on %s the methods %s and %s', (target, ...methods) => {
+    for (const method of methods) expect(verdict(method, target, measured)).toBe(405);
+  });
+
+  it.each<[string, Verdict, Headers]>([
+    ['another origin', 403, set(measured, 'Origin', 'http://evil.example')],
+    ['no origin', 403, without(measured, 'Origin')],
+    ['another site', 403, set(measured, 'Sec-Fetch-Site', 'cross-site')],
+    ['no fetch site', 403, without(measured, 'Sec-Fetch-Site')],
+    ['another host', 403, set(measured, 'Host', 'localhost:5173')],
+    ['no content type', 415, without(measured, 'Content-Type')],
+    ['a form', 415, set(measured, 'Content-Type', 'text/plain')],
+  ])('refuses a change with %s', (_, expected, headers) => {
+    for (const method of ['POST', 'DELETE']) {
+      expect(verdict(method, '/indexes', headers)).toBe(expected);
+    }
+  });
+
+  it('refuses a DELETE whose length is not given', () => {
+    expect(verdict('DELETE', '/indexes', post)).toBe(411);
+    const chunked: Headers = [...post, ['Transfer-Encoding', 'chunked']];
+    expect(verdict('DELETE', '/indexes', chunked)).toBe(411);
+  });
+
+  it.each(['/indexes', '/metrics', '/index-jobs/7'])('refuses a GET of %s from elsewhere', (to) => {
+    expect(verdict('GET', to, set(page, 'Sec-Fetch-Site', 'same-site'))).toBe(403);
+    expect(verdict('GET', to, set(bare, 'Origin', 'http://evil.example'))).toBe(403);
+  });
+
+  it.each([
+    '/indexes?x',
+    '/indexes/',
+    '//indexes',
+    '/%69ndexes',
+    '/indexes/..',
+    '/metrics?x',
+    '/metrics/',
+    '/index-jobs',
+    '/index-jobs/',
+    `/index-jobs/${'1'.repeat(21)}`,
+    '/index-jobs/-1',
+    '/index-jobs/1a',
+    '/index-jobs/%31',
+    '/index-jobs/1/',
+    '/index-jobs/1/..',
+    '/index-jobs/..',
+    '/index-jobs/../query',
+    '/index-jobs/1?x',
+    '/index-jobs/1#x',
+    '/index-jobs/1\n',
+    '//index-jobs/1',
+  ])('never forwards %j', (target) => {
+    expect(verdict('GET', target, page)).toBe('local');
+    expect(verdict('POST', target, post)).toBe(405);
+    expect(verdict('DELETE', target, measured)).toBe(405);
+  });
+});

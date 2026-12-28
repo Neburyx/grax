@@ -1205,6 +1205,7 @@ fn report(diagnostics: &mut Diagnostics, plan: &ValidatedBootstrapPlan) -> Resul
         diagnostics,
         plan.query_threads(),
         plan.query_extra_threads(),
+        plan.query_threads_defaulted(),
     )?;
     diagnostics.startup_line(format_args!(
         "event=configuration schema=1 digest={}",
@@ -1231,7 +1232,12 @@ fn memory(diagnostics: &mut Diagnostics, memory: &MemoryConfig) -> Result<(), Fa
 }
 
 /// What statements may use, if more than one thread, and when none of them will be split.
-fn query_threads(diagnostics: &mut Diagnostics, each: usize, extra: usize) -> Result<(), Failure> {
+fn query_threads(
+    diagnostics: &mut Diagnostics,
+    each: usize,
+    extra: usize,
+    defaulted: bool,
+) -> Result<(), Failure> {
     if each == 1 {
         return Ok(());
     }
@@ -1244,8 +1250,9 @@ fn query_threads(diagnostics: &mut Diagnostics, each: usize, extra: usize) -> Re
     } else {
         String::new()
     };
+    let source = if defaulted { " source=default" } else { "" };
     diagnostics.startup_line(format_args!(
-        "event=query_threads threads={each} extra={extra}{off}"
+        "event=query_threads threads={each} extra={extra}{source}{off}"
     ))
 }
 

@@ -4,9 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use super::defaults::{
-    DEFAULT_MEMORY_LIMIT_MIB, DEFAULT_QUERY_THREADS, DEFAULT_SLOW_CLIENT_TIMEOUT,
-};
+use super::defaults::{DEFAULT_MEMORY_LIMIT_MIB, DEFAULT_SLOW_CLIENT_TIMEOUT};
 use super::parser::{ExtendedSlot, EXTENDED_VALUE_KEYS};
 use super::{
     BootstrapConfigKey, BootstrapExtendedKey, BootstrapLogDestination, BootstrapLogFormat,
@@ -193,7 +191,7 @@ pub(super) struct EffectiveIdentity {
     close_time_limit: Duration,
     backup_root: Option<PathBuf>,
     slow_client_timeout: Duration,
-    query_threads: u64,
+    query_threads: Option<u64>,
     query_extra_threads: Option<u64>,
     memory_limit_mib: u64,
     cache_mib: Option<u64>,
@@ -289,7 +287,7 @@ impl EffectiveIdentity {
                 ExtendedSlot::SlowClientTimeout => {
                     self.slow_client_timeout == DEFAULT_SLOW_CLIENT_TIMEOUT
                 }
-                ExtendedSlot::QueryThreads => self.query_threads == DEFAULT_QUERY_THREADS,
+                ExtendedSlot::QueryThreads => self.query_threads.is_none(),
                 ExtendedSlot::QueryExtraThreads => self.query_extra_threads.is_none(),
                 ExtendedSlot::MemoryLimit => self.memory_limit_mib == DEFAULT_MEMORY_LIMIT_MIB,
                 ExtendedSlot::Cache => self.cache_mib.is_none(),
@@ -304,7 +302,11 @@ impl EffectiveIdentity {
                 ExtendedSlot::Shutdown(place) => digest.duration_field(self.shutdown.0[place]),
                 ExtendedSlot::CloseTimeLimit => digest.duration_field(self.close_time_limit),
                 ExtendedSlot::SlowClientTimeout => digest.duration_field(self.slow_client_timeout),
-                ExtendedSlot::QueryThreads => digest.field(&self.query_threads.to_le_bytes()),
+                ExtendedSlot::QueryThreads => {
+                    if let Some(threads) = self.query_threads {
+                        digest.field(&threads.to_le_bytes());
+                    }
+                }
                 ExtendedSlot::QueryExtraThreads => {
                     if let Some(extra) = self.query_extra_threads {
                         digest.field(&extra.to_le_bytes());
@@ -579,7 +581,7 @@ mod tests {
             close_time_limit: Duration::from_millis(30_000),
             backup_root: None,
             slow_client_timeout: DEFAULT_SLOW_CLIENT_TIMEOUT,
-            query_threads: DEFAULT_QUERY_THREADS,
+            query_threads: None,
             query_extra_threads: None,
             memory_limit_mib: DEFAULT_MEMORY_LIMIT_MIB,
             cache_mib: None,

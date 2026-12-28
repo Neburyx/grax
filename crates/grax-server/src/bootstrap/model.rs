@@ -441,7 +441,8 @@ pub(crate) struct BootstrapConfig {
     pub(super) logging: BootstrapLogging,
     pub(super) default_query_deadline: Duration,
     pub(super) max_query_deadline: Duration,
-    pub(super) query_threads: u64,
+    /// `None` for the default, which follows the machine's cores.
+    pub(super) query_threads: Option<u64>,
     /// `None` for one fewer than the machine's cores.
     pub(super) query_extra_threads: Option<u64>,
     pub(super) shutdown: BootstrapShutdownLimits,
@@ -465,7 +466,7 @@ impl BootstrapConfig {
             logging,
             default_query_deadline,
             max_query_deadline,
-            query_threads: super::defaults::DEFAULT_QUERY_THREADS,
+            query_threads: None,
             query_extra_threads: None,
             memory_limit_mib: super::defaults::DEFAULT_MEMORY_LIMIT_MIB,
             cache_mib: None,

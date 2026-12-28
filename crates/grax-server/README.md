@@ -116,12 +116,17 @@ again, which leaves less for statements.
 
 `query.threads`, the most threads that may fold one statement, and `query.extra_threads`, the most
 that all statements may use between them beside their own, are set in the configuration file only.
-`query.threads` is from 1 to 16, 1 by default. A split statement's own thread meanwhile only takes
+`query.threads` is from 1 to 16. Where the file does not set it, it is 4 if the process may use 8
+cores or more (a control group's CPU limit counts), else 1; it is also 1 where the cores cannot be
+read, or where `query.extra_threads` is set below 3. `threads = 1` turns splitting off. A split
+statement uses more memory than the same statement on one thread. The default is the server's only:
+it does not apply to the library, the REPL or the import. A split statement's own thread meanwhile only takes
 in what the folding threads give, which is little work for few groups and real work for very many,
 and it is not counted. `query.extra_threads` is from 0 to 1024, by default one fewer than the
 machine's cores and no more than 1024. Nothing is split below 4 threads: with `query.threads` at 2
 or 3, or with fewer than 3 extra threads, every statement runs on one thread, and the server says so
-as it starts, in the line `event=query_threads` that gives both numbers.
+as it starts, in the line `event=query_threads` that gives both numbers, with `source=default`
+where `query.threads` is not set; with 1 thread there is no line.
 
 What may be split is an aggregation in a plain read, over the scan of one label of 100,000 nodes or
 more and the expansions from it. Writes, `EXPLAIN`, `PROFILE` and reads in a write transaction are

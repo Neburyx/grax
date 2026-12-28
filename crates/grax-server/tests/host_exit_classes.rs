@@ -422,7 +422,14 @@ fn a_default_run_creates_the_default_database_and_reports_every_key_and_the_dige
     expected.push(READY.to_owned());
     expected.push(CLOSED.to_owned());
     assert_eq!(outcome.class, ExitClass::Clean);
-    assert_eq!(startup_and_close(&outcome), expected);
+    // With 8 cores or more the default splits statements, and one more line says so.
+    let mut lines = startup_and_close(&outcome);
+    lines.retain(|line| {
+        let threads = line.starts_with("event=query_threads ");
+        assert!(!threads || line.ends_with(" source=default"), "{line}");
+        !threads
+    });
+    assert_eq!(lines, expected);
     // The unselected file and the database, and nothing else.
     assert_eq!(std::fs::read_dir(&fixture.root).unwrap().count(), 2);
     assert!(fixture.root.join("grax.db").is_dir());

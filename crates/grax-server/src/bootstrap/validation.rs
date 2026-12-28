@@ -9,6 +9,7 @@ use grax_storage::MemoryConfig;
 use crate::config::REASON_INVERTED_QUERY_DEADLINE;
 use crate::{GrpcConfig, HttpConfig, ListenerError, ServerConfig};
 
+use super::defaults::default_query_threads;
 use super::memory::{check_memory, memory_config};
 use super::parser::EXTRA_THREADS_RANGE;
 use super::path::{classify_database_path, resolve_backup_root};
@@ -151,6 +152,16 @@ pub struct ValidatedBootstrapPlan {
     tracing_config: grax::log::TracingConfig,
 }
 
+/// The cores the process may use, read once, so that the start line and the service agree.
+fn cores() -> Option<usize> {
+    static CORES: OnceLock<Option<usize>> = OnceLock::new();
+    *CORES.get_or_init(|| {
+        std::thread::available_parallelism()
+            .ok()
+            .map(|cores| cores.get())
+    })
+}
+
 impl ValidatedBootstrapPlan {
     pub(super) fn resolved_config(&self) -> &super::BootstrapConfig {
         self.candidate.config()
@@ -199,23 +210,28 @@ impl ValidatedBootstrapPlan {
     }
 
     /// The threads that may fold one statement. Its own thread takes in what they give meanwhile.
+    /// Unless set, 4 where the process may use 8 cores or more, else 1; see [`default_query_threads`].
     pub fn query_threads(&self) -> usize {
-        usize::try_from(self.candidate.config().query_threads).unwrap_or(usize::MAX)
+        let config = self.candidate.config();
+        let threads = config
+            .query_threads
+            .unwrap_or_else(|| default_query_threads(cores(), config.query_extra_threads));
+        usize::try_from(threads).unwrap_or(usize::MAX)
+    }
+
+    /// Whether `query.threads` is left to the default.
+    pub(crate) fn query_threads_defaulted(&self) -> bool {
+        self.candidate.config().query_threads.is_none()
     }
 
     /// The threads all statements may use between them beside their own; unless set, one fewer
-    /// than the machine's cores, as read the first time, and no more than a file may set.
+    /// than the machine's cores and no more than a file may set.
     pub fn query_extra_threads(&self) -> usize {
         match self.candidate.config().query_extra_threads {
             Some(extra) => usize::try_from(extra).unwrap_or(usize::MAX),
             None => {
-                // Read once, so that the start line and the service give the same number.
-                static DEFAULT: OnceLock<usize> = OnceLock::new();
-                *DEFAULT.get_or_init(|| {
-                    let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
-                    let most = usize::try_from(*EXTRA_THREADS_RANGE.end()).unwrap_or(usize::MAX);
-                    (cores - 1).min(most)
-                })
+                let most = usize::try_from(*EXTRA_THREADS_RANGE.end()).unwrap_or(usize::MAX);
+                (cores().unwrap_or(1) - 1).min(most)
             }
         }
     }

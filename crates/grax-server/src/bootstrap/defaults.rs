@@ -20,7 +20,23 @@ pub(crate) const DEFAULT_SHUTDOWN_LIMITS: BootstrapShutdownLimits = BootstrapShu
 pub(super) const DEFAULT_CLOSE_TIME_LIMIT: Duration = Duration::from_secs(30);
 
 pub(super) const DEFAULT_SLOW_CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
-pub(super) const DEFAULT_QUERY_THREADS: u64 = 1;
+/// The fewest cores where statements are split unless the file says otherwise, and into how many
+/// threads.
+const SPLIT_CORES: usize = 8;
+const SPLIT_THREADS: u64 = 4;
+
+/// `query.threads` where the file does not set it, from the cores the process may use (`None` where
+/// that cannot be read) and `query.extra_threads` as set. Extra threads set too few for a split give
+/// 1, so that the default causes no warning.
+pub(super) fn default_query_threads(cores: Option<usize>, extra: Option<u64>) -> u64 {
+    let needed = grax_query::LEAST_SPLIT_THREADS as u64 - 1;
+    let enough = extra.is_none_or(|extra| extra >= needed);
+    if enough && cores.is_some_and(|cores| cores >= SPLIT_CORES) {
+        SPLIT_THREADS
+    } else {
+        1
+    }
+}
 pub(super) const DEFAULT_MEMORY_LIMIT_MIB: u64 =
     (grax_storage::MemoryConfig::DEFAULT_TOTAL_CEILING >> 20) as u64;
 
@@ -116,5 +132,20 @@ mod tests {
             candidate.database_path(),
             BootstrapConfig::default().database_path()
         );
+    }
+
+    #[test]
+    fn statements_are_split_by_default_from_eight_cores_on() {
+        let threads = default_query_threads;
+        assert_eq!(threads(None, None), 1);
+        assert_eq!(threads(Some(1), None), 1);
+        assert_eq!(threads(Some(7), None), 1);
+        assert_eq!(threads(Some(8), None), 4);
+        assert_eq!(threads(Some(192), None), 4);
+        for extra in [0, 2] {
+            assert_eq!(threads(Some(8), Some(extra)), 1);
+        }
+        assert_eq!(threads(Some(8), Some(3)), 4);
+        assert_eq!(threads(Some(7), Some(1024)), 1);
     }
 }

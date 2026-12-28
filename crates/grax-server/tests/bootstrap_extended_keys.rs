@@ -1227,6 +1227,15 @@ fn the_query_thread_settings_come_from_the_file_within_their_bounds() {
     let defaults = fixture.resolve(None, &[], &[]).unwrap().effective_config();
     let split = resolve("threads = 4").unwrap().effective_config();
     assert_ne!(defaults.digest(), split.digest());
+
+    // Unset may mean 4 on this machine, so a set 1 is another configuration.
+    let one = resolve("threads = 1").unwrap();
+    assert_eq!(one.query_threads(), 1);
+    assert_ne!(defaults.digest(), one.effective_config().digest());
+    assert!(compare_restart_required(&defaults, &one.effective_config()).is_required());
+    // Too few extra threads for a split, set alone, leave the default at 1.
+    let plan = resolve("extra_threads = 2").unwrap();
+    assert_eq!(plan.query_threads(), 1);
 }
 
 #[test]

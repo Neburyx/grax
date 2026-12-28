@@ -131,7 +131,7 @@ struct Working {
     backup_root_source: BootstrapValueSource,
     slow_client_timeout: Duration,
     slow_client_timeout_source: BootstrapValueSource,
-    query_threads: u64,
+    query_threads: Option<u64>,
     query_threads_source: BootstrapValueSource,
     query_extra_threads: Option<u64>,
     query_extra_threads_source: BootstrapValueSource,
@@ -215,7 +215,7 @@ impl Working {
             self.sources[7] = BootstrapValueSource::SelectedFile;
         }
         if let Some(value) = file.query().threads() {
-            self.query_threads = value;
+            self.query_threads = Some(value);
             self.query_threads_source = BootstrapValueSource::SelectedFile;
         }
         if let Some(value) = file.query().extra_threads() {

@@ -1,0 +1,193 @@
+use std::cell::Cell;
+use std::collections::HashMap;
+
+use grax_core::{CancellationToken, MemoryGovernor, PropMap, Value};
+use grax_storage::{Database, RefCatalog};
+use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
+use grax_topology::StoreProductTopology;
+use grax_traverse::{Caps, Folded, TraverseError};
+
+use super::Failed;
+use crate::{execute_on_threads, parse_statement, prepare_statement, ExecError};
+
+thread_local! {
+    /// Stands in for [`super::LEADING_ROWS`].
+    pub(super) static LEADING: Cell<Option<u64>> = const { Cell::new(None) };
+    pub(super) static FAILING: Cell<&'static [usize]> = const { Cell::new(&[]) };
+    /// The parts this thread has taken in.
+    pub(super) static PARTS: Cell<u64> = const { Cell::new(0) };
+    /// The split folds this thread has gone back to folding itself.
+    pub(super) static REFUSALS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The part's fold, or for a chunk that is to fail an error that says which it is.
+pub(super) fn failed(
+    failing: &[usize],
+    chunk: usize,
+    part: Result<Folded, Failed>,
+) -> Result<Folded, Failed> {
+    match failing.iter().position(|&at| at == chunk) {
+        Some(0) => Err(Failed::Error(TraverseError::Dangling("lower chunk"))),
+        Some(_) => Err(Failed::Error(TraverseError::Dangling("higher chunk"))),
+        None => part,
+    }
+}
+
+const PEOPLE: i64 = 600;
+
+/// People who each made two to four of 97 films, so that the films are met from every chunk.
+fn films(body: impl FnOnce(&Database)) {
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("parallel").unwrap());
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+    let db = owned.handle();
+    let write = db.begin_write().unwrap();
+    let person = write.intern_label("Person").unwrap();
+    let film = write.intern_label("Film").unwrap();
+    let made = write.intern_reltype("MADE").unwrap();
+    let name = write.intern_propkey("name").unwrap();
+    let year = write.intern_propkey("year").unwrap();
+    let films: Vec<_> = (0..97i64)
+        .map(|i| {
+            let props = PropMap::from([(year, Value::Int(1900 + i % 13))]);
+            write.create_node(vec![film], props).unwrap()
+        })
+        .collect();
+    for i in 0..PEOPLE {
+        // One name is not a number, for the error of a `sum` that must not be one.
+        let props = PropMap::from([(name, Value::Int(i % 29))]);
+        let from = write.create_node(vec![person], props).unwrap();
+        for k in 0..2 + i % 3 {
+            let to = films[usize::try_from((i * 7 + k * 31) % 97).unwrap()];
+            write.create_edge(from, to, made, PropMap::new()).unwrap();
+        }
+    }
+    write.commit().unwrap();
+    body(db);
+}
+
+/// The rows of `src` on `threads` threads, and how many parts were taken in.
+fn run(
+    db: &Database,
+    src: &str,
+    threads: usize,
+    memory: usize,
+    cancel: Option<&CancellationToken>,
+) -> (Result<String, ExecError>, u64) {
+    let read = db.snapshot_read().unwrap();
+    let prepared = prepare_statement(&parse_statement(src).unwrap(), &read).unwrap();
+    let topology = StoreProductTopology::new(read);
+    let catalog = RefCatalog::new(topology.read());
+    let params = HashMap::from([(
+        "years".to_owned(),
+        Value::List(vec![Value::Int(1901), Value::Int(1905)]),
+    )]);
+    let governor = MemoryGovernor::new(memory);
+    PARTS.set(0);
+    let result = execute_on_threads(
+        threads,
+        &prepared.physical,
+        &prepared.scopes,
+        &topology,
+        &catalog,
+        &params,
+        db.database_id(),
+        &governor,
+        Caps::default(),
+        cancel,
+        None,
+    )
+    .map(|result| format!("{:?}", result.rows));
+    assert_eq!(governor.in_use(), 0, "{src}");
+    (result, PARTS.get())
+}
+
+const QUERIES: [&str; 6] = [
+    "MATCH (f:Film) RETURN f.year AS year, count(*)",
+    "MATCH (p:Person)-[:MADE]->(f:Film) \
+     WITH p.name AS name, count(*) AS films RETURN count(*), sum(films), max(films)",
+    "MATCH (p:Person)-[:MADE]->(f:Film) RETURN f.year, count(*), min(p.name), max(p.name), \
+     sum(p.name), avg(p.name), count(p.name)",
+    "MATCH (p:Person)-[:MADE]->(f:Film) RETURN count(*), min(f.year)",
+    "MATCH (p:Person)-[:MADE]->(f:Film) RETURN f.year, collect(p.name)",
+    "MATCH (p:Person)-[:MADE]->(f:Film) WHERE f.year > 1903 RETURN f, count(*)",
+];
+
+#[test]
+fn any_number_of_threads_gives_the_rows_of_one() {
+    films(|db| {
+        LEADING.set(Some(16));
+        for src in QUERIES {
+            let (one, parts) = run(db, src, 1, 1 << 26, None);
+            assert_eq!(parts, 0);
+            for threads in [2, 8] {
+                let (many, parts) = run(db, src, threads, 1 << 26, None);
+                assert_eq!(many.as_ref().unwrap(), one.as_ref().unwrap(), "{src}");
+                assert!(parts > 1, "{src}: {parts} parts");
+            }
+        }
+        LEADING.set(None);
+        // Under the leading rows, one thread does it all.
+        assert_eq!(run(db, QUERIES[1], 8, 1 << 26, None).1, 0);
+    });
+}
+
+#[test]
+fn a_list_parameter_keeps_the_fold_on_one_thread() {
+    films(|db| {
+        LEADING.set(Some(16));
+        let src = "MATCH (p:Person)-[:MADE]->(f:Film) WHERE f.year IN $years RETURN count(*)";
+        let (one, _) = run(db, src, 1, 1 << 26, None);
+        let (many, parts) = run(db, src, 4, 1 << 26, None);
+        assert_eq!(many.unwrap(), one.unwrap());
+        assert_eq!(parts, 0);
+    });
+}
+
+#[test]
+fn memory_refused_to_the_parts_gives_the_answer_of_one_thread() {
+    films(|db| {
+        LEADING.set(Some(16));
+        let src = QUERIES[5];
+        let expected = run(db, src, 1, 1 << 26, None).0.unwrap();
+        let (mut answered, mut fell_back) = (0, 0);
+        for memory in (4_000..400_000).step_by(1_999) {
+            let (one, _) = run(db, src, 1, memory, None);
+            if one.is_err() {
+                continue;
+            }
+            REFUSALS.set(0);
+            let (many, _) = run(db, src, 4, memory, None);
+            assert_eq!(many.unwrap(), expected, "memory {memory}");
+            answered += 1;
+            fell_back += REFUSALS.get();
+        }
+        assert!(
+            fell_back > 0 && answered > fell_back,
+            "{answered} {fell_back}"
+        );
+    });
+}
+
+#[test]
+fn the_error_of_the_lowest_chunk_and_a_cancel_end_a_split_fold() {
+    films(|db| {
+        LEADING.set(Some(16));
+        // Whichever thread finishes first, the lower of the two chunks names the error.
+        FAILING.set(&[20, 21]);
+        for _ in 0..20 {
+            let (result, _) = run(db, QUERIES[1], 8, 1 << 26, None);
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("lower chunk"), "{error}");
+        }
+        FAILING.set(&[]);
+
+        let token = CancellationToken::new();
+        token.cancel();
+        let (result, _) = run(db, QUERIES[1], 4, 1 << 26, Some(&token));
+        assert!(matches!(
+            result,
+            Err(ExecError::Traverse(TraverseError::Cancelled))
+        ));
+    });
+}

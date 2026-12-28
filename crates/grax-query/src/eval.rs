@@ -663,6 +663,13 @@ thread_local! {
 #[derive(Clone, Default)]
 pub(crate) struct ParameterSets(Rc<RefCell<HashMap<String, Option<Rc<InSet>>>>>);
 
+impl ParameterSets {
+    /// Whether no list parameter has been looked at yet.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.borrow().is_empty()
+    }
+}
+
 /// The lists of `IN` that are the same on every row, each hashed when first read. One belongs to one
 /// compiled closure and must not outlive the expressions it keys by address.
 pub struct InSets {

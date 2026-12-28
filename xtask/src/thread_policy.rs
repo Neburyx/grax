@@ -530,9 +530,10 @@ mod tests {
 
     /// The server's threads that parse, bind, plan, run or drop a statement. A new one belongs
     /// here; a thread that does none of these belongs only in the list of every name.
-    const STATEMENT_THREADS: [&str; 4] = [
+    const STATEMENT_THREADS: [&str; 5] = [
         "grax-host-worker",
         "grax-main",
+        "grax-query",
         "grax-stream-producer",
         "grax-writer",
     ];
@@ -626,6 +627,7 @@ mod tests {
                 "grax-main",
                 "grax-metrics-sample",
                 "grax-operator",
+                "grax-query",
                 "grax-readiness",
                 "grax-readiness-probe",
                 "grax-signals",

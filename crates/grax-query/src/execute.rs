@@ -20,7 +20,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroUsize;
-use std::ops::Bound;
+use std::ops::{Bound, RangeInclusive};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -38,18 +38,18 @@ use grax_index::{
 };
 use grax_storage::{
     Catalog, IndexReadProduct, LocalRead, LocalTraversalReadProduct, QueryReadProduct, RefCatalog,
-    TopologyReadProduct, WriteTxn,
+    SnapshotRead, TopologyReadProduct, WriteTxn,
 };
 use grax_topology::{StoreProductTopology, Topology};
 use grax_traverse::{
     map_write_error, AfterWrites, AggColumn, AggKind, Aggregate, AllNodesScan, AppliedSeekFn,
     ApplySeek, ApplyUnwind, BoundSet, Caps, CollectProfile, Create, CreateEdgeSpec, CreateNodeSpec,
     Delete, Distinct, Eager, ExecCtx, Expand, ExpandInto, Filter, Frame, GroupColumn, IndexSeek,
-    IntoTarget, ItemFn, LabelScan, Limit, MaterializeResults, NoProfile, NodesByIds, OpId,
-    Operator, Predicate as KeepFn, ProfileSink, Project, ProjectFn, Remove, RemoveItemSpec,
-    ResultRow, ScopeMark, SeekCandidates, SeekOpenFn, SetItemSpec, SetProp, SingleRow, Skip, Sort,
-    SortColumn, StoredCount, Timed, TotalFn, TraverseError, UnwindExpr, UnwindSource,
-    VarLengthExpand, VarTarget, WriteClause,
+    IntoTarget, ItemFn, LabelRangeScan, LabelScan, Limit, MaterializeResults, NoProfile,
+    NodesByIds, OpId, Operator, Parts, Predicate as KeepFn, ProfileSink, Project, ProjectFn,
+    Remove, RemoveItemSpec, ResultRow, ScopeMark, SeekCandidates, SeekOpenFn, SetItemSpec, SetProp,
+    SingleRow, Skip, Sort, SortColumn, StoredCount, Timed, TotalFn, TraverseError, UnwindExpr,
+    UnwindSource, VarLengthExpand, VarTarget, WriteClause,
 };
 
 use crate::ast::{Expr, ExprKind};
@@ -72,6 +72,7 @@ use crate::optimize::{
     match_pushed_equality, match_pushed_prefix, match_pushed_range, value_source_candidate,
     Candidate, RangeAtomKind,
 };
+use crate::parallel::{self, SplitBy};
 use crate::pattern::Direction as PatternDirection;
 use crate::physical::{
     PhysicalCloseTarget, PhysicalOp, PhysicalParsedStatement, PhysicalPlan, PhysicalStatement,
@@ -1031,6 +1032,59 @@ where
     )
 }
 
+/// [`execute`] over a committed snapshot, with the folds that can be split run on up to
+/// `query_threads` threads. One thread is exactly [`execute`].
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn execute_on_threads<'t>(
+    query_threads: usize,
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    topology: &'t StoreProductTopology<SnapshotRead>,
+    catalog: &'t dyn Catalog,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    cancel: Option<&CancellationToken>,
+    deadline: Option<Deadline>,
+) -> Result<ResultSet, ExecError> {
+    let read = topology.read();
+    let _records = StatementRecords(read);
+    let param_cache = ParamCache::default();
+    let names = StatementCatalog::new(catalog, writes(physical));
+    let compiled = compile_query_product::<_, _, _, LocalRead<'t>>(
+        physical,
+        scopes,
+        read,
+        topology,
+        &names,
+        params,
+        &param_cache,
+        db,
+        governor,
+        caps,
+        None,
+        None,
+        cancel,
+        deadline,
+        &NoProfile,
+        false,
+        query_threads,
+    )?;
+    let mut sink = CapturingSink::default();
+    drive_into_sink_product(
+        compiled, read, db, governor, caps, cancel, deadline, &NoProfile, &mut sink,
+    )?;
+    let (columns, batch) = sink
+        .delivered
+        .expect("a driven statement delivered one batch");
+    Ok(ResultSet {
+        columns,
+        rows: batch.into_rows(),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn execute_product<'t, R, T>(
     physical: &PhysicalParsedStatement,
@@ -1458,6 +1512,7 @@ where
             deadline,
             &dummy,
             false,
+            1,
         ) {
             Ok(compiled) => compiled.n_ops,
             Err(e) => return ProfileOutcome::Failed(e),
@@ -1482,6 +1537,7 @@ where
         deadline,
         &collect,
         true,
+        1,
     ) {
         Ok(c) => c,
         Err(e) => return ProfileOutcome::Failed(e),
@@ -2340,7 +2396,82 @@ where
         deadline,
         profile,
         timed,
+        1,
     )
+}
+
+/// What the parts of a split fold are compiled from.
+pub(crate) struct SplitPlan {
+    pub(crate) input: PhysicalPlan,
+    items: Vec<AggregateItem>,
+    by_node: Option<Slot>,
+    sorted: Vec<Expr>,
+    base_slots: usize,
+    read_slots: HashSet<usize>,
+    terminal: bool,
+}
+
+/// One part's pipeline: the aggregation, its input over the label's nodes with ids in a range,
+/// and the frame the two share.
+pub(crate) struct PartPipeline<'t> {
+    pub(crate) aggregate: Aggregate<'t, NoProfile>,
+    pub(crate) input: Box<dyn Operator<NoProfile> + 't>,
+    pub(crate) frame: Frame,
+}
+
+/// Compiles one part's pipeline, on the thread that folds it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_part<'t>(
+    plan: &SplitPlan,
+    ids: RangeInclusive<u64>,
+    topology: &'t StoreProductTopology<SnapshotRead>,
+    // The caching one: a bare catalog reads the dictionary for every row that reads a property.
+    catalog: &'t StatementCatalog<'t>,
+    scope: &'t BTreeMap<String, Slot>,
+    next_scope: Option<&'t BTreeMap<String, Slot>>,
+    params: &'t HashMap<String, Value>,
+    param_cache: &'t ParamCache,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    cancel: Option<CancellationToken>,
+    deadline: Option<Deadline>,
+    label_bitmaps: Rc<RefCell<LabelBitmaps<'t, SnapshotRead>>>,
+    parameter_sets: ParameterSets,
+) -> Result<PartPipeline<'t>, ExecError> {
+    let mut cx: Compiler<'t, '_, NoProfile, SnapshotRead, _, LocalRead<'t>> = Compiler::over(
+        topology.read(),
+        topology,
+        catalog,
+        params,
+        param_cache,
+        db,
+        governor,
+        caps,
+        &NoProfile,
+        label_bitmaps,
+        plan.read_slots.clone(),
+        plan.base_slots,
+    );
+    cx.cancel = cancel;
+    cx.deadline = deadline;
+    cx.parameter_sets = parameter_sets;
+    cx.scan_between = Some(ids);
+    cx.keys_each_row = plan.by_node.map(|slot| (slot.0, Rc::default()));
+    cx.cur_scope = scope;
+    cx.next_scope = next_scope;
+    cx.terminal = plan.terminal;
+    let child = cx.compile_plan(&plan.input)?;
+    cx.sorted_items = plan.sorted.clone();
+    let group = cx.begin_node();
+    let (mut aggregate, ..) = cx.build_aggregate(group, child, &plan.items, plan.by_node)?;
+    let input = aggregate.take_input().expect("a new aggregation");
+    let max_path_edges = caps.max_path_len.saturating_add(cx.rel_count);
+    Ok(PartPipeline {
+        aggregate,
+        input,
+        frame: Frame::new(cx.next_slot, max_path_edges),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2361,6 +2492,7 @@ fn compile_query_product<'t, 'p, P, R, T, LR>(
     deadline: Option<Deadline>,
     profile: &'p P,
     timed: bool,
+    query_threads: usize,
 ) -> Result<CompiledQuery<'t, P>, ExecError>
 where
     P: ProfileSink + 't,
@@ -2402,8 +2534,24 @@ where
     }
 
     let base_slots = 1 + max_slot(query, scopes);
-    let mut cx = Compiler {
-        view: read,
+    // Only a read of one committed snapshot can be folded in parts.
+    let split = if query_threads > 1 && !writes(physical) && local_read.is_none() {
+        read.as_snapshot().map(|read| SplitBy {
+            read,
+            threads: query_threads,
+        })
+    } else {
+        None
+    };
+    let label_bitmaps = Rc::new(RefCell::new(LabelBitmaps::new(
+        read,
+        governor,
+        cancel.cloned(),
+        deadline,
+        !writes(physical) && read.reads_one_snapshot(),
+    )));
+    let mut cx = Compiler::over(
+        read,
         topology,
         catalog,
         params,
@@ -2412,37 +2560,17 @@ where
         governor,
         caps,
         profile,
-        write,
-        local_read,
-        cancel: cancel.cloned(),
-        deadline,
-        label_bitmaps: Rc::new(RefCell::new(LabelBitmaps::new(
-            read,
-            governor,
-            cancel.cloned(),
-            deadline,
-            !writes(physical) && read.reads_one_snapshot(),
-        ))),
+        label_bitmaps,
         read_slots,
-        keys_each_row: None,
-        next_id: 0,
-        next_slot: base_slots,
-        rel_count: 0,
-        incoming: None,
-        writes: Vec::new(),
-        writing: writes(physical),
-        parameter_sets: ParameterSets::default(),
-        cur_scope: &EMPTY_SCOPE,
-        next_scope: None,
-        sorted_items: Vec::new(),
-        sort_keep: None,
-        terminal: false,
-        ends_in_delete: false,
-        outputs: Vec::new(),
-        columns: Vec::new(),
-        timed,
-        node_groups: Vec::new(),
-    };
+        base_slots,
+    );
+    cx.split = split;
+    cx.write = write;
+    cx.local_read = local_read;
+    cx.cancel = cancel.cloned();
+    cx.deadline = deadline;
+    cx.writing = writes(physical);
+    cx.timed = timed;
 
     let n = query.segments.len();
     let mut prev: Option<BoxedOp<'t, P>> = None;
@@ -2690,6 +2818,7 @@ where
         deadline,
         profile,
         timed,
+        1,
     )?;
     drive_into_sink_product(
         compiled, read, db, governor, caps, cancel, deadline, profile, sink,
@@ -2847,6 +2976,7 @@ where
         None,
         profile,
         false,
+        1,
     )?;
     drive_compiled_chunked_product(
         compiled, read, db, governor, caps, cancel, batch_rows, profile, sink,
@@ -3071,6 +3201,12 @@ where
     LR: LocalTraversalReadProduct,
 {
     view: &'t R,
+    /// Set when an aggregation may be folded on several threads.
+    split: Option<SplitBy<'t>>,
+    /// The first slot above those the plan names.
+    base_slots: usize,
+    /// The ids the label scan of one part of a split fold reads.
+    scan_between: Option<RangeInclusive<u64>>,
     topology: &'t T,
     catalog: &'t dyn Catalog,
     params: &'t HashMap<String, Value>,
@@ -3196,6 +3332,62 @@ where
         }
     }
 
+    /// A compiler for a read, at the start of a statement.
+    #[allow(clippy::too_many_arguments)]
+    fn over(
+        view: &'t R,
+        topology: &'t T,
+        catalog: &'t dyn Catalog,
+        params: &'t HashMap<String, Value>,
+        param_cache: &'t ParamCache,
+        db: DatabaseId,
+        governor: &'t MemoryGovernor,
+        caps: Caps,
+        profile: &'p P,
+        label_bitmaps: Rc<RefCell<LabelBitmaps<'t, R>>>,
+        read_slots: HashSet<usize>,
+        base_slots: usize,
+    ) -> Self {
+        Self {
+            split: None,
+            base_slots,
+            scan_between: None,
+            view,
+            topology,
+            catalog,
+            params,
+            param_cache,
+            db,
+            governor,
+            caps,
+            profile,
+            write: None,
+            local_read: None,
+            cancel: None,
+            deadline: None,
+            label_bitmaps,
+            read_slots,
+            keys_each_row: None,
+            next_id: 0,
+            next_slot: base_slots,
+            rel_count: 0,
+            incoming: None,
+            writes: Vec::new(),
+            writing: false,
+            parameter_sets: ParameterSets::default(),
+            cur_scope: &EMPTY_SCOPE,
+            next_scope: None,
+            sorted_items: Vec::new(),
+            sort_keep: None,
+            terminal: false,
+            ends_in_delete: false,
+            outputs: Vec::new(),
+            columns: Vec::new(),
+            timed: false,
+            node_groups: Vec::new(),
+        }
+    }
+
     fn compile_plan(&mut self, plan: &PhysicalPlan) -> Result<BoxedOp<'t, P>, ExecError> {
         match plan {
             PhysicalPlan::Scan(op) => self.compile_op(op),
@@ -3242,8 +3434,16 @@ where
                 let (op, slots) = match total {
                     Some(total) => self.compile_stored_count(group, total, items)?,
                     None => {
+                        let sorted = self.sorted_items.clone();
                         let child = self.compile_plan(input)?;
-                        self.compile_aggregate(group, child, items, *by_node)?
+                        let parts = self.parts_of(input, items, *by_node, sorted);
+                        let (mut aggregate, id, slots) =
+                            self.build_aggregate(group, child, items, *by_node)?;
+                        if let Some(parts) = parts {
+                            aggregate = aggregate.folding_in_parts(parts);
+                        }
+                        let op = self.maybe_timed(id, Box::new(aggregate));
+                        (op, slots)
                     }
                 };
                 Ok(self.maybe_distinct(group, op, *distinct, slots))
@@ -3473,8 +3673,14 @@ where
             } => {
                 let group = self.begin_node();
                 let id = self.fresh_id_for(group);
-                let src: BoxedOp<'t, P> =
-                    self.maybe_timed(id, Box::new(LabelScan::new(id, self.view, *label, slot.0)));
+                let src: BoxedOp<'t, P> = match (self.scan_between.clone(), self.view.as_snapshot())
+                {
+                    (Some(ids), Some(read)) => {
+                        Box::new(LabelRangeScan::new(id, read, *label, ids, slot.0))
+                    }
+                    _ => self
+                        .maybe_timed(id, Box::new(LabelScan::new(id, self.view, *label, slot.0))),
+                };
                 let checks = self.node_checks(slot.0, residual_labels, prop_filters, pushed_where);
                 Ok(self.wrap_checks(group, src, checks))
             }
@@ -4624,13 +4830,13 @@ where
     /// Compile a `RETURN`/`WITH` aggregation into a [`grax_traverse::Aggregate`] breaker: the
     /// non-aggregate items are grouping keys (`aggregate-semantics` §7), the aggregate items each a
     /// top-level function call. Returns the operator and its output slots (for a `DISTINCT` wrap).
-    fn compile_aggregate(
+    fn build_aggregate(
         &mut self,
         group: usize,
         child: BoxedOp<'t, P>,
         items: &[AggregateItem],
         by_node: Option<Slot>,
-    ) -> Result<(BoxedOp<'t, P>, Vec<usize>), ExecError> {
+    ) -> Result<(Aggregate<'t, P>, OpId, Vec<usize>), ExecError> {
         let mut groups: Vec<GroupColumn<'t>> = Vec::new();
         let mut aggs: Vec<AggColumn<'t>> = Vec::new();
         let mut out_slots: Vec<usize> = Vec::with_capacity(items.len());
@@ -4667,8 +4873,43 @@ where
                 aggregate = aggregate.telling_when_by_key(Rc::clone(told));
             }
         }
-        let op: BoxedOp<'t, P> = self.maybe_timed(id, Box::new(aggregate));
-        Ok((op, out_slots))
+        Ok((aggregate, id, out_slots))
+    }
+
+    /// What folds this aggregation on several threads, if the statement may use them and the
+    /// aggregation stands on a label scan and expansions, in the first segment.
+    fn parts_of(
+        &self,
+        input: &PhysicalPlan,
+        items: &[AggregateItem],
+        by_node: Option<Slot>,
+        sorted: Vec<Expr>,
+    ) -> Option<Box<dyn Parts<P> + 't>> {
+        let split = self.split.as_ref()?;
+        let label = parallel::anchor(input).filter(|_| self.incoming.is_none())?;
+        let plan = SplitPlan {
+            input: input.clone(),
+            items: items.to_vec(),
+            by_node,
+            sorted,
+            base_slots: self.base_slots,
+            read_slots: self.read_slots.clone(),
+            terminal: self.terminal,
+        };
+        Some(Box::new(parallel::Split {
+            read: split.read,
+            threads: split.threads,
+            label,
+            plan,
+            scopes: self.cur_scope,
+            next_scope: self.next_scope,
+            params: self.params,
+            db: self.db,
+            governor: self.governor,
+            caps: self.caps,
+            cancel: self.cancel.clone(),
+            deadline: self.deadline,
+        }))
     }
 
     /// Where an aggregation writes `item`: a fresh slot, or the next segment's for a `WITH`.

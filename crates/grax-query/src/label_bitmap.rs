@@ -10,6 +10,8 @@
 //! A label has one bitmap in a statement, shared by every check of it. Counting the tests and
 //! building are [`LabelBitmaps`]'s; [`LabelBits`], once built, is only read.
 
+use std::sync::Arc;
+
 use grax_core::{
     CancellationToken, Deadline, LabelId, MemoryGovernor, MemoryOwner, NodeId, Reservation,
 };
@@ -27,7 +29,7 @@ const ENTRIES_A_LOOK: usize = 1024;
 const LEAST_LIMIT_WORDS: usize = 8192;
 
 /// One bit per node id, set where the label's index lists the node.
-struct LabelBits {
+pub(crate) struct LabelBits {
     words: Vec<u64>,
     /// What `words` holds, released with it.
     _charge: Reservation,
@@ -88,8 +90,9 @@ enum State {
         tests: u64,
         /// The label's stored count, once asked for.
         count: Option<u64>,
+        read_anyway: bool,
     },
-    Built(LabelBits),
+    Built(Arc<LabelBits>),
     Off,
 }
 
@@ -102,7 +105,12 @@ pub(crate) struct LabelBitmaps<'t, R> {
     /// Only where nothing the statement reads can change while it runs.
     enabled: bool,
     labels: Vec<(LabelId, State)>,
+    /// Set for a part of a split fold: it uses what it was given and builds nothing.
+    frozen: bool,
 }
+
+/// The finished bitmaps of one statement, for the parts of a split fold.
+pub(crate) type SharedBitmaps = Vec<(LabelId, Arc<LabelBits>)>;
 
 impl<'t, R: QueryReadProduct> LabelBitmaps<'t, R> {
     pub(crate) fn new(
@@ -119,7 +127,52 @@ impl<'t, R: QueryReadProduct> LabelBitmaps<'t, R> {
             deadline,
             enabled,
             labels: Vec::new(),
+            frozen: false,
         }
+    }
+
+    /// The bitmaps `shared`, and no others.
+    pub(crate) fn frozen(
+        view: &'t R,
+        governor: &'t MemoryGovernor,
+        shared: &SharedBitmaps,
+    ) -> Self {
+        let labels = shared
+            .iter()
+            .map(|(label, bits)| (*label, State::Built(Arc::clone(bits))))
+            .collect();
+        Self {
+            labels,
+            frozen: true,
+            ..Self::new(view, governor, None, None, true)
+        }
+    }
+
+    /// The bitmaps for the parts that fold the rest of the rows, `done` of `whole` of which have
+    /// been folded: those built, and those the tests of the whole would have built.
+    pub(crate) fn share(&mut self, done: u64, whole: u64) -> Result<SharedBitmaps, TraverseError> {
+        for at in 0..self.labels.len() {
+            let (label, state) = &self.labels[at];
+            let label = *label;
+            if let State::Counting {
+                tests, read_anyway, ..
+            } = *state
+            {
+                let count = self.view.label_cardinality(label)?;
+                let wait = if read_anyway { count } else { count / SHARE };
+                if tests.saturating_mul(whole) / done.max(1) > wait.max(LEAST_TESTS) {
+                    self.labels[at].1 = self.build(label, count)?;
+                }
+            }
+        }
+        Ok(self
+            .labels
+            .iter()
+            .filter_map(|(label, state)| match state {
+                State::Built(bits) => Some((*label, Arc::clone(bits))),
+                _ => None,
+            })
+            .collect())
     }
 
     /// Counts one test of `label`, and says whether `id` is known to have it without its record.
@@ -137,16 +190,18 @@ impl<'t, R: QueryReadProduct> LabelBitmaps<'t, R> {
         }
         let at = match self.labels.iter().position(|(l, _)| *l == label) {
             Some(at) => at,
+            None if self.frozen => return Ok(false),
             None => {
                 let counting = State::Counting {
                     tests: 0,
                     count: None,
+                    read_anyway,
                 };
                 self.labels.push((label, counting));
                 self.labels.len() - 1
             }
         };
-        if let State::Counting { tests, count } = &mut self.labels[at].1 {
+        if let State::Counting { tests, count, .. } = &mut self.labels[at].1 {
             *tests += 1;
             if *tests <= LEAST_TESTS {
                 return Ok(false);
@@ -186,7 +241,7 @@ impl<'t, R: QueryReadProduct> LabelBitmaps<'t, R> {
             .max(LEAST_LIMIT_WORDS);
         let cancel = self.cancel.as_ref();
         let bits = LabelBits::build(cursor, limit, self.governor, cancel, self.deadline)?;
-        Ok(bits.map_or(State::Off, State::Built))
+        Ok(bits.map_or(State::Off, |bits| State::Built(Arc::new(bits))))
     }
 }
 

@@ -23,6 +23,7 @@ mod logical;
 mod node_grouping;
 mod optimize;
 mod outcome;
+mod parallel;
 mod parser;
 mod pattern;
 mod physical;
@@ -61,8 +62,8 @@ pub use execute::{
     drive_plan_into_sink, execute, execute_chunked_into_sink, execute_chunked_into_sink_logged,
     execute_chunked_into_sink_logged_product, execute_chunked_into_sink_product, execute_into_sink,
     execute_into_sink_product, execute_logged, execute_logged_controlled,
-    execute_logged_controlled_product, execute_logged_product, execute_product, execute_profile,
-    execute_profile_and_commit, execute_profile_and_commit_controlled,
+    execute_logged_controlled_product, execute_logged_product, execute_on_threads, execute_product,
+    execute_profile, execute_profile_and_commit, execute_profile_and_commit_controlled,
     execute_profile_and_commit_logged, execute_profile_and_commit_logged_controlled,
     execute_profile_controlled, execute_profile_logged, execute_profile_logged_controlled,
     execute_profile_logged_controlled_product, execute_profile_logged_product,

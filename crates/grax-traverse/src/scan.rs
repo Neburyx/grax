@@ -3,7 +3,7 @@
 use std::ops::RangeInclusive;
 
 use grax_core::{LabelId, NodeId};
-use grax_storage::{LabelCursor, QueryReadProduct, SnapshotRead, StorageError};
+use grax_storage::{QueryReadProduct, RangeTally, ScannedNodes, SnapshotRead, StorageError};
 
 use crate::cell::EvalCell;
 use crate::cursor::{self, Counted};
@@ -68,8 +68,9 @@ pub struct LabelRangeScan<'t> {
     read: &'t SnapshotRead,
     label: LabelId,
     ids: RangeInclusive<u64>,
+    tally: &'t RangeTally,
     slot: usize,
-    stream: NodeStream<Counted<LabelCursor>>,
+    stream: NodeStream<Counted<ScannedNodes<'t>>>,
 }
 
 impl<'t> LabelRangeScan<'t> {
@@ -78,6 +79,7 @@ impl<'t> LabelRangeScan<'t> {
         read: &'t SnapshotRead,
         label: LabelId,
         ids: RangeInclusive<u64>,
+        tally: &'t RangeTally,
         slot: usize,
     ) -> Self {
         Self {
@@ -85,6 +87,7 @@ impl<'t> LabelRangeScan<'t> {
             read,
             label,
             ids,
+            tally,
             slot,
             stream: NodeStream::Unopened,
         }
@@ -96,10 +99,14 @@ impl<P: ProfileSink> Operator<P> for LabelRangeScan<'_> {
         let open = || {
             let governor = Some(ctx.governor);
             self.read
-                .label_cursor_between(self.label.get(), self.ids.clone(), governor)
+                .scan_cursor_between(self.label.get(), self.ids.clone(), self.tally, governor)
                 .map(Counted::new)
         };
-        self.stream.pull(open, self.id, self.slot, frame, ctx)
+        let more = self.stream.pull(open, self.id, self.slot, frame, ctx);
+        if let Ok(false) = more {
+            self.read.scan_ended();
+        }
+        more
     }
 }
 

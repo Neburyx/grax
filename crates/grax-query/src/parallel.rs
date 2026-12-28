@@ -5,19 +5,23 @@
 //! The statement's own thread folds the leading chunks first, until it has seen enough rows to
 //! settle how the fold goes and which label bitmaps are worth building. Whatever a part is refused,
 //! the operator folds its input once more on one thread, as if it had never been split.
+//!
+//! Each part scans its ids as one scan of the label would. Where any took the pass over the node
+//! records, the parts have to have given as many nodes as the label counts; if not, one thread
+//! scans the label again and reports it.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::RangeInclusive;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 
 use grax_core::{
     CancellationToken, DatabaseId, Deadline, LabelId, MemoryGovernor, Value,
     STATEMENT_THREAD_STACK_BYTES,
 };
-use grax_storage::{RefCatalog, SnapshotRead, StorageError};
+use grax_storage::{RangeTally, RefCatalog, SnapshotRead, StorageError};
 use grax_topology::{StoreProductTopology, TopologyError};
 use grax_traverse::{Aggregate, Caps, ExecCtx, Folded, NoProfile, Parts, TraverseError};
 
@@ -55,6 +59,25 @@ pub(crate) fn anchor(input: &PhysicalPlan) -> Option<LabelId> {
     }
 }
 
+/// What the scans of all the chunks have given.
+#[derive(Default)]
+struct Scanned {
+    yielded: AtomicU64,
+    passed: AtomicBool,
+}
+
+impl Scanned {
+    fn add(&self, (yielded, passed): (u64, bool)) {
+        self.yielded.fetch_add(yielded, Ordering::Relaxed);
+        self.passed.fetch_or(passed, Ordering::Relaxed);
+    }
+
+    /// Whether `counted`, the label's stored count, allows for what was given.
+    fn agrees_with(&self, counted: u64) -> bool {
+        !self.passed.load(Ordering::Relaxed) || self.yielded.load(Ordering::Relaxed) == counted
+    }
+}
+
 /// The parts of one aggregation.
 pub(crate) struct Split<'t> {
     pub(crate) read: &'t SnapshotRead,
@@ -83,6 +106,7 @@ struct Worker<'a> {
     caps: Caps,
     cancel: Option<CancellationToken>,
     deadline: Option<Deadline>,
+    scanned: &'a Scanned,
     /// Chunks whose fold a test has fail.
     #[cfg(test)]
     failing: &'static [usize],
@@ -135,6 +159,7 @@ impl Worker<'_> {
         let catalog = StatementCatalog::new(&lookups, false);
         let param_cache = RefCell::default();
         let parameter_sets = ParameterSets::default();
+        let tally = RangeTally::default();
         let bitmaps = Rc::new(RefCell::new(LabelBitmaps::frozen(
             view,
             self.governor,
@@ -154,6 +179,7 @@ impl Worker<'_> {
                 &parameter_sets,
                 &catalog,
                 &param_cache,
+                &tally,
             );
             #[cfg(test)]
             let part = tests::failed(self.failing, chunk, part);
@@ -178,10 +204,12 @@ impl Worker<'_> {
         parameter_sets: &ParameterSets,
         catalog: &'w StatementCatalog<'w>,
         param_cache: &'w RefCell<HashMap<String, Value>>,
+        tally: &'w RangeTally,
     ) -> Result<Folded, Failed> {
         let mut part = compile_part(
             self.plan,
             ids,
+            tally,
             &self.topology,
             catalog,
             self.scope,
@@ -212,13 +240,15 @@ impl Worker<'_> {
         let whole = part
             .aggregate
             .fold(folded, part.input.as_mut(), &mut part.frame, &ctx)?;
+        self.scanned.add(tally.take());
         whole.ok_or(Failed::Refused)
     }
 }
 
 impl Split<'_> {
-    fn worker(&self) -> Worker<'_> {
+    fn worker<'a>(&'a self, scanned: &'a Scanned) -> Worker<'a> {
         Worker {
+            scanned,
             plan: &self.plan,
             topology: StoreProductTopology::with_governor(self.read.fork(), self.governor.clone()),
             scope: self.scopes,
@@ -251,13 +281,31 @@ impl Split<'_> {
             .collect())
     }
 
-    /// The whole input folded: the leading chunks here, the rest on their own threads.
+    /// The whole input folded, if the scans of its chunks gave what the label counts.
     fn folded<P>(&self, aggregate: &Aggregate<'_, P>) -> Result<Folded, Failed> {
+        let scanned = Scanned::default();
+        let folded = self.folded_in_chunks(aggregate, &scanned)?;
+        let counted = self
+            .read
+            .label_cardinality(self.label)
+            .map_err(TraverseError::from)?;
+        if !scanned.agrees_with(counted) {
+            return Err(Failed::Refused);
+        }
+        Ok(folded)
+    }
+
+    /// The leading chunks folded here, the rest on their own threads.
+    fn folded_in_chunks<P>(
+        &self,
+        aggregate: &Aggregate<'_, P>,
+        scanned: &Scanned,
+    ) -> Result<Folded, Failed> {
         let chunks = self.chunks()?;
         if chunks.len() < 2 {
             return Err(Failed::Refused);
         }
-        let (mut folded, done, shared) = self.lead(&chunks)?;
+        let (mut folded, done, shared) = self.lead(&chunks, scanned)?;
         if done == chunks.len() {
             return Ok(folded);
         }
@@ -269,7 +317,7 @@ impl Split<'_> {
         let (next, stop, chunks, shared) = (&next, &stop, &chunks, &shared);
         std::thread::scope(|scope| {
             for _ in 0..threads {
-                let worker = self.worker();
+                let worker = self.worker(scanned);
                 let send = send.clone();
                 let started = std::thread::Builder::new()
                     .name("grax-query".to_owned())
@@ -311,14 +359,16 @@ impl Split<'_> {
     fn lead(
         &self,
         chunks: &[RangeInclusive<u64>],
+        scanned: &Scanned,
     ) -> Result<(Folded, usize, SharedBitmaps), Failed> {
-        let worker = self.worker();
+        let worker = self.worker(scanned);
         let view = worker.topology.read();
         let lookups = RefCatalog::new(view);
         // Kept across the chunks, so that a property's name is looked up once and not for each row.
         let catalog = StatementCatalog::new(&lookups, false);
         let param_cache = RefCell::default();
         let parameter_sets = ParameterSets::default();
+        let tally = RangeTally::default();
         let bitmaps = Rc::new(RefCell::new(LabelBitmaps::new(
             view,
             self.governor,
@@ -338,6 +388,7 @@ impl Split<'_> {
                 &parameter_sets,
                 &catalog,
                 &param_cache,
+                &tally,
             )?;
             done += 1;
             // A hashed list parameter would be built and charged once more by every thread.

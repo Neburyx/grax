@@ -144,7 +144,7 @@ pub use read::{LocalRead, SnapshotRead};
 pub use record::{decode_whole as decode_record, encode_onto as encode_record};
 pub use record::{EdgeRecord, NodeRecord};
 pub use registry::{TxnKind, TxnRegistry};
-pub use scan_nodes::ScannedNodes;
+pub use scan_nodes::{RangeTally, ScannedNodes};
 #[cfg(any(test, feature = "fault-injection"))]
 pub use scheduler::{arm_scheduler_start_fault_for_test, SchedulerStartFault};
 pub use scheduler::{

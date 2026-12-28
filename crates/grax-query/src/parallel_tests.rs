@@ -120,7 +120,7 @@ fn any_number_of_threads_gives_the_rows_of_one() {
         for src in QUERIES {
             let (one, parts) = run(db, src, 1, 1 << 26, None);
             assert_eq!(parts, 0);
-            for threads in [2, 8] {
+            for threads in [2, 4, 8] {
                 let (many, parts) = run(db, src, threads, 1 << 26, None);
                 assert_eq!(many.as_ref().unwrap(), one.as_ref().unwrap(), "{src}");
                 assert!(parts > 1, "{src}: {parts} parts");
@@ -190,4 +190,42 @@ fn the_error_of_the_lowest_chunk_and_a_cancel_end_a_split_fold() {
             Err(ExecError::Traverse(TraverseError::Cancelled))
         ));
     });
+}
+
+/// The parts read the records as one scan would, and give what the label counts.
+#[test]
+fn a_label_read_from_its_records_splits_and_gives_the_rows_of_one() {
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("parallel").unwrap());
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+    let db = owned.handle();
+    let write = db.begin_write().unwrap();
+    let label = write.intern_label("T").unwrap();
+    let kind = write.intern_propkey("kind").unwrap();
+    for i in 0..3000i64 {
+        let props = PropMap::from([(kind, Value::Int(i % 7))]);
+        write.create_node(vec![label], props).unwrap();
+    }
+    write.commit().unwrap();
+    LEADING.set(Some(16));
+    let src = "MATCH (t:T) RETURN t.kind AS kind, count(*) ORDER BY kind";
+    let (one, _) = run(db, src, 1, 1 << 26, None);
+    for threads in [2, 4, 8] {
+        REFUSALS.set(0);
+        let (many, parts) = run(db, src, threads, 1 << 26, None);
+        assert_eq!(many.as_ref().unwrap(), one.as_ref().unwrap());
+        assert!(parts > 1, "{parts} parts");
+        assert_eq!(REFUSALS.get(), 0);
+    }
+    LEADING.set(None);
+}
+
+#[test]
+fn a_count_that_the_parts_did_not_reach_matters_once_one_took_the_pass() {
+    let scanned = super::Scanned::default();
+    scanned.add((7, false));
+    assert!(scanned.agrees_with(9));
+    scanned.add((1, true));
+    assert!(!scanned.agrees_with(9));
+    assert!(scanned.agrees_with(8));
 }

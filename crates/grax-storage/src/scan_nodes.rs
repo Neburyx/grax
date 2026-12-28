@@ -7,7 +7,12 @@
 //! count. That reports a label entry without its record only for the part read from the records:
 //! the nodes given from the label index before and after the pass are not looked up, and a scan
 //! that stops early compares nothing.
+//!
+//! A scan of one range of ids takes the pass where one scan of the whole label would, and adds
+//! what it gives to a [`RangeTally`], so that whoever cuts the label into ranges can make the
+//! comparison over all of them.
 
+use std::cell::Cell;
 use std::ops::RangeInclusive;
 
 use grax_core::{LabelId, MemoryGovernor, Reservation};
@@ -56,10 +61,29 @@ enum Source {
     Done,
 }
 
+/// What scans of ranges of one label's ids have given.
+#[derive(Debug, Default)]
+pub struct RangeTally {
+    yielded: Cell<u64>,
+    passed: Cell<bool>,
+}
+
+impl RangeTally {
+    /// The nodes given since the last call, and whether one of the scans took the pass; then
+    /// starts again.
+    pub fn take(&self) -> (u64, bool) {
+        (self.yielded.take(), self.passed.take())
+    }
+}
+
 /// The ids of a label's nodes, ascending.
 pub struct ScannedNodes<'a> {
     read: &'a SnapshotRead,
     label: u32,
+    /// The ids the scan is of.
+    ids: RangeInclusive<u64>,
+    /// Given for a scan of one range.
+    tally: Option<&'a RangeTally>,
     source: Source,
     governor: Option<MemoryGovernor>,
     /// The first and last ids yielded.
@@ -92,15 +116,39 @@ impl SnapshotRead {
         label: u32,
         governor: Option<&MemoryGovernor>,
     ) -> Result<ScannedNodes<'_>, StorageError> {
+        self.scan_of(label, 0..=u64::MAX, None, governor)
+    }
+
+    /// The nodes of `label` with ids in `ids`, for a scan operator that has one range of a
+    /// label cut into several, ascending. `tally` takes what it gives.
+    pub fn scan_cursor_between<'a>(
+        &'a self,
+        label: u32,
+        ids: RangeInclusive<u64>,
+        tally: &'a RangeTally,
+        governor: Option<&MemoryGovernor>,
+    ) -> Result<ScannedNodes<'a>, StorageError> {
+        self.scan_of(label, ids, Some(tally), governor)
+    }
+
+    fn scan_of<'a>(
+        &'a self,
+        label: u32,
+        ids: RangeInclusive<u64>,
+        tally: Option<&'a RangeTally>,
+        governor: Option<&MemoryGovernor>,
+    ) -> Result<ScannedNodes<'a>, StorageError> {
         Ok(ScannedNodes {
             read: self,
             label,
             source: Source::Index(snapshot_label_cursor(
                 self.lease(),
                 label,
-                0..=u64::MAX,
+                ids.clone(),
                 governor,
             )?),
+            ids,
+            tally,
             governor: governor.cloned(),
             first: 0,
             last: 0,
@@ -152,6 +200,18 @@ impl SnapshotRead {
         if limit < u64::MAX && from(limit + 1)?.is_some() {
             return Ok(None);
         }
+        self.highest_to(label, first, limit, governor).map(Some)
+    }
+
+    /// The highest id up to `limit` in the label index of `label`, which holds `first`.
+    fn highest_to(
+        &self,
+        label: u32,
+        first: u64,
+        limit: u64,
+        governor: Option<&MemoryGovernor>,
+    ) -> Result<u64, StorageError> {
+        let from = |id| self.next_of(label, id, governor);
         let (mut low, mut high) = (first, limit);
         while low < high {
             let middle = low + (high - low).div_ceil(2);
@@ -161,11 +221,11 @@ impl SnapshotRead {
                         "a key out of the order of node ids".to_owned(),
                     ));
                 }
-                Some(found) => low = found,
-                None => high = middle - 1,
+                Some(found) if found <= limit => low = found,
+                _ => high = middle - 1,
             }
         }
-        Ok(Some(low))
+        Ok(low)
     }
 }
 
@@ -195,17 +255,38 @@ impl ScannedNodes<'_> {
         }
         // The widest span of ids this many nodes may be spread over.
         let span = count.saturating_mul(100) / MIN_PERCENT;
-        let limit = self.first.saturating_add(span - 1);
         // One cursor at a time under the statement's budget.
         self.source = Source::Done;
-        let governor = self.governor.as_ref();
-        match self.read.last_of(self.label, self.first, limit, governor)? {
+        match self.pass_end(span)? {
             Some(end) if end > self.last => {
-                self.expected = Some(count);
+                match self.tally {
+                    Some(tally) => tally.passed.set(true),
+                    None => self.expected = Some(count),
+                }
                 self.open_records(self.last + 1, end)
             }
             _ => self.open_index_after(self.last),
         }
+    }
+
+    /// Where the pass ends, if the label's nodes are within `span` ids. A scan of one range
+    /// asks that of the whole label, as one scan of all of it does.
+    fn pass_end(&self, span: u64) -> Result<Option<u64>, StorageError> {
+        let (read, label, governor) = (self.read, self.label, self.governor.as_ref());
+        if self.tally.is_none() {
+            let limit = self.first.saturating_add(span - 1);
+            return read.last_of(label, self.first, limit, governor);
+        }
+        let Some(lowest) = read.next_of(label, 0, governor)? else {
+            return Ok(None);
+        };
+        let limit = lowest.saturating_add(span - 1);
+        if limit < u64::MAX && read.next_of(label, limit + 1, governor)?.is_some() {
+            return Ok(None);
+        }
+        let limit = limit.min(*self.ids.end());
+        read.highest_to(label, self.first, limit, governor)
+            .map(Some)
     }
 
     fn open_records(&mut self, from: u64, end: u64) -> Result<(), StorageError> {
@@ -222,10 +303,10 @@ impl ScannedNodes<'_> {
 
     fn open_index_after(&mut self, after: u64) -> Result<(), StorageError> {
         self.source = Source::Done;
-        if let Some(from) = after.checked_add(1) {
+        let to = *self.ids.end();
+        if let Some(from) = after.checked_add(1).filter(|from| *from <= to) {
             let governor = self.governor.as_ref();
-            let cursor =
-                snapshot_label_cursor(self.read.lease(), self.label, from..=u64::MAX, governor)?;
+            let cursor = snapshot_label_cursor(self.read.lease(), self.label, from..=to, governor)?;
             self.source = Source::Index(cursor);
         }
         Ok(())
@@ -313,6 +394,9 @@ impl Iterator for ScannedNodes<'_> {
                 }
                 self.last = id;
                 self.yielded += 1;
+                if let Some(tally) = self.tally {
+                    tally.yielded.set(tally.yielded.get() + 1);
+                }
             }
             // The end of the scan, or an error, after which there is nothing to compare.
             _ => {
@@ -608,6 +692,58 @@ mod tests {
         );
         let (ids, _) = scan(db.handle(), 0);
         assert_eq!(ids.unwrap(), label_index(db.handle()));
+    }
+
+    /// The label's ids scanned range by range, its property read for each, and what was tallied.
+    fn scan_ranges(db: &Database) -> (Vec<u64>, u64, u64, bool) {
+        let read = db.snapshot_read().unwrap();
+        let before = read.node_reads_for_test();
+        let tally = RangeTally::default();
+        let mut found = Vec::new();
+        let ranges = read.label_ranges(LABEL.get()).unwrap();
+        for part in ranges.chunks(ranges.len().div_ceil(4)) {
+            let ids = *part[0].start()..=*part[part.len() - 1].end();
+            let cursor = read
+                .scan_cursor_between(LABEL.get(), ids.clone(), &tally, None)
+                .unwrap();
+            for id in cursor {
+                let id = id.unwrap();
+                assert!(ids.contains(&id), "{id} {ids:?}");
+                read_own(&read, id).unwrap();
+                found.push(id);
+            }
+        }
+        let (yielded, passed) = tally.take();
+        assert_eq!(tally.take(), (0, false));
+        (found, read.node_reads_for_test() - before, yielded, passed)
+    }
+
+    #[test]
+    fn scans_of_ranges_take_the_pass_where_one_scan_would() {
+        let db = store(1700, |at| at % 10 != 3 && at < 1500, |_, _| {});
+        let expected = label_index(db.handle());
+        let (ids, reads, yielded, passed) = scan_ranges(db.handle());
+        assert_eq!(ids, expected);
+        assert_eq!((reads, yielded, passed), (4 * u64::from(READS), 1350, true));
+
+        // Dense at its start and sparse as a whole, so one scan of it stays on the index.
+        let db = store(20_000, |at| at < 1100 || at % 1000 == 0, |_, _| {});
+        let (ids, reads, yielded, passed) = scan_ranges(db.handle());
+        assert_eq!(ids, label_index(db.handle()));
+        assert_eq!((reads, yielded, passed), (1118, 1118, false));
+    }
+
+    #[test]
+    fn a_node_without_its_record_is_missing_from_the_tally() {
+        let db = store(
+            1200,
+            |_| true,
+            |path, ids| {
+                crate::kv::remove_row_for_test(path, CfId::Nodes, &ids[700].0.to_be_bytes());
+            },
+        );
+        let (ids, _, yielded, passed) = scan_ranges(db.handle());
+        assert_eq!((ids.len(), yielded, passed), (1199, 1199, true));
     }
 
     #[test]

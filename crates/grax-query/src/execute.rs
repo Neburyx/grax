@@ -37,8 +37,8 @@ use grax_index::{
     SelectedIndexStatus,
 };
 use grax_storage::{
-    Catalog, IndexReadProduct, LocalRead, LocalTraversalReadProduct, QueryReadProduct, RefCatalog,
-    SnapshotRead, TopologyReadProduct, WriteTxn,
+    Catalog, IndexReadProduct, LocalRead, LocalTraversalReadProduct, QueryReadProduct, RangeTally,
+    RefCatalog, SnapshotRead, TopologyReadProduct, WriteTxn,
 };
 use grax_topology::{StoreProductTopology, Topology};
 use grax_traverse::{
@@ -2424,6 +2424,8 @@ pub(crate) struct PartPipeline<'t> {
 pub(crate) fn compile_part<'t>(
     plan: &SplitPlan,
     ids: RangeInclusive<u64>,
+    // What the part's scan of those ids gives.
+    tally: &'t RangeTally,
     topology: &'t StoreProductTopology<SnapshotRead>,
     // The caching one: a bare catalog reads the dictionary for every row that reads a property.
     catalog: &'t StatementCatalog<'t>,
@@ -2456,7 +2458,7 @@ pub(crate) fn compile_part<'t>(
     cx.cancel = cancel;
     cx.deadline = deadline;
     cx.parameter_sets = parameter_sets;
-    cx.scan_between = Some(ids);
+    cx.scan_between = Some((ids, tally));
     cx.keys_each_row = plan.by_node.map(|slot| (slot.0, Rc::default()));
     cx.cur_scope = scope;
     cx.next_scope = next_scope;
@@ -3205,8 +3207,8 @@ where
     split: Option<SplitBy<'t>>,
     /// The first slot above those the plan names.
     base_slots: usize,
-    /// The ids the label scan of one part of a split fold reads.
-    scan_between: Option<RangeInclusive<u64>>,
+    /// The ids the label scan of one part of a split fold reads, and where it counts them.
+    scan_between: Option<(RangeInclusive<u64>, &'t RangeTally)>,
     topology: &'t T,
     catalog: &'t dyn Catalog,
     params: &'t HashMap<String, Value>,
@@ -3675,8 +3677,8 @@ where
                 let id = self.fresh_id_for(group);
                 let src: BoxedOp<'t, P> = match (self.scan_between.clone(), self.view.as_snapshot())
                 {
-                    (Some(ids), Some(read)) => {
-                        Box::new(LabelRangeScan::new(id, read, *label, ids, slot.0))
+                    (Some((ids, tally)), Some(read)) => {
+                        Box::new(LabelRangeScan::new(id, read, *label, ids, tally, slot.0))
                     }
                     _ => self
                         .maybe_timed(id, Box::new(LabelScan::new(id, self.view, *label, slot.0))),

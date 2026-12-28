@@ -35,7 +35,7 @@ use std::cell::Cell;
 use grax_core::{
     DatabaseId, Direction, MemoryGovernor, NodeId, PropKeyId, PropMap, RelTypeId, ResultCell, Value,
 };
-use grax_storage::{Database, QueryReadProduct, SnapshotRead};
+use grax_storage::{Database, QueryReadProduct, RangeTally, SnapshotRead};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_topology::{StoreProductTopology, Topology, TopologyImpl};
 use grax_traverse::{
@@ -538,8 +538,9 @@ impl Parts<NoProfile> for Chunks<'_> {
         aggregate: &Aggregate<'_, NoProfile>,
         ctx: &ExecCtx<'_, NoProfile>,
     ) -> Result<Option<Folded>, TraverseError> {
+        let tally = RangeTally::default();
         let chunk = |ids, frame: &mut Frame, folded: Folded| {
-            let mut scan = LabelRangeScan::new(OpId(0), self.read, self.label, ids, 0);
+            let mut scan = LabelRangeScan::new(OpId(0), self.read, self.label, ids, &tally, 0);
             aggregate
                 .fold(folded, &mut scan, frame, ctx)
                 .map(|folded| folded.expect("a whole fold"))
@@ -551,6 +552,7 @@ impl Parts<NoProfile> for Chunks<'_> {
         let second = aggregate.start_part(ctx.governor, None)?;
         let second = chunk(self.last_of_first + 1..=u64::MAX, &mut frame, second)?;
         assert_eq!(first.rows() + second.rows(), 3);
+        assert_eq!(tally.take(), (3, false));
         assert!(aggregate.absorb(&mut first, second)?);
         Ok(Some(first))
     }

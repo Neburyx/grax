@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use grax_core::{MemoryGovernor, PropMap, ResultCell};
+use grax_core::{MemoryGovernor, PropMap, ResultCell, Value};
 use grax_query::{execute, parse_statement, prepare_statement, Caps};
 use grax_storage::{Database, QueryReadProduct, RefCatalog, TopologyReadProduct};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
@@ -31,7 +31,7 @@ where
         Caps::default(),
     )
     .unwrap();
-    let rows = result
+    let mut rows: Vec<String> = result
         .rows
         .iter()
         .map(|row| match &row[0] {
@@ -39,37 +39,74 @@ where
             other => panic!("{src}: {other:?}"),
         })
         .collect();
+    rows.sort();
     (rows, node_reads(topology.read()) - before)
+}
+
+/// 500 `:A` nodes, each with one relationship to a node of its own, nine in ten of those `:B`.
+fn graph() -> (OwnedTemporaryDatabase<Database>, TemporaryCleanupAuthority) {
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("bitmap-rows").unwrap());
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+    let write = owned.handle().begin_write().unwrap();
+    let a = write.intern_label("A").unwrap();
+    let b = write.intern_label("B").unwrap();
+    let r = write.intern_reltype("R").unwrap();
+    let u = write.intern_propkey("u").unwrap();
+    // More `:B` than `:A`, so that the statements start at `:A` and test `:B` at the far end.
+    for _ in 0..200 {
+        write.create_node(vec![b], PropMap::new()).unwrap();
+    }
+    for i in 0..500 {
+        let labels = if i % 10 == 0 { vec![] } else { vec![b] };
+        let props = PropMap::from([(u, Value::Int(i))]);
+        let to = write.create_node(labels, props).unwrap();
+        let from = write.create_node(vec![a], PropMap::new()).unwrap();
+        write.create_edge(from, to, r, PropMap::new()).unwrap();
+    }
+    write.commit().unwrap();
+    (owned, authority)
 }
 
 #[test]
 fn a_label_tested_often_is_answered_without_the_records() {
-    let authority =
-        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("bitmap-rows").unwrap());
-    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+    let (owned, _authority) = graph();
+    let db = owned.handle();
+    for src in [
+        "MATCH (x:A)-[:R]->(y:B) RETURN count(*)",
+        "MATCH (x:A)-[:R]->(y) WHERE y:B RETURN count(*)",
+        // Two checks of one label share its bitmap.
+        "MATCH (x:A)-[:R]->(y:B) WHERE y:B RETURN count(*)",
+    ] {
+        let read = db.snapshot_read().unwrap();
+        let (rows, reads) = run(db, read, |r| r.node_reads_for_test(), src);
+        assert_eq!(rows, ["Int(450)"], "{src}");
+        // The first tests, and the 50 nodes the index does not list.
+        assert!(reads <= 130, "{src}: {reads} node records read");
+    }
+    // A property read after a hit reads the record.
+    let read = db.snapshot_read().unwrap();
+    let src = "MATCH (x:A)-[:R]->(y:B) RETURN y.u";
+    let (rows, reads) = run(db, read, |r| r.node_reads_for_test(), src);
+    assert_eq!((rows.len(), reads), (450, 500));
+}
+
+#[test]
+fn a_write_transaction_reads_its_own_changes_from_the_records() {
+    let (owned, _authority) = graph();
     let db = owned.handle();
     let write = db.begin_write().unwrap();
     let a = write.intern_label("A").unwrap();
     let b = write.intern_label("B").unwrap();
     let r = write.intern_reltype("R").unwrap();
-    for i in 0..500 {
-        let labels = if i % 10 == 0 { vec![] } else { vec![b] };
-        let to = write.create_node(labels, PropMap::new()).unwrap();
+    for _ in 0..3 {
+        let to = write.create_node(vec![b], PropMap::new()).unwrap();
         let from = write.create_node(vec![a], PropMap::new()).unwrap();
         write.create_edge(from, to, r, PropMap::new()).unwrap();
     }
-    write.commit().unwrap();
-
     let src = "MATCH (x:A)-[:R]->(y:B) RETURN count(*)";
-    let read = db.snapshot_read().unwrap();
-    let (rows, reads) = run(db, read, |r| r.node_reads_for_test(), src);
-    let write = db.begin_write().unwrap();
     let local = write.local_read();
-    let (all_read, _) = run(db, local, |_| 0, src);
+    let (rows, _) = run(db, local, |_| 0, src);
+    assert_eq!(rows, ["Int(453)"]);
     write.rollback();
-
-    assert_eq!(rows, ["Int(450)"]);
-    assert_eq!(rows, all_read);
-    // The 64 first tests, and the 50 nodes the index does not list.
-    assert!(reads <= 130, "{reads} node records read");
 }

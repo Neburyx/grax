@@ -21,6 +21,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::ops::Bound;
+use std::rc::Rc;
 use std::time::Instant;
 
 use grax_core::cmp::{self, Trilean};
@@ -2173,6 +2174,13 @@ where
         local_read,
         cancel: cancel.cloned(),
         deadline,
+        label_bitmaps: Rc::new(RefCell::new(LabelBitmaps::new(
+            read,
+            governor,
+            cancel.cloned(),
+            deadline,
+            !writes(physical) && read.reads_one_snapshot(),
+        ))),
         next_id: 0,
         next_slot: base_slots,
         rel_count: 0,
@@ -2845,6 +2853,8 @@ where
     /// must poll the same authority while consuming its candidate iterator.
     cancel: Option<CancellationToken>,
     deadline: Option<Deadline>,
+    /// Shared by every label check of the statement.
+    label_bitmaps: Rc<RefCell<LabelBitmaps<'t, R>>>,
     next_id: u16,
     next_slot: usize,
     rel_count: usize,
@@ -4036,13 +4046,7 @@ where
         let scope = self.cur_scope;
         let db = self.db;
         let strict_properties = self.writing;
-        let bitmaps = RefCell::new(LabelBitmaps::new(
-            view,
-            self.governor,
-            self.cancel.clone(),
-            self.deadline,
-            !self.writing && view.reads_one_snapshot(),
-        ));
+        let bitmaps = Rc::clone(&self.label_bitmaps);
         Box::new(move |frame: &Frame| -> Result<bool, TraverseError> {
             let ectx = EvalCtx {
                 view,
@@ -4065,8 +4069,10 @@ where
                     }
                     Check::WhereLabel { slot, label, expr } => match frame.get(*slot) {
                         grax_traverse::EvalCell::NodeRef(id) => {
-                            view.node_has_label(*id, *label)?
-                                .ok_or(TraverseError::DanglingNode(*id))?
+                            bitmaps.borrow_mut().lists(*label, *id)?
+                                || view
+                                    .node_has_label(*id, *label)?
+                                    .ok_or(TraverseError::DanglingNode(*id))?
                         }
                         _ => eval_predicate(expr, frame, &ectx)? == Trilean::True,
                     },

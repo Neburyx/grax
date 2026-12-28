@@ -147,7 +147,7 @@ export const REQUIRED_CASES: Record<string, number> = {
   'e2e/history.spec.ts': 15,
   'e2e/hostile-2b.spec.ts': 5,
   'e2e/index-create.spec.ts': 6,
-  'e2e/indexes.spec.ts': 7,
+  'e2e/indexes.spec.ts': 8,
   'e2e/keyboard-2b.spec.ts': 9,
   'e2e/overview.spec.ts': 2,
   'e2e/params.spec.ts': 12,

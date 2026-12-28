@@ -204,3 +204,39 @@ test('draws hostile names as text only, at 320 wide too, and offers no drop it c
   await expect(dialog(page)).toBeHidden();
   expect(methods(network)).toEqual([]);
 });
+
+test('tells apart two long labels that differ in their last letter', async ({ page, network }) => {
+  const labels = ['X', 'Y'].map((last) => 'A'.repeat(1999) + last);
+  await page.route('**/indexes', (route) =>
+    route.fulfill({
+      contentType: 'application/json',
+      body: JSON.stringify({
+        format_version: 3,
+        indexes: labels.map((label, at) => ({
+          label,
+          property: 'name',
+          index_id: at,
+          generation: 0,
+          state: 'online',
+        })),
+      }),
+    }),
+  );
+  await openIndexes(page);
+  const drops = page.getByRole('table').getByRole('button', { name: /^Drop index on/ });
+  await expect(drops).toHaveCount(2);
+  const [one, other] = [
+    await drops.nth(0).getAttribute('aria-label'),
+    await drops.nth(1).getAttribute('aria-label'),
+  ];
+  expect(one).not.toBe(other);
+  // The question holds the whole name of the one that was pressed.
+  const box = dialog(page).getByRole('group', { name: 'The whole label and property' });
+  for (const [at, label] of labels.entries()) {
+    await drops.nth(at).click();
+    await expect(box.getByRole('paragraph').first()).toHaveText(`Label ${label}`);
+    await page.keyboard.press('Escape');
+    await expect(dialog(page)).toBeHidden();
+  }
+  expect(methods(network)).toEqual([]);
+});

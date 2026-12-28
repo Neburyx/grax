@@ -90,6 +90,9 @@ struct Scanned {
     panics: AtomicU64,
     #[cfg(test)]
     set_hits: AtomicU64,
+    /// The workers that came to their panic.
+    #[cfg(test)]
+    arrived: AtomicU64,
     /// A fold has come to where it is held.
     #[cfg(test)]
     holding: AtomicBool,

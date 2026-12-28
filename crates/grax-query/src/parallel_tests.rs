@@ -88,10 +88,12 @@ impl Faults {
             wait_for(|| scanned.holding.load(Ordering::SeqCst));
         }
         if self.panic_at.contains(&chunk) {
-            // None panics before all have come to theirs, so that all of them do.
-            scanned.panics.fetch_add(1, Ordering::SeqCst);
+            // None panics before all have come to theirs, so that all of them do. A fault counts
+            // once its wait is over, so that one timed out does not.
+            scanned.arrived.fetch_add(1, Ordering::SeqCst);
             let all = self.panic_at.len() as u64;
-            wait_for(|| scanned.panics.load(Ordering::SeqCst) == all);
+            wait_for(|| scanned.arrived.load(Ordering::SeqCst) == all);
+            scanned.panics.fetch_add(1, Ordering::SeqCst);
             panic!("secret {chunk}");
         }
     }
@@ -620,7 +622,13 @@ fn a_cancel_ends_a_split_fold_whatever_its_callbacks_do() {
             ..Faults::default()
         });
         let token = CancellationToken::new();
-        let _blocking = token.register(|| wait_for(|| ENDED.load(Ordering::SeqCst)));
+        // Longer than the held worker waits, so that a cancel which waits for this fails.
+        let _blocking = token.register(|| {
+            let bound = Instant::now() + Duration::from_secs(60);
+            while !ENDED.load(Ordering::SeqCst) && Instant::now() < bound {
+                std::thread::yield_now();
+            }
+        });
         let cancelling = token.clone();
         let canceller = std::thread::Builder::new()
             // A statement thread's name: the thread check reads this file and lists every other.

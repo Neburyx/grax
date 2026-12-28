@@ -242,9 +242,11 @@ impl CancellationToken {
         }
     }
 
-    /// A token that reads as cancelled once it or `self` is. For work that looks at its token as it
-    /// goes: the new token's callbacks and wakers fire only when it is cancelled itself.
+    /// A token that reads as cancelled once it or `self` is. For polling only, and one level deep:
+    /// a child's callbacks and wakers do not fire when `self` is cancelled, so nothing may wait on
+    /// one.
     pub fn child(&self) -> Self {
+        debug_assert!(self.inner.parent.is_none(), "a child of a child token");
         let mut child = Self::new();
         // Not shared with anything yet.
         if let Some(inner) = Arc::get_mut(&mut child.inner) {
@@ -298,6 +300,7 @@ impl CancellationToken {
     /// retained. Combined with the waker's remembered flag and the caller re-checking
     /// [`is_cancelled`](Self::is_cancelled) before parking, this loses no wake.
     pub fn subscribe(&self, waker: CancelWaker) -> CancelSubscription {
+        debug_assert!(self.inner.parent.is_none(), "a wait on a child token");
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         if self.inner.cancelled.load(Ordering::Acquire) {
             waker.wake();
@@ -323,6 +326,7 @@ impl CancellationToken {
     /// panic-isolated. This is NOT on the critical engine wake path — a callback that blocks or panics
     /// cannot affect engine waiters. RAII deregistration; already-cancelled fires immediately.
     pub fn register<F: Fn() + Send + Sync + 'static>(&self, f: F) -> CancelSubscription {
+        debug_assert!(self.inner.parent.is_none(), "a callback on a child token");
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let cb: Callback = Arc::new(f);
         if self.inner.cancelled.load(Ordering::Acquire) {

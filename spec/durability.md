@@ -793,6 +793,10 @@ retention is the engine's own, unchanged.
 None of this is a claim about power loss, a device that drops synced bytes, or damage to table files
 or `CURRENT`.
 
+**A label scan's count.** A scan that takes a label's nodes from their records may report a node
+record that is missing or lacks the label; this check is made in passing, is not promised, and may
+differ between one thread and several.
+
 **Asking the store whether it works.** Two calls ask the engine about an open store. Neither takes the
 write lane, both can wait with no limit, and passing promises nothing about the next call.
 

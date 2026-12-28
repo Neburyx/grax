@@ -3,6 +3,7 @@
 
 #[cfg(any(test, feature = "fault-injection"))]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(any(test, feature = "fault-injection"))]
 use std::sync::Arc;
 use std::{cell::Cell, marker::PhantomData, ops::Bound, rc::Rc};
 

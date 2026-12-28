@@ -255,9 +255,11 @@ fn step(cursor: &mut NodeRecords, read: &SnapshotRead, label: u32) -> Result<Ste
 }
 
 impl ScannedNodes<'_> {
-    /// Starts on the records, without watching the reads anew, as an earlier range did. A node
-    /// that one scan would meet without its label is then not taken from the label index.
+    /// Starts on the records, without watching the reads anew, as an earlier range did. So a
+    /// node without its label is mostly left out, as by one scan; that check is not promised.
     fn start_on_records(&mut self) -> Result<(), StorageError> {
+        // Once, also when the range has no node of the label.
+        self.watching = false;
         // One cursor at a time under the statement's budget.
         self.source = Source::Done;
         let from = *self.ids.start();
@@ -457,7 +459,7 @@ impl Iterator for ScannedNodes<'_> {
 
 #[cfg(test)]
 mod tests {
-    use grax_core::{NodeId, PropKeyId, PropMap, Value};
+    use grax_core::{MemoryOwner, NodeId, PropKeyId, PropMap, Value};
     use grax_testkit::{
         OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
     };
@@ -829,6 +831,16 @@ mod tests {
             let ids: Vec<u64> = cursor.unwrap().map(Result::unwrap).collect();
             assert_eq!(ids, all[500..=900]);
             assert_eq!(tally.take(), (401, passes), "one in {every}");
+
+            // Past its end a range does not seek again, so it needs no budget there.
+            let governor = MemoryGovernor::new(1 << 20);
+            let beyond = all[all.len() - 1] + 1..=u64::MAX;
+            let mut none = read
+                .scan_cursor_between(LABEL.get(), beyond, &tally, Some(&governor))
+                .unwrap();
+            assert!(none.next().is_none());
+            let rest = governor.try_reserve(MemoryOwner::Query, (1 << 20) - governor.in_use());
+            assert!(rest.is_ok() && none.next().is_none(), "one in {every}");
         }
     }
 }

@@ -93,6 +93,9 @@
   flex-wrap: wrap;
   gap: 6px;
   max-width: calc(100% - 20px);
+  /* Many long labels scroll in their place rather than cover the drawing. */
+  max-height: 112px;
+  overflow: hidden auto;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -100,6 +103,9 @@
 }
 
 .graph-legend li {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -111,6 +117,10 @@
 }
 
 button.graph-chip {
+  height: auto;
+  min-height: 30px;
+  max-width: 100%;
+  white-space: normal;
   font: inherit;
   font-size: 12px;
   font-weight: 600;
@@ -406,7 +416,8 @@ button.graph-chip .more {
   .graph-foot {
     position: static;
     max-width: none;
-    margin: 8px;
+    /* Clear of the box of buttons, which stands at the lower right. */
+    margin: 8px 48px 8px 8px;
   }
 }
 
@@ -715,6 +726,11 @@ button.graph-chip .more {
 }
 
 .graph-key {
+  height: auto;
+  min-height: 30px;
+  max-width: 100%;
+  white-space: normal;
+  text-align: left;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -730,4 +746,13 @@ button.graph-chip .more {
 
 .graph-key:hover {
   border-color: var(--control);
+}
+
+.style-unkept {
+  margin: 6px 0 0;
+  color: var(--fail);
+}
+
+.style-unkept:empty {
+  display: none;
 }

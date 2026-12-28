@@ -1,5 +1,5 @@
 /** What the colours of a drawing stand for. */
-import { bounded } from '../format/text.ts';
+import { middle, shorten } from '../shorten.ts';
 import type { Kind } from '../state/label-colours.ts';
 import { DbText } from './db-text.tsx';
 import { tinted, useStyles } from './style-panel.tsx';
@@ -47,7 +47,12 @@ export function GraphLegend({ id, entries, idOnly, onStyle }: Props) {
                   className={`graph-mark graph-n${slot}`}
                   aria-hidden="true"
                 />
-                {label === undefined ? 'No label' : <DbText text={label} limit={NAME} />} ({many})
+                {label === undefined ? (
+                  'No label'
+                ) : (
+                  <DbText text={middle(label, NAME)} limit={2 * NAME} />
+                )}{' '}
+                ({many})
               </>
             );
             if (label === undefined) return body;
@@ -56,7 +61,7 @@ export function GraphLegend({ id, entries, idOnly, onStyle }: Props) {
                 type="button"
                 className="graph-key"
                 aria-haspopup="dialog"
-                aria-label={`Style ${bounded(label, NAME).shown} (${many})`}
+                aria-label={`Style ${shorten(label, NAME)} (${many})`}
                 onClick={(event) => onStyle('label', label, event.currentTarget)}
               >
                 {body}

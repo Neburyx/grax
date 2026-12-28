@@ -93,7 +93,9 @@ export type View = {
   /** The layout has stopped moving nodes: from now on the reader may. */
   still: () => void;
   /** Moves a node by this many pixels of the screen, as a drag would. */
-  nudge: (id: string, right: number, down: number) => void;
+  nudge: (id: string, right: number, down: number) => boolean;
+  /** Gives up what was made for the places there are, before the nodes are arranged anew. */
+  unsettle: () => void;
   /** Puts every node back to the layout's place, and the view to its fit. */
   reset: () => void;
   /** Gives back the context and everything that was put into the container. */
@@ -107,6 +109,8 @@ const GLIDE = 300;
 /** How long a box keeps its size before the nodes are spread for it. */
 const RESTED = 200;
 /** How long a finger rests to ask for the menu, and how far it may stray meanwhile. */
+/** How far from a finger a line is looked for. */
+const REACH = [0, 4, 7, 10];
 const LONG = 500;
 const SLACK = 8;
 /** A mouse or pen that has moved this far is dragging; a finger, as far as `SLACK`. */
@@ -411,7 +415,7 @@ function write(
     context.globalAlpha = 1;
     context.font = `400 12px ${paint.font}`;
     const whole = styled.nodes.get(lifted.node.id)?.whole ?? lifted.node.whole;
-    tip(context, whole, lifted.x, lifted.y, radiusOf(lifted.node.id) + 8, width, paint);
+    tip(context, whole, lifted.x, lifted.y, radiusOf(lifted.node.id) + 8, width, height, paint);
   }
 }
 
@@ -423,19 +427,26 @@ function tip(
   y: number,
   clear: number,
   across: number,
+  down: number,
   paint: Paint,
 ): void {
-  const most = Math.min(260, across - 16);
-  const lines: string[] = [''];
-  for (const glyph of name) {
-    const line = lines.at(-1) as string;
-    if (line && context.measureText(line + glyph).width > most) lines.push(glyph);
-    else lines[lines.length - 1] = line + glyph;
-  }
+  const wrapped = (most: number) => {
+    const lines: string[] = [''];
+    for (const glyph of name) {
+      const line = lines.at(-1) as string;
+      if (line && context.measureText(line + glyph).width > most) lines.push(glyph);
+      else lines[lines.length - 1] = line + glyph;
+    }
+    return lines;
+  };
+  let lines = wrapped(Math.min(260, across - 16));
+  // A very long name takes the drawing's whole width, that it may be read in full.
+  if (lines.length * 15 + 7 > down - 8) lines = wrapped(across - 16);
   const wide = Math.max(...lines.map((line) => context.measureText(line).width)) + 14;
   const high = lines.length * 15 + 7;
   const left = Math.max(4, Math.min(x - wide / 2, across - wide - 4));
-  const top = y - clear - high > 4 ? y - clear - high : y + clear;
+  const above = y - clear - high > 4 ? y - clear - high : y + clear;
+  const top = Math.max(4, Math.min(above, down - high - 4));
   context.fillStyle = paint.canvas;
   context.strokeStyle = paint.control;
   context.lineWidth = 1;
@@ -742,7 +753,7 @@ export function draw(
   const fingers = new Map<number, { x: number; y: number }>();
   let pressing = 0;
   let from = { x: 0, y: 0 };
-  /** What is drawn at a place in the window, for a long press. A loop's line is not found. */
+  /** What is drawn at a place in the window, for a long press or a drag. */
   const under = (x: number, y: number): Picked | undefined => {
     const box = container.getBoundingClientRect();
     const point = { x: x - box.left, y: y - box.top };
@@ -757,15 +768,19 @@ export function draw(
       const reach = renderer.scaleSize(renderer.getNodeDisplayData(id)?.size) + 6;
       if (at && Math.hypot(at.x - point.x, at.y - point.y) <= reach) return { kind: 'node', id };
     }
-    for (const { id, source, target } of drawn.edges) {
-      if (renderer.getEdgeDisplayData(id)?.visibility === 'hidden' || source === target) continue;
-      const [a, b] = [place(source), place(target)];
-      if (!a || !b) continue;
-      const [dx, dy] = [b.x - a.x, b.y - a.y];
-      const along = ((point.x - a.x) * dx + (point.y - a.y) * dy) / (dx * dx + dy * dy || 1);
-      const share = Math.max(0, Math.min(1, along));
-      const off = Math.hypot(a.x + share * dx - point.x, a.y + share * dy - point.y);
-      if (off <= 10) return { kind: 'edge', id };
+    // A line is found as a press finds it, by what was painted: its bend and its loop too. A finger
+    // is not exact, so the places around it are asked, the nearest first.
+    const { getHitAtPosition } = renderer as unknown as {
+      getHitAtPosition: (at: Position) => { kind: string; key: string } | null;
+    };
+    for (const reach of REACH) {
+      for (let turn = 0; turn < (reach ? 8 : 1); turn++) {
+        const hit = getHitAtPosition.call(renderer, {
+          x: point.x + reach * Math.cos((turn * Math.PI) / 4),
+          y: point.y + reach * Math.sin((turn * Math.PI) / 4),
+        });
+        if (hit?.kind === 'edge') return { kind: 'edge', id: hit.key };
+      }
     }
     return undefined;
   };
@@ -868,6 +883,10 @@ export function draw(
   };
 
   /** The node that a pointer holds. */
+  /** What came to move the nodes while one was held: done when it is let go. */
+  const deferred: (() => void)[] = [];
+  /** Puts a glide at its end at once. */
+  let finishGlide: (() => void) | undefined;
   let held_:
     | {
         id: string;
@@ -892,6 +911,7 @@ export function draw(
     else put(drag.id);
     // Where it was let go may be out of the box, which "fit" is then for.
     renderer.scheduleRender();
+    for (const waited of deferred.splice(0)) waited();
   };
   const onEscape = (event: KeyboardEvent) => {
     if (event.key !== 'Escape' || !held_?.dragged) return;
@@ -900,6 +920,7 @@ export function draw(
     drop(true);
   };
   const grab = (event: PointerEvent) => {
+    finishGlide?.();
     // A second finger ends a drag; the two then scroll.
     if (held_) return drop();
     longPressed = false;
@@ -1022,8 +1043,11 @@ export function draw(
     // view it had is spread first, as that view is of what was spread.
     const own = Math.abs(x - 0.5) > 1e-6 || Math.abs(y - 0.5) > 1e-6 || Math.abs(ratio - 1) > 1e-6;
     if (!resized && own && (box || !camera)) return keepChosen();
+    if (held_) {
+      deferred.push(() => frame(insets, made, resized));
+      return;
+    }
     const { clientWidth: width, clientHeight: height } = container;
-    drop();
     settled ??= places();
     // Circles larger than the standard need as much more room at each edge as they are larger.
     const larger = drawing.nodes().reduce((most, id) => Math.max(most, shareOf(id)), 1);
@@ -1078,6 +1102,7 @@ export function draw(
     const from = places();
     const before = box;
     const done = () => {
+      finishGlide = undefined;
       // A view that was fitted by hand is not the first one, and is fitted again in its turn.
       if (resized && own) renderer.getCamera().animate(fitted(), { duration: GLIDE });
       keepChosen();
@@ -1092,6 +1117,11 @@ export function draw(
       step(from, goal, [before, next], share * (2 - share));
       if (share < 1) gliding = requestAnimationFrame(glide);
       else done();
+    };
+    finishGlide = () => {
+      cancelAnimationFrame(gliding);
+      step(from, goal, [before, next], 1);
+      done();
     };
     glide();
   };
@@ -1117,6 +1147,7 @@ export function draw(
     cancelAnimationFrame(gliding);
     clearTimeout(resting);
     container.removeEventListener('wheel', zoom);
+    deferred.length = 0;
     drop();
     container.removeEventListener('pointerdown', grab, true);
     container.removeEventListener('pointermove', drag);
@@ -1144,7 +1175,6 @@ export function draw(
     },
     style: (next) => {
       const sized = drawing.nodes().some((id) => (next.nodes.get(id)?.size ?? 1) !== shareOf(id));
-      drop();
       styled = next;
       for (const edge of drawn.edges) {
         const label = next.edges.get(edge.id)?.text ?? edge.caption;
@@ -1159,7 +1189,7 @@ export function draw(
       const { x, y, ratio } = renderer.getCamera().getState();
       const first = Math.hypot(x - 0.5, y - 0.5, ratio - 1) < 1e-6;
       const refit = sized && still && (first || fits) ? framed : undefined;
-      if (sized && still && !refit) {
+      const part = () => {
         const at = places();
         const goal = parted(at, placed);
         if (goal !== at) {
@@ -1172,11 +1202,16 @@ export function draw(
             base?.set(id, to);
             settled?.set(id, to);
           }
+          renderer.refresh();
         }
-      }
+      };
       paintOn(drawing, inks, drawn, now, stress, styled);
       renderer.refresh();
+      if (!sized || !still) return;
+      // A held node stays under the pointer: the others give it room once it is let go.
       if (refit) frame(refit.insets, refit.made, true);
+      else if (held_) deferred.push(part);
+      else part();
     },
     zoom: (by) => cameraNow().setState({ ratio: cameraNow().getState().ratio * by }),
     fit: () => cameraNow().setState(fitted()),
@@ -1220,18 +1255,34 @@ export function draw(
     still: () => {
       still = true;
     },
+    unsettle: () => {
+      deferred.length = 0;
+      drop();
+      cancelAnimationFrame(gliding);
+      finishGlide = undefined;
+      still = false;
+      base = settled = framed = box = undefined;
+      renderer.setCustomBBox(null);
+      renderer.setSetting('stagePadding', 60);
+      renderer.refresh();
+    },
     nudge: (id, right, down) => {
-      const data = renderer.getNodeDisplayData(id);
-      if (!still || !data) return;
+      if (!still || !renderer.getNodeDisplayData(id)) return false;
+      // A glide would write its own places over the move.
+      finishGlide?.();
+      const data = renderer.getNodeDisplayData(id) as Position;
       hold();
       const { x, y } = renderer.framedGraphToViewport(data);
       moveTo(id, { x: x + right, y: y + down });
       put(id);
       renderer.scheduleRender();
       keepChosen();
+      return true;
     },
     reset: () => {
+      deferred.length = 0;
       drop();
+      finishGlide = undefined;
       cancelAnimationFrame(gliding);
       placed.clear();
       if (base) {

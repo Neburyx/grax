@@ -61,6 +61,8 @@ function end(one: Drawer, state: State): void {
 
 function begin(one: Drawer): void {
   without(waiting, one);
+  // Drawn by hand while the run that stopped it goes on: its end must not draw it again.
+  without(halted, one);
   live.push(one);
   one.state = 'live';
   one.changed('live');

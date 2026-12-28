@@ -2,7 +2,7 @@
 import { inkOn } from '@grax/graph-view';
 import { type KeyboardEvent, useId, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
-import { bounded, pieces } from '../format/text.ts';
+import { shorten } from '../shorten.ts';
 import {
   choose,
   type Kind,
@@ -10,6 +10,7 @@ import {
   type Style,
   styles,
   subscribeStyles,
+  unkept,
 } from '../state/label-colours.ts';
 
 /** The colours to be chosen from: each is told from both canvases, with black or white on it. */
@@ -41,13 +42,15 @@ const NAME = 40;
 export const MOST_PROPERTIES = 200;
 const EDGE = 8;
 
-/** Text of the database as it is shown: cut, and what cannot be seen as its escape. */
-const shown = (text: string) => {
-  const { shown, more } = bounded(text, NAME);
-  return `${pieces(shown)
-    .map((piece) => piece.text)
-    .join('')}${more > 0 ? '…' : ''}`;
+/** Why a choice holds until the reload alone. */
+const NOT_KEPT = {
+  long: 'Not remembered: the name is too long',
+  full: 'Not remembered: the store is full',
+  refused: 'Not remembered: the browser refused to store it',
 };
+
+/** Text of the database as it is shown: cut in its middle, unseen characters as escapes. */
+const shown = (text: string) => shorten(text, NAME);
 
 /** Fills an element with a chosen colour, set by script: the content policy refuses markup's. */
 export const tinted =
@@ -256,11 +259,13 @@ export function StylePanel({ kind, name, properties, anchor, onClose }: Props) {
     title,
   }));
   const usual = node ? 3 : 1;
+  const why = unkept(kind, name);
 
   return createPortal(
     <div
       ref={panel}
       className="style-panel"
+      data-graph-over=""
       role="dialog"
       aria-label={`Style ${shown(name)}`}
       tabIndex={-1}
@@ -313,6 +318,10 @@ export function StylePanel({ kind, name, properties, anchor, onClose }: Props) {
       <button type="button" onClick={() => set(undefined)}>
         Back to standard
       </button>
+      {/* There before what it says, so that a change is read out. */}
+      <p role="status" className="style-unkept">
+        {why && NOT_KEPT[why]}
+      </p>
     </div>,
     document.body,
   );

@@ -2,15 +2,8 @@
  * `ArrowUp` on the editor's first line brings back the statement run before, `ArrowDown` on its last
  * comes forward again, as in a shell. It runs nothing and keeps nothing of its own.
  */
-import { isolateHistory } from '@codemirror/commands';
-import {
-  Annotation,
-  type EditorSelection,
-  type Extension,
-  Prec,
-  StateEffect,
-  StateField,
-} from '@codemirror/state';
+import { isolateHistory, undo } from '@codemirror/commands';
+import { Annotation, type Extension, Prec, StateEffect, StateField } from '@codemirror/state';
 import { EditorView, keymap } from '@codemirror/view';
 import { offering } from '@grax/language';
 import type { History } from './state/history.ts';
@@ -20,8 +13,6 @@ interface Walk {
   readonly list: readonly string[];
   /** Where in the list the editor's text is from. */
   readonly at: number;
-  /** What was being written, to be given back after the newest. */
-  readonly draft: { readonly text: string; readonly selection: EditorSelection };
   /** The newest result's number at the start: after another run the walk starts anew. */
   readonly newest: number | undefined;
 }
@@ -52,7 +43,13 @@ function atEdge(view: EditorView, end: boolean): boolean {
   return here.top < middle && here.bottom > middle;
 }
 
-/** One step back, or forward; whether the key is thereby used up. */
+/**
+ * One step back, or forward; whether the key is thereby used up.
+ *
+ * However far the walk goes, the undo history holds one step of it: each undoes the one before and
+ * is made from the writer's own text, so that no walk pushes that text out of the history, and one
+ * undo, also after the recalled text is edited, gives it back.
+ */
 function step(view: EditorView, history: () => History, back: boolean): boolean {
   const { state } = view;
   const { main } = state.selection;
@@ -63,40 +60,36 @@ function step(view: EditorView, history: () => History, back: boolean): boolean 
   if (walk && walk.newest !== newest) walk = null;
   if ((!back && !walk) || !atEdge(view, !back)) return false;
   if (!walk) {
-    const draft = { text: state.doc.toString(), selection: state.selection };
     const list = entries
       .map(({ statement }) => statement)
       .filter((statement, n, all) => statement !== all[n - 1]);
     // What was just run is in the editor already: the step is to the one before it.
-    if (list.at(-1) === draft.text) list.pop();
+    if (list.at(-1) === state.doc.toString()) list.pop();
     if (list.length === 0) return false;
-    walk = { list, at: list.length, draft, newest };
+    walk = { list, at: list.length, newest };
   }
   const at = walk.at + (back ? -1 : 1);
   // At the oldest nothing happens.
   if (at < 0) return true;
+  // Back to the writer's own text and cursor, by taking out the step before this one.
+  if (walk.at < walk.list.length) undo(view);
   const recalled = walk.list[at];
-  const text = recalled ?? walk.draft.text;
+  if (recalled === undefined) {
+    view.dispatch({ effects: EditorView.announce.of('Your own text again.') });
+    return true;
+  }
   view.dispatch({
-    changes: { from: 0, to: state.doc.length, insert: text },
+    changes: { from: 0, to: view.state.doc.length, insert: recalled },
     effects: [
-      walkTo.of(recalled === undefined ? null : { ...walk, at }),
-      EditorView.announce.of(
-        recalled === undefined
-          ? 'Your own text again.'
-          : `Statement ${at + 1} of ${walk.list.length} run on this page.`,
-      ),
+      walkTo.of({ ...walk, at }),
+      EditorView.announce.of(`Statement ${at + 1} of ${walk.list.length} run on this page.`),
     ],
     // A step of its own for undo.
     annotations: [stepped.of(true), isolateHistory.of('full')],
-    scrollIntoView: true,
   });
   // Where the same key goes on at once: after a step back on the first line, else at the end.
   view.dispatch({
-    selection:
-      recalled === undefined
-        ? walk.draft.selection
-        : { anchor: back ? view.state.doc.line(1).to : view.state.doc.length },
+    selection: { anchor: back ? view.state.doc.line(1).to : view.state.doc.length },
     scrollIntoView: true,
   });
   return true;

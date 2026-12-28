@@ -26,10 +26,11 @@ export interface Fresh {
 }
 
 /**
- * Whether something was read. It must settle within a bounded time, by a deadline of its own: until it
- * does, its registration is not read again, by itself or by hand.
+ * Whether something was read; where what is shown is older than the end of the read, the wall time
+ * of the oldest of it. It must settle within a bounded time, by a deadline of its own: until it does,
+ * its registration is not read again, by itself or by hand.
  */
-export type ReadOnce = () => Promise<boolean>;
+export type ReadOnce = () => Promise<boolean | number>;
 
 interface Registration {
   readonly read: ReadOnce;
@@ -43,6 +44,8 @@ interface Registration {
   due: boolean;
   /** A read was asked for by hand during one that was already on its way. */
   again: boolean;
+  /** What it shows may have changed during a read: another is due once it is allowed. */
+  owed: boolean;
   stopped: boolean;
 }
 
@@ -98,14 +101,18 @@ export function createRefresh({ now, monotonic, visible, later }: Clock) {
     one.cancel?.();
     one.cancel = undefined;
     one.due = false;
+    one.owed = false;
     one.reading = true;
-    const ended = (read: boolean) => {
+    const ended = (read: boolean | number) => {
       one.reading = false;
       if (one.stopped) return;
-      if (read) one.readAt = now();
+      if (read !== false) one.readAt = read === true ? now() : read;
       if (one.again) {
         one.again = false;
         start(one);
+      } else if (one.owed) {
+        one.owed = false;
+        one.due = true;
       } else {
         one.cancel = later(() => {
           one.cancel = undefined;
@@ -113,10 +120,10 @@ export function createRefresh({ now, monotonic, visible, later }: Clock) {
           resume();
         }, one.everyMs);
       }
-      publish();
+      resume();
     };
     // Called from a promise, so that a read that throws is one that failed.
-    new Promise<boolean>((done) => done(one.read())).then(ended, () => ended(false));
+    new Promise<boolean | number>((done) => done(one.read())).then(ended, () => ended(false));
   }
 
   /** Starts the reads that are due, if reading is allowed now. */
@@ -149,6 +156,7 @@ export function createRefresh({ now, monotonic, visible, later }: Clock) {
         reading: false,
         due: true,
         again: false,
+        owed: false,
         stopped: false,
       };
       registrations.add(one);
@@ -164,6 +172,24 @@ export function createRefresh({ now, monotonic, visible, later }: Clock) {
         }
         publish();
       };
+    },
+
+    /**
+     * What this read shows has changed: it is made now if reading by itself is allowed, else once it
+     * is. Nothing where it is not registered.
+     */
+    due(read: ReadOnce): void {
+      for (const one of registrations) {
+        if (one.read !== read) continue;
+        if (one.reading) {
+          one.owed = true;
+          continue;
+        }
+        one.cancel?.();
+        one.cancel = undefined;
+        one.due = true;
+      }
+      resume();
     },
 
     /** Reads everything now, whether or not it would be read by itself. */

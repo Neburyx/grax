@@ -65,14 +65,15 @@ let read: string | null = null;
 const named = (name: unknown): name is string => typeof name === 'string' && name.length <= NAME;
 
 /** The members that are ours and sound; the others are left out. */
-function styleOf(value: unknown): Style {
+function styleOf(kind: Kind, value: unknown): Style {
   const { colour, step, text } = (value ?? {}) as Record<string, unknown>;
   return {
     ...(typeof colour === 'string' && /^#[0-9a-f]{6}$/i.test(colour) && { colour }),
     ...(Number.isInteger(step) && (step as number) >= 1 && (step as number) <= 5
       ? { step: step as number }
       : {}),
-    ...(named(text) && /^(id$|label$|p:)/.test(text) && { text }),
+    // A line can show a property alone.
+    ...(named(text) && (kind === 'label' ? /^(id$|label$|p:)/ : /^p:/).test(text) && { text }),
   };
 }
 
@@ -82,57 +83,97 @@ function parse(text: string | null): Styles {
   try {
     const value = JSON.parse(text) as Record<string, unknown> | null;
     if (value?.v !== VERSION) return NONE_CHOSEN;
-    const map = (entries: unknown) =>
+    const map = (kind: Kind, entries: unknown) =>
       new Map(
         (Array.isArray(entries) ? entries.slice(0, MOST) : []).flatMap((entry) => {
           const [name, style] = Array.isArray(entry) ? entry : [];
-          return named(name) ? [[name, styleOf(style)] as const] : [];
+          return named(name) ? [[name, styleOf(kind, style)] as const] : [];
         }),
       );
-    return { label: map(value.label), type: map(value.type) };
+    return { label: map('label', value.label), type: map('type', value.type) };
   } catch {
     return NONE_CHOSEN;
   }
 }
 
-/** What is chosen now; the same object until it changes, here or in another tab. */
-export function styles(): Styles {
+/** Why a choice is not stored: it then holds until the page is left. */
+export type Unkept = 'long' | 'full' | 'refused';
+type Held = { style: Style; why: Unkept };
+/** The choices that are not stored, which stand over those that are. */
+const held = { label: new Map<string, Held>(), type: new Map<string, Held>() };
+/** What is stored, with what is held over it. */
+let merged = NONE_CHOSEN;
+let stale = false;
+
+function reread(): void {
   let text: string | null;
   try {
     text = localStorage.getItem(STYLES_KEY);
   } catch {
-    return chosen;
+    return;
   }
   if (text !== read) {
     read = text;
     chosen = parse(text);
+    stale = true;
   }
-  return chosen;
+}
+
+/** What is chosen now; the same object until it changes, here or in another tab. */
+export function styles(): Styles {
+  reread();
+  if (stale) {
+    stale = false;
+    const over = (kind: Kind) =>
+      new Map([
+        ...chosen[kind],
+        ...[...held[kind]].map(([name, { style }]) => [name, style] as const),
+      ]);
+    merged = { label: over('label'), type: over('type') };
+  }
+  return merged;
+}
+
+/** Why the choice for this name is not stored, where it is not. */
+export const unkept = (kind: Kind, name: string): Unkept | undefined => held[kind].get(name)?.why;
+
+/** Stores `next`, or says why it could not. */
+function store(next: Styles): Unkept | undefined {
+  const text = JSON.stringify({ v: VERSION, label: [...next.label], type: [...next.type] });
+  if (text.length > LENGTH) return 'full';
+  try {
+    localStorage.setItem(STYLES_KEY, text);
+  } catch (error) {
+    return (error as { name?: unknown }).name === 'QuotaExceededError' ? 'full' : 'refused';
+  }
+  chosen = next;
+  read = text;
 }
 
 /** Takes `change` over what is chosen for this name; with none, goes back to the standard. */
 export function choose(kind: Kind, name: string, change: Style | undefined): void {
-  const all = styles();
-  const next = new Map(all[kind]);
-  const style = change && { ...next.get(name), ...change };
+  const style = change && { ...styles()[kind].get(name), ...change };
   // A choice of `undefined` takes that member away.
-  const kept = style && Object.entries(style).filter(([, value]) => value !== undefined);
+  const members = style && Object.entries(style).filter(([, value]) => value !== undefined);
+  const whole = members?.length ? (Object.fromEntries(members) as Style) : undefined;
+  const long = !named(name) || (whole?.text !== undefined && !named(whole.text));
+  const next = new Map(chosen[kind]);
   next.delete(name);
-  if (kept?.length && named(name)) next.set(name, Object.fromEntries(kept) as Style);
+  // What can be stored of it is: a text that is too long is left out.
+  const { text, ...rest } = whole ?? {};
+  const storable = long ? rest : (whole ?? {});
+  if (named(name) && Object.keys(storable).length > 0) next.set(name, storable);
   for (const oldest of next.keys()) {
     if (next.size <= MOST) break;
     next.delete(oldest);
   }
-  chosen = { ...all, [kind]: next };
-  const text = JSON.stringify({ v: VERSION, label: [...chosen.label], type: [...chosen.type] });
-  try {
-    if (text.length <= LENGTH) {
-      localStorage.setItem(STYLES_KEY, text);
-      read = text;
-    }
-  } catch {
-    // The choice then lasts until the page is left.
-  }
+  const refused = store({ ...chosen, [kind]: next });
+  const why = long ? 'long' : refused;
+  if (why && whole) held[kind].set(name, { style: whole, why });
+  // Where a going back could not be stored, the standard is held over what is.
+  else if (refused && chosen[kind].has(name)) held[kind].set(name, { style: {}, why: refused });
+  else held[kind].delete(name);
+  stale = true;
   tell();
 }
 
@@ -143,6 +184,9 @@ function tell(): void {
 /** Gives up every choice. `false` where the browser did not let what is stored be removed. */
 export function clearStyles(): boolean {
   chosen = NONE_CHOSEN;
+  held.label.clear();
+  held.type.clear();
+  stale = true;
   let done = true;
   try {
     localStorage.removeItem(STYLES_KEY);

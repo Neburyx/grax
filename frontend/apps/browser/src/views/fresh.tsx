@@ -11,11 +11,13 @@ export function useRead(read: ReadOnce, everyMs = EVERY_MS): void {
   useEffect(() => clock.register(read, everyMs), [read, everyMs]);
 }
 
+/** The time of day, hours to 23, whatever the system's habit. */
+export const timeOf = (at: number): string => new Date(at).toLocaleTimeString('en-GB');
+
 export function Fresh() {
   const { readAt, paused } = useSyncExternalStore(clock.subscribe, clock.get, clock.get);
   const stale = useSyncExternalStore(subscribeConsole, isStale, isStale);
-  // Hours to 23, whatever the system's habit.
-  const at = readAt === undefined ? undefined : new Date(readAt).toLocaleTimeString('en-GB');
+  const at = readAt === undefined ? undefined : timeOf(readAt);
   const since = at === undefined ? '' : ` at ${at}`;
   const said =
     paused === 'idle'

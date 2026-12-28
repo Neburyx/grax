@@ -8,6 +8,8 @@ export type Arrangement = {
   positions: Map<string, Position>;
   iterations: number;
   settled: boolean;
+  /** A new run stopped it: the drawing stays as the reader left it, until it is reset. */
+  interrupted?: boolean;
 };
 
 export type LayoutWorker = {
@@ -33,7 +35,7 @@ export function startLayout(
   /** What the settled drawing is to fill. */
   room?: Room,
 ): (() => void) | null {
-  if (arrangement.settled || drawing.order < 2) return null;
+  if (arrangement.settled || arrangement.interrupted || drawing.order < 2) return null;
   let worker: LayoutWorker;
   try {
     worker = create();

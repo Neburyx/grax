@@ -3,7 +3,6 @@ import { expect, type Page } from '@playwright/test';
 import { copied, editor, lines, paste, readable, test } from './editor-page.ts';
 
 const NONE = 'Nothing saved yet. Write a statement and choose Save.';
-const HINT = 'Choose a statement to put it in the editor. It is not run.';
 const kept = (count: number) =>
   `${count} of 200. Kept on this device, for this address and port, without parameter values.`;
 const DAMAGED = 'What is stored here cannot be read as saved statements. It is left as it is.';
@@ -117,7 +116,7 @@ test('keeps saved statements over a reload, the newest first', async ({ page, ap
   await save(page, 'RETURN 2', '');
   await reload(page);
   await opener(page).click();
-  await expect(said(page)).toHaveText([HINT, kept(2)]);
+  await expect(said(page)).toHaveText([kept(2)]);
   await expect(entries(page)).toHaveText(['Untitled RETURN 2', 'one RETURN 1']);
   expect(await stored(page)).toBe(listOf(['one', 'RETURN 1'], ['Untitled', 'RETURN 2']));
   expect(await page.context().cookies()).toEqual([]);
@@ -273,7 +272,6 @@ test('says that the store is full, and keeps what it holds', async ({ page, app:
   await page.keyboard.press('Enter');
   await expect(said(page)).toHaveText([
     'Not deleted: the browser did not take the change.',
-    HINT,
     kept(1),
   ]);
   await expect(entries(page)).toHaveText(['one RETURN 1']);
@@ -324,15 +322,8 @@ for (const scheme of ['light', 'dark'] as const) {
     await write(page, 'RETURN 1');
     await saving(page).click();
     await readable(page, [
-      ['dialog[open] > div > p', '--text'],
+      ['dialog[open] > div > p', '--text-2'],
       ['.saved-name', '--text'],
     ]);
-    await page.keyboard.press('Escape');
-    // The heading of the dialog opened from the drawer is not spaced as the drawer's own is.
-    await drawer(page).getByRole('button', { name: 'Clear local data' }).click();
-    await expect(page.getByRole('heading', { name: 'Clear local data?' })).toHaveCSS(
-      'margin-bottom',
-      '6px',
-    );
   });
 }

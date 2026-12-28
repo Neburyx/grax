@@ -24,7 +24,8 @@ const column = (page: Page, at: number) =>
     .locator(`.figure:nth-child(${at})`)
     .evaluateAll((all) => ({
       ends: [...new Set(all.map((one) => Math.round(one.getBoundingClientRect().right)))],
-      over: all.filter((one) => one.scrollWidth > one.clientWidth).length,
+      // By more than the pixel that rounding of a fraction gives.
+      over: all.filter((one) => one.scrollWidth > one.clientWidth + 1).length,
     }));
 async function run(page: Page, statement: string) {
   await editor(page).click();
@@ -47,7 +48,10 @@ async function named(page: Page) {
   return (JSON.parse(lines.join('')).segments as Node[]).flatMap(walk);
 }
 
-test('a plan is drawn as a tree of its steps, with figures once it has run', async ({ page }) => {
+test('a plan is drawn as a tree of its steps, with figures once it has run', async ({
+  page,
+  app: _,
+}) => {
   const statement = create();
   await run(page, `EXPLAIN ${statement}`);
   await expect(newest(page).getByRole('tab', { name: 'Plan' })).toHaveAttribute(
@@ -139,4 +143,16 @@ test('a long plan with long figures scrolls in its box, by keys too, and not the
   await expect
     .poll(() => box.evaluate((element) => Math.ceil(element.scrollTop)))
     .toBeGreaterThanOrEqual(end);
+});
+
+test('a step’s name with a line break or a control in it is said with its escapes', async ({
+  page,
+  app: { between },
+}) => {
+  const step = `{"id":0,"name":"A\\nB\\u0001","args":[{"name":"k","value":"${'long '.repeat(300)}"}],"children":[]}`;
+  between.alter('"segments":[', `"segments":[${step},`);
+  await run(page, `EXPLAIN ${create()}`);
+  const all = plan(page).getByRole('button', { name: 'All arguments of A\\u000AB\\u0001' });
+  await expect(all).toHaveAttribute('aria-expanded', 'false');
+  expect(await all.getAttribute('aria-label')).toBe('All arguments of A\\u000AB\\u0001');
 });

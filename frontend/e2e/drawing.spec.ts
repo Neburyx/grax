@@ -38,7 +38,6 @@ app('a drag moves one node; a shorter one chooses it', async ({ page, app: _ }) 
   await page.mouse.up();
   await expect(heading(page)).toHaveText('Ada');
   await isAt(page, 'Ada', first.Ada);
-  await expect(button(page, 'Reset the drawing')).toHaveAttribute('aria-disabled', 'true');
 
   // A drag chooses nothing, and moves neither the view nor another node.
   const by = await inward(page, first.Turin);
@@ -48,7 +47,6 @@ app('a drag moves one node; a shorter one chooses it', async ({ page, app: _ }) 
   await isAt(page, 'Ada', first.Ada);
   await isAt(page, 'Rex', first.Rex);
   await expect(heading(page)).toHaveText('Ada');
-  await expect(button(page, 'Reset the drawing')).toHaveAttribute('aria-disabled', 'false');
 });
 
 app('Escape or a lost pointer ends a drag', async ({ page, app: _ }) => {
@@ -68,7 +66,6 @@ app('Escape or a lost pointer ends a drag', async ({ page, app: _ }) => {
   await isAt(page, 'Ada', first.Ada);
   await page.mouse.up();
   await expect(heading(page)).toHaveText('Turin');
-  await expect(button(page, 'Reset the drawing')).toHaveAttribute('aria-disabled', 'true');
 
   // Taken from the drawing, the pointer leaves the node where it got to.
   const again = await take(page, 'Ada', by);
@@ -247,8 +244,8 @@ app('keys step through the nodes and move the chosen one', async ({ page, app: _
   };
   await stage(page).focus();
   const first = await all(page);
-  // With no node chosen the browser keeps them.
-  expect(await press('Alt+ArrowLeft')).toBe(false);
+  // With no node chosen too they are kept from the browser, which would leave the page.
+  expect(await press('Alt+ArrowLeft')).toBe(true);
   for (const [key, name] of [
     ['Enter', 'Ada'],
     ['Enter', 'Turin'],

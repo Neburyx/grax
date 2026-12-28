@@ -316,9 +316,11 @@ app('keys work on the focused drawing alone', async ({ page, browser, app: _ }) 
   }
 
   // With a modifier they are the browser's, as are keys that mean nothing here.
-  for (const key of ['Control+-', 'Meta+0', 'Alt+ArrowLeft', 'a']) {
+  for (const key of ['Control+-', 'Meta+0', 'a']) {
     expect(await press(key), key).toBe(false);
   }
+  // But for this one, by which the browser would leave the page.
+  expect(await press('Alt+ArrowLeft')).toBe(true);
   // Away from the drawing nothing is taken.
   await page.getByRole('button', { name: 'Run', exact: true }).focus();
   for (const key of ['+', 'ArrowDown']) expect(await press(key), key).toBe(false);

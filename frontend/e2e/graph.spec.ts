@@ -234,10 +234,10 @@ app('one node is at the centre in its label colour', async ({ page, browser, app
   );
   const shot = await screenshot(browser, page);
   const centre = { x: shot.width / 2, y: shot.height / 2 };
-  // Above the middle, where the name is written.
-  expect(is(shot, { ...centre, y: centre.y - 20 }, await token(page, '--graph-n1')), 'node').toBe(
-    true,
-  );
+  const [node] = patches(shot, await token(page, '--graph-n1'));
+  if (!node) throw new Error('the node is not drawn');
+  // Of the room that the controls over the drawing leave, so a little off the box's own middle.
+  expect(Math.hypot(node.x - centre.x, node.y - centre.y)).toBeLessThan(40);
   expect(is(shot, { x: 5, y: 5 }, await token(page, '--graph-canvas'), 3), 'canvas').toBe(true);
 });
 

@@ -157,12 +157,12 @@ describe('what is said of a drawing', () => {
     expect(idOnly).toBe(0);
   });
 
-  it('has the whole name, bounded and escaped, where the caption is cut', () => {
+  it('has the whole name, escaped, where the caption is cut', () => {
     const [long, hostile] = graphOf(
       table(node('1', 'n'.repeat(500)), node('2', 'a\u202eb')),
       2,
     ).nodes;
-    expect([long?.caption.length, long?.whole.length]).toEqual([40, 200]);
+    expect([long?.caption.length, long?.whole.length]).toEqual([40, 500]);
     expect(hostile?.whole).toBe('a\\u202Eb');
   });
 

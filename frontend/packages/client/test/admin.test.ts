@@ -26,7 +26,7 @@ const LIST =
 const JOB =
   '{"format_version":3,"job_id":0,"kind":"create","index_id":0,"generation":0,"label":"Person","property":"name","state":"online","progress":"3"}';
 const HEALTH =
-  '{"format_version":3,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":3,"entries":[]},"storage_engine":"rocksdb","schema_version":5,"build_version":"0.1.0","storage_health":{"state":"unknown"},"memory_pressure":"unknown","readiness":"not_ready","reasons":["storage_unknown","memory_pressure"],"generation":1}';
+  '{"format_version":3,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":3,"entries":[]},"storage_engine":"rocksdb","schema_version":5,"build_version":"0.1.0","storage_health":{"state":"unknown"},"memory_pressure":"unknown","readiness":"not_ready","reasons":["storage_unknown","memory_pressure"],"generation":1,"holds":[]}';
 const DDL =
   '{"format_version":3,"handle":null,"effective_deadline":null,"body":{"kind":"ddl","job_id":7,"index_id":0,"generation":0,"state":"building"}}';
 const COMMITTED =
@@ -50,7 +50,7 @@ const CODES: [ErrorCode, string, 'refused' | 'unknown' | 'version-mismatch'][] =
   ['WRITE_TOO_LARGE', 'The write exceeds the configured transaction limits.', 'refused'],
   ['ARITHMETIC_OVERFLOW', 'Checked arithmetic overflowed.', 'refused'],
   ['CAPACITY_ERROR', 'A persistent identifier or counter reached capacity.', 'unknown'],
-  ['CANCELLED', 'The operation was cancelled before commit.', 'refused'],
+  ['CANCELLED', 'The operation was cancelled before it took effect.', 'refused'],
   ['DEADLINE_EXCEEDED', 'The operation deadline expired before commit.', 'refused'],
   ['BUSY', 'The database is busy; try again later.', 'unknown'],
   ['DATABASE_BUSY', 'The database is already open by another owner.', 'unknown'],
@@ -84,6 +84,11 @@ const CODES: [ErrorCode, string, 'refused' | 'unknown' | 'version-mismatch'][] =
     'refused',
   ],
   ['NOT_PERMITTED', 'This request is not permitted.', 'refused'],
+  [
+    'OUTCOME_UNKNOWN',
+    'The outcome of the change is unknown. Check before repeating it.',
+    'unknown',
+  ],
 ];
 
 /** An error document; `message` must be the code's own for it to be read. */

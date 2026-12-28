@@ -30,7 +30,7 @@ button.run {
   font-weight: 600;
 }
 
-button.run:hover {
+button.run:not([aria-disabled="true"]):hover {
   background: var(--accent-hover);
 }
 

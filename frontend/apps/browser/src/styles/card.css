@@ -54,6 +54,22 @@
   text-overflow: ellipsis;
 }
 
+.card .head .whole {
+  position: absolute;
+  inset: 0 -4px;
+  width: calc(100% + 8px);
+  height: auto;
+  border: 0;
+  background: transparent;
+}
+
+/* Drawn inwards: outside, the box above and below would cover it. */
+.card pre .statement:focus-visible,
+.card .head .whole:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
 /* The whole of it: it scrolls; what says that it goes on stays in sight under it. */
 .card .head pre.open {
   display: block;
@@ -71,15 +87,6 @@
   line-height: 1.6;
 }
 
-.card .head .whole {
-  position: absolute;
-  inset: 0 -4px;
-  width: calc(100% + 8px);
-  height: auto;
-  border: 0;
-  background: transparent;
-}
-
 .card .head pre.open .whole {
   position: static;
   width: auto;
@@ -87,13 +94,6 @@
   color: var(--accent-text);
   font: 12px / 24px var(--font);
   text-decoration: underline;
-}
-
-/* Drawn inwards: outside, the box above and below would cover it. */
-.card pre .statement:focus-visible,
-.card .head .whole:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: -2px;
 }
 
 /* The status: the end mark on the status line, and what it says under that line. */
@@ -267,6 +267,10 @@
   margin: 0;
 }
 
+.card p {
+  margin: 2px 0 0;
+}
+
 .card .box p {
   max-width: 78ch;
   margin: 0;
@@ -326,8 +330,4 @@
 .card:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
-}
-
-.card p {
-  margin: 2px 0 0;
 }

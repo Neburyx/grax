@@ -327,9 +327,7 @@ describe('the drawer', () => {
   }
 
   const NONE = 'Nothing listed. Statements you run from now on are listed here.';
-  const HINT = 'Choose a statement to put it in the editor. It is not run.';
-  const KEPT =
-    'Kept until this page is reloaded or closed. Parameter values and results are not kept.';
+  const KEPT = 'Kept until this page is reloaded or closed. Parameter values are not kept.';
   const DROPPED =
     'The oldest statements have been removed: history holds at most 200 statements and 1 MiB of text.';
   const UNLISTED = 'A statement larger than 1 MiB was not listed.';
@@ -353,7 +351,7 @@ describe('the drawer', () => {
     send('B');
     end(1, 'Failed');
     const { markup, text } = await draw();
-    expect(text).toBe(`${HINT}Running 14:32 BFailed 00:05 A${KEPT}`);
+    expect(text).toBe(`Running 14:32 BFailed 00:05 A${KEPT}`);
     expect(markup).toContain('<ul aria-label="Statements run on this page">');
     expect(markup).toContain(`dateTime="${new Date(2026, 0, 2, 14, 32).toISOString()}"`);
   });

@@ -152,7 +152,7 @@ test('a step’s name with a line break or a control in it is said with its esca
   const step = `{"id":0,"name":"A\\nB\\u0001","args":[{"name":"k","value":"${'long '.repeat(300)}"}],"children":[]}`;
   between.alter('"segments":[', `"segments":[${step},`);
   await run(page, `EXPLAIN ${create()}`);
-  const all = plan(page).getByRole('button', { name: 'All arguments of A\\u000AB\\u0001' });
+  const all = plan(page).getByRole('button', { name: 'Show all arguments of A\\u000AB\\u0001' });
   await expect(all).toHaveAttribute('aria-expanded', 'false');
-  expect(await all.getAttribute('aria-label')).toBe('All arguments of A\\u000AB\\u0001');
+  expect(await all.getAttribute('aria-label')).toBe('Show all arguments of A\\u000AB\\u0001');
 });

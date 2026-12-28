@@ -17,11 +17,12 @@ test('the application loads under the policy and names itself', async ({ page })
     const answer = await open(page, server.origin, load.errors);
     expect(answer?.headers()['content-security-policy']).toBe(POLICY);
     await expect(page).toHaveTitle(PRODUCT);
-    await expect(page.getByRole('navigation', { name: 'Main' })).toContainText(PRODUCT);
+    const main = page.getByRole('navigation', { name: 'Main' });
+    await expect(main.getByRole('img', { name: PRODUCT })).toBeVisible();
     await expect(page.getByRole('heading', { name: 'No results yet' })).toBeVisible();
     // The rail's, the editor's Run and the statements to start from; no dialog until asked for.
     const rail = page.getByRole('navigation').getByRole('button');
-    await expect(rail).toHaveText(['Schema', 'History', 'Saved', /^(Dark|Light)$/]);
+    await expect(rail).toHaveText(['Schema', 'Saved', 'History', 'Admin', /^(Dark|Light)$/]);
     const editor = page.getByRole('region', { name: 'Editor' });
     await expect(editor.getByRole('button', { name: 'Run', exact: true })).toHaveCount(1);
     await expect(page.getByRole('region', { name: 'Results' }).getByRole('button')).toHaveText([

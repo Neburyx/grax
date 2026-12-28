@@ -19,7 +19,7 @@ test('each kind of token has its class and its colour, and there are no comments
 }) => {
   await editor(page).click();
   await paste(page, `${STATEMENT}\n'\u202e'`);
-  const pieces = (kind: string) => page.locator(`.tok-${kind}`);
+  const pieces = (kind: string) => page.locator(`.cm-content .tok-${kind}`);
   const words = ['match', 'WHERE', 'AND', 'TRUE', 'RETURN', 'LIMIT'];
   await expect(pieces('keyword')).toHaveText(words);
   await expect(pieces('string')).toHaveText(["'Ada'", '"not"', "'\\u202E'"]);
@@ -28,7 +28,7 @@ test('each kind of token has its class and its colour, and there are no comments
   for (const colorScheme of ['light', 'dark'] as const) {
     await page.emulateMedia({ colorScheme });
     await readable(page, [
-      ...KINDS.map((kind): [string, string] => [`.tok-${kind}`, `--tok-${kind}`]),
+      ...KINDS.map((kind): [string, string] => [`.cm-content .tok-${kind}`, `--tok-${kind}`]),
       ['.cm-specialChar', '--tok-mark'],
     ]);
   }
@@ -156,7 +156,8 @@ test('a string that reads from the right is drawn and moved through by itself', 
 test('a string that began above the view is still a string', async ({ page, app: _ }) => {
   await editor(page).click();
   await paste(page, `'${'\nMATCH 1'.repeat(200)}`);
-  const keywords = page.locator('.tok-keyword');
+  // The editor's own: the empty page colours the statements it offers.
+  const keywords = page.locator('.cm-content .tok-keyword');
   await expect(page.locator('.tok-string').first()).toBeVisible();
   await expect(keywords).toHaveCount(0);
   await page.keyboard.press('ControlOrMeta+Home');
@@ -174,14 +175,14 @@ test('above 100,000 characters nothing is coloured, and the page says so', async
   app: _,
 }) => {
   const notice = page.locator('#long');
-  const coloured = page.locator('.tok-keyword').first();
+  const coloured = page.locator('.cm-content .tok-keyword').first();
   const at = `${'RETURN 1\n'.repeat(11_111)}x`;
   expect(at).toHaveLength(100_000);
   const off = async () => {
     await expect(notice).toHaveText(
       'Highlighting and completion are off above 100,000 characters.',
     );
-    await readable(page, [['#long', '--text-2']]);
+    await readable(page, [['#long', '--text']]);
     await expect(coloured).toHaveCount(0);
   };
   const on = async () => {

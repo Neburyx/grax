@@ -4,8 +4,8 @@ import { drawn, HEIGHT, page } from '../src/format/window.ts';
 
 describe('the lines of a list that are drawn', () => {
   it.each([
-    ['at the top', 0, 10_002, [0, 22]],
-    ['in the middle', 500 * HEIGHT, 10_002, [488, 522]],
+    ['at the top', 0, 10_002, [0, 27]],
+    ['in the middle', 500 * HEIGHT, 10_002, [488, 527]],
     ['at the end', 10_002 * HEIGHT - 300, 10_002, [9980, 10_002]],
     ['of a short list', 0, 3, [0, 3]],
     ['of a list shorter than where it was scrolled to', 900 * HEIGHT, 3, [0, 3]],

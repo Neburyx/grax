@@ -77,6 +77,7 @@ export function GraphMenu({ label, at, items, onClose }: Props) {
     <div
       ref={menu}
       className="graph-menu"
+      data-graph-over=""
       role="menu"
       tabIndex={-1}
       aria-label={label}

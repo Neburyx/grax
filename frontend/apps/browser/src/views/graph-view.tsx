@@ -1,4 +1,5 @@
 /** A result as a drawing. The drawing library and the layout are asked for when one is shown. */
+
 import {
   type Arrangement,
   buildGraph,
@@ -32,6 +33,7 @@ import {
 import { cellJson, type Table } from '../format/json.ts';
 import { bounded, pieces } from '../format/text.ts';
 import { cellText } from '../format/value.ts';
+import { middle } from '../shorten.ts';
 import { type Kind, labelSlot, type Styles, styles } from '../state/label-colours.ts';
 import { subscribe } from '../state/theme.ts';
 import { type Chosen, GraphDetails } from './graph-details.tsx';
@@ -45,7 +47,7 @@ import '../styles/graph.css';
 
 /** A caption on the canvas is no longer than this, and a name shown on hover than that. */
 const CAPTION = 40;
-const WHOLE_NAME = 200;
+const WHOLE_NAME = 1_000;
 
 export const NO_WEBGL =
   'The drawing is not available: this browser gives the page no WebGL 2. The Table view holds the same information.';
@@ -79,18 +81,29 @@ const LEAVE = 'Leave the full window';
 /** Makes all of the page but `element` and what holds it inert, and returns what undoes that. */
 function alone(element: Element): () => void {
   const made: Element[] = [];
+  const watched: MutationObserver[] = [];
   for (
     let each = element;
     each !== document.body && each.parentElement;
     each = each.parentElement
   ) {
-    for (const other of each.parentElement.children) {
-      if (other === each || other.hasAttribute('inert')) continue;
+    const open = each;
+    const shut = (other: Node) => {
+      if (!(other instanceof Element) || other === open || other.hasAttribute('inert')) return;
+      // A menu or a panel of the drawing's own lies over it.
+      if (other.hasAttribute('data-graph-over')) return;
       other.setAttribute('inert', '');
       made.push(other);
-    }
+    };
+    for (const other of each.parentElement.children) shut(other);
+    const later = new MutationObserver((changes) => {
+      for (const { addedNodes } of changes) for (const other of addedNodes) shut(other);
+    });
+    later.observe(each.parentElement, { childList: true });
+    watched.push(later);
   }
   return () => {
+    for (const each of watched) each.disconnect();
     for (const other of made) other.removeAttribute('inert');
   };
 }
@@ -127,6 +140,9 @@ export function drawnText(text: string, most = CAPTION): string {
   if (head.more === 0 && escaped.length <= most) return escaped;
   return `${bounded(escaped, most - 1).shown}…`;
 }
+
+/** A name as it is shown on hover: whole, and a very long one as its start and its end. */
+const hovered = (text: string) => drawnText(middle(text, WHOLE_NAME), 6 * WHOLE_NAME);
 
 /** A node's name, else its id; a relationship's type. */
 export const caption: Caption = (entity) => {
@@ -177,8 +193,7 @@ function captioned(graph: Graph): Marked {
     const mark = node.entity?.type === 'node' ? marks.get(node.entity.labels[0]) : undefined;
     const each = escaped(node);
     const name = node.entity?.type === 'node' ? node.entity.props.get('name') : undefined;
-    const whole =
-      typeof name === 'string' && name.trim() !== '' ? drawnText(name, WHOLE_NAME) : each.caption;
+    const whole = typeof name === 'string' && name.trim() !== '' ? hovered(name) : each.caption;
     return { ...each, sign: mark?.sign ?? '', slot: mark?.slot ?? 0, whole };
   };
   return { ...drawn, nodes: drawn.nodes.map(marked), edges: drawn.edges.map(escaped) };
@@ -236,7 +251,7 @@ export function styledBy({ nodes, edges }: Marked, { label, type }: Styles): Sty
         ...(step && { size: SIZES[step - 1] as number }),
         ...(text && {
           text: drawnText(stands),
-          whole: drawnText(stands, WHOLE_NAME),
+          whole: hovered(stands),
           quiet: said === undefined,
         }),
       },
@@ -247,7 +262,8 @@ export function styledBy({ nodes, edges }: Marked, { label, type }: Styles): Sty
     const style = entity?.type === 'edge' ? type.get(entity.relationshipType) : undefined;
     if (!style || entity?.type !== 'edge') continue;
     const { colour, step, text } = style;
-    const said = text ? property(entity.props, text.slice(2)) : undefined;
+    // A line shows its type or a property: what else is stored stands for neither.
+    const said = text?.startsWith('p:') ? property(entity.props, text.slice(2)) : undefined;
     edge.push([
       id,
       {
@@ -510,14 +526,21 @@ export function GraphView({ id, table, count, head }: Props) {
       filling.delete(back);
       restore();
       section.parentElement?.style.removeProperty('min-height');
-      const at = document.activeElement;
-      if (at === document.body || section.contains(at)) {
-        filler.current?.focus({ preventScroll: true });
-      }
+      const held = () => {
+        const at = document.activeElement;
+        return at === document.body || section.contains(at);
+      };
+      if (!held()) return;
+      // After React, which puts the focus back where it was before this.
+      queueMicrotask(() => held() && filler.current?.focus({ preventScroll: true }));
     };
   }, [fills]);
   /** Whether the reader has put any node somewhere. */
   const [moved, setMoved] = useState(() => !!placedOf.get(table)?.size);
+  /** Whether a new run stopped the arranging, which a reset takes up anew. */
+  const [interrupted, setInterrupted] = useState(() => !!arrangements.get(table)?.interrupted);
+  /** Arranges the nodes of the drawing there is. */
+  const arrange = useRef<() => void>(undefined);
   const [hidden, setHidden] = useState(() => hiddenOf.get(table) ?? NOTHING);
   /** What was last done to the drawing, read out. */
   const [told, setTold] = useState('');
@@ -542,11 +565,12 @@ export function GraphView({ id, table, count, head }: Props) {
     const many = hiddenCount(drawn, next);
     setTold(many === 0 ? 'All is shown again.' : `${many.toLocaleString('en-US')} hidden.`);
   };
-  const changed = moved || hiddenNow > 0 || !fits;
+  const changed = moved || hiddenNow > 0 || !fits || !!picked || interrupted;
   const reset = () => {
     change(NOTHING);
     pick(undefined);
     shown.current?.reset();
+    if (interrupted) arrange.current?.();
     setTold('The drawing is reset.');
   };
   const copy = (text: string, what: string) => {
@@ -648,9 +672,14 @@ export function GraphView({ id, table, count, head }: Props) {
       let view: View | undefined;
       let unsubscribe = () => {};
       let halt: (() => void) | null = null;
+      let arrangement: Arrangement | undefined;
       const onRun = () => {
         if (!view) return mine.stopped();
         halt?.();
+        if (halt && arrangement && !arrangement.settled) {
+          arrangement.interrupted = true;
+          setInterrupted(true);
+        }
         view.still();
         running.delete(onRun);
         setArranging(false);
@@ -660,7 +689,13 @@ export function GraphView({ id, table, count, head }: Props) {
         running.delete(onRun);
         halt?.();
         unsubscribe();
+        arrange.current = undefined;
         if (view) {
+          // The places of a stopped arrangement, with what the reader has moved, are all there is.
+          if (arrangement?.interrupted) {
+            const { positions } = arrangement;
+            view.drawing.forEachNode((node, { x, y }) => positions.set(node, { x, y }));
+          }
           cameras.set(table, view.camera());
           setMenu(undefined);
           view.kill();
@@ -688,12 +723,15 @@ export function GraphView({ id, table, count, head }: Props) {
         setDrawn(drawn);
         const placed = placedOf.get(table) ?? new Map();
         placedOf.set(table, placed);
-        const arrangement = arrangements.get(table) ?? {
+        const kept: Arrangement = arrangements.get(table) ?? {
           positions: new Map(),
           iterations: 0,
           settled: false,
         };
-        arrangements.set(table, arrangement);
+        arrangement = kept;
+        arrangements.set(table, kept);
+        // One node is where it belongs: there is nothing to arrange.
+        if (drawn.nodes.length < 2) kept.settled = true;
         const paint = () => {
           const style = getComputedStyle(container);
           const token = (property: string) => style.getPropertyValue(property).trim();
@@ -712,7 +750,7 @@ export function GraphView({ id, table, count, head }: Props) {
           container,
           drawn,
           paint,
-          arrangement.positions,
+          kept.positions,
           () => mine.lost(),
           cameras.get(table),
           (next) => picker.current(next),
@@ -732,28 +770,39 @@ export function GraphView({ id, table, count, head }: Props) {
         const note = countsNote(drawn) || drawn.nodes.some((node) => !node.entity);
         const insets = { top: 68, right: 80, bottom: note ? 80 : 40, left: 40 };
         const settled = view;
-        const room = roomOf(container.clientWidth, container.clientHeight, insets);
-        const fit = () => settled.frame(insets, rooms.get(table) ?? room);
-        if (arrangement.settled) fit();
-        else rooms.set(table, room);
-        halt = startLayout(
-          view.drawing,
-          arrangement,
-          (ok) => {
+        const run = () => {
+          const room = roomOf(container.clientWidth, container.clientHeight, insets);
+          const fit = () => settled.frame(insets, rooms.get(table) ?? room);
+          if (kept.settled) fit();
+          else rooms.set(table, room);
+          halt = startLayout(
+            settled.drawing,
+            kept,
+            (ok) => {
+              running.delete(onRun);
+              setArranging(false);
+              setUnarranged(!ok);
+              if (ok) fit();
+              settled.still();
+            },
+            undefined,
+            room,
+          );
+          if (halt) setArranging(true);
+          else {
             running.delete(onRun);
-            setArranging(false);
-            setUnarranged(!ok);
-            if (ok) fit();
             settled.still();
-          },
-          undefined,
-          room,
-        );
-        if (halt) setArranging(true);
-        else {
-          running.delete(onRun);
-          view.still();
-        }
+          }
+        };
+        arrange.current = () => {
+          kept.interrupted = false;
+          kept.iterations = 0;
+          setInterrupted(false);
+          settled.unsettle();
+          running.add(onRun);
+          run();
+        };
+        run();
       };
 
       running.add(onRun);
@@ -780,13 +829,15 @@ export function GraphView({ id, table, count, head }: Props) {
     const target = event.target as HTMLElement;
     const nudge = NUDGES.get(event.key);
     if (event.altKey && !event.ctrlKey && !event.metaKey && nudge) {
-      if (target !== stage.current || picked?.kind !== 'node') return;
-      // Else the browser goes back or forward.
+      if (target !== stage.current) return;
+      // Else the browser goes back or forward, whatever is chosen here.
       event.preventDefault();
+      if (picked?.kind !== 'node') return;
       const by = event.shiftKey ? STRIDE : STEP;
       const [right, down, to] = nudge;
-      shown.current?.nudge(picked.id, right * by, down * by);
-      return setTold(`Node moved ${to}.`);
+      // Not while the nodes are arranged, which refuses a move.
+      const did = shown.current?.nudge(picked.id, right * by, down * by);
+      return did ? setTold(`Node moved ${to}.`) : undefined;
     }
     // With these held a key is the page's or the browser's.
     if (event.ctrlKey || event.metaKey || event.altKey) return;

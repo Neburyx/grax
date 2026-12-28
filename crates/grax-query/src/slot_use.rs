@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use crate::ast::{Expr, ExprKind};
 use crate::bind::Slot;
 use crate::logical::{AggregateItem, PatternGraphPlan};
-use crate::optimize::referenced_slots;
+use crate::optimize::{referenced_slots, slots_read};
 
 /// Ordered by cost: a slot takes the dearest use it has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -62,13 +62,13 @@ pub(crate) fn slot_uses(
         if item.is_aggregate {
             // Counting a variable takes no more than the row holding it.
             if !counts_a_variable(&item.expr) {
-                for slot in referenced_slots(&item.expr, scope) {
+                for slot in slots_read(&item.expr, scope) {
                     mark(slot, SlotUse::ReadPerRow);
                 }
             }
             continue;
         }
-        for slot in referenced_slots(&item.expr, scope) {
+        for slot in slots_read(&item.expr, scope) {
             let how = if key == Some(slot) {
                 SlotUse::KeyOnly
             } else {
@@ -148,6 +148,8 @@ mod tests {
 
         let counted = format!("{pattern} RETURN g.name, count(t) ORDER BY g.name LIMIT 3");
         assert_eq!(of(&counted, Some("g")), [Unread, KeyOnly]);
+        let ids = format!("{pattern} RETURN g.name, max(id(t) + 1), min(id(t))");
+        assert_eq!(of(&ids, Some("g")), [Unread, KeyOnly]);
 
         for text in [
             format!("{pattern} WHERE g.name <> 'x' RETURN g.name, count(*)"),

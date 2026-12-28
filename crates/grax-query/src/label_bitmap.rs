@@ -4,8 +4,8 @@
 //! label's index is read once, and a node it lists passes without its record. A node it does not
 //! list says nothing: the record is read as before, so an absent node or a damaged record is met
 //! the same way. A node the index lists is believed, as a label scan
-//! believes it. Where the node's properties are read row by row, the record is read in any case, so
-//! those tests are not counted and no bitmap is built for them.
+//! believes it. Where the node's properties are read for every row that passes the test, the record
+//! is read in any case, so those tests are not counted and no bitmap is built for them.
 //!
 //! A label has one bitmap in a statement, shared by every check of it. Counting the tests and
 //! building are [`LabelBitmaps`]'s; a set of ids, once built, is only read.
@@ -261,7 +261,7 @@ mod tests {
     use std::cell::Cell;
     use std::collections::HashMap;
 
-    use grax_core::{CancellationToken, MemoryGovernor, NodeId, PropMap};
+    use grax_core::{CancellationToken, MemoryGovernor, NodeId, PropMap, Value};
     use grax_storage::{Database, RefCatalog, SnapshotRead};
     use grax_testkit::{
         OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
@@ -315,6 +315,61 @@ mod tests {
         )
         .unwrap();
         assert_eq!(CURSORS_OPENED.get(), 1);
+    }
+
+    #[test]
+    fn a_filter_between_the_label_test_and_the_read_leaves_the_bitmap_wanted() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("filtered-bitmap").unwrap(),
+        );
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        let db = owned.handle();
+        let write = db.begin_write().unwrap();
+        let a = write.intern_label("A").unwrap();
+        let b = write.intern_label("B").unwrap();
+        let r = write.intern_reltype("R").unwrap();
+        let keep = write.intern_propkey("keep").unwrap();
+        write.intern_propkey("x").unwrap();
+        for i in 0..300 {
+            let to = write.create_node(vec![b], PropMap::new()).unwrap();
+            if i < 200 {
+                let from = write.create_node(vec![a], PropMap::new()).unwrap();
+                let props = PropMap::from([(keep, Value::Bool(i % 10 == 0))]);
+                write.create_edge(from, to, r, props).unwrap();
+            }
+        }
+        write.commit().unwrap();
+        let topology = StoreProductTopology::new(db.snapshot_read().unwrap());
+        let catalog = RefCatalog::new(topology.read());
+        let opened = |src: &str| {
+            let parsed = parse_statement(src).unwrap();
+            let prepared = prepare_statement(&parsed, topology.read()).unwrap();
+            let governor = MemoryGovernor::new(1 << 24);
+            CURSORS_OPENED.set(0);
+            execute(
+                &prepared.physical,
+                &prepared.scopes,
+                &topology,
+                &catalog,
+                &HashMap::new(),
+                db.database_id(),
+                &governor,
+                Caps::default(),
+            )
+            .unwrap();
+            CURSORS_OPENED.get()
+        };
+        let pattern = "MATCH (a:A)-[r:R]->(b:B)";
+        // Every row that passes the label test reads `b`.
+        assert_eq!(opened(&format!("{pattern} RETURN b.x")), 0);
+        for filtered in [
+            format!("{pattern} WHERE r.keep = true RETURN b.x"),
+            format!("{pattern} WHERE r.keep = true OR a.x = 1 RETURN b.x"),
+            format!("{pattern} WITH b RETURN b.x"),
+        ] {
+            assert_eq!(opened(&filtered), 1, "{filtered}");
+        }
     }
 
     /// Runs `body` over `nodes` nodes of one label.

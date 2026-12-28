@@ -839,6 +839,7 @@ fn other_start(
     else {
         return Ok(None);
     };
+    // Without a filter at the other end or a grouping there is nothing to weigh.
     if other_share >= 1.0 && grouping.is_none() {
         return Ok(None);
     }
@@ -870,6 +871,12 @@ fn other_start(
     };
     let (seed_label, seed_nodes) = scanned(seed)?;
     let (other_label, other_nodes) = scanned(other)?;
+    // A grouping moves the start only from a label small enough to have its relationships counted
+    // whole: a sample can miss by any amount how few of the type are its own.
+    let grouping = grouping.filter(|_| seed_label.is_some() && seed_nodes <= DEGREE_SAMPLE as u64);
+    if other_share >= 1.0 && grouping.is_none() {
+        return Ok(None);
+    }
     // What one relationship costs from each end.
     let (seed_follow, other_follow) = match grouping {
         None => (FOLLOW_COST, FOLLOW_COST),
@@ -898,7 +905,15 @@ fn other_start(
         };
         nodes as f64 * scan + relationships * share * follow
     };
-    let other_cost = cost(other_nodes, other_share, true, all, other_follow);
+    // The relationships that do not reach the seed's label are not in its bitmap, so their far
+    // node is read. `held` is the label's own.
+    let misses = |held: f64| match grouping {
+        Some(_) if other_follow < FAR_READ_COST => (all - held).max(0.0) * other_share,
+        _ => 0.0,
+    };
+    let other_cost = |held| {
+        cost(other_nodes, other_share, true, all, other_follow) + misses(held) * FAR_READ_COST
+    };
     let seed_cost = |relationships| {
         cost(
             seed_nodes,
@@ -908,7 +923,7 @@ fn other_start(
             seed_follow,
         )
     };
-    let moves = |relationships| 2.0 * other_cost < seed_cost(relationships);
+    let moves = |relationships| 2.0 * other_cost(relationships) < seed_cost(relationships);
     let most = all * both;
     if !moves(most) {
         return Ok(None);
@@ -2538,28 +2553,44 @@ fn combine_conjuncts(conjuncts: Vec<Expr>) -> Option<Expr> {
 }
 
 pub(crate) fn collect_variable_names(expr: &Expr, out: &mut HashSet<String>) {
+    collect_names(expr, true, out)
+}
+
+fn collect_names(expr: &Expr, ids_too: bool, out: &mut HashSet<String>) {
     match &expr.kind {
         ExprKind::Literal(_) | ExprKind::Parameter(_) | ExprKind::Wildcard => {}
         ExprKind::Variable(name) => {
             out.insert(name.clone());
         }
-        ExprKind::PropertyAccess(base, _) => collect_variable_names(base, out),
-        ExprKind::LabelTest(base, _) => collect_variable_names(base, out),
-        ExprKind::ListLiteral(items) => items.iter().for_each(|i| collect_variable_names(i, out)),
-        ExprKind::FunctionCall { args, .. } => {
-            args.iter().for_each(|a| collect_variable_names(a, out))
+        ExprKind::PropertyAccess(base, _) => collect_names(base, ids_too, out),
+        ExprKind::LabelTest(base, _) => collect_names(base, ids_too, out),
+        ExprKind::ListLiteral(items) => items.iter().for_each(|i| collect_names(i, ids_too, out)),
+        ExprKind::FunctionCall { name, args } => {
+            let id_of_a_variable = name == "id"
+                && matches!(args.as_slice(), [a] if matches!(a.kind, ExprKind::Variable(_)));
+            if ids_too || !id_of_a_variable {
+                args.iter().for_each(|a| collect_names(a, ids_too, out))
+            }
         }
-        ExprKind::Unary { expr, .. } => collect_variable_names(expr, out),
+        ExprKind::Unary { expr, .. } => collect_names(expr, ids_too, out),
         ExprKind::Binary { lhs, rhs, .. } => {
-            collect_variable_names(lhs, out);
-            collect_variable_names(rhs, out);
+            collect_names(lhs, ids_too, out);
+            collect_names(rhs, ids_too, out);
         }
-        ExprKind::IsNull { expr, .. } => collect_variable_names(expr, out),
+        ExprKind::IsNull { expr, .. } => collect_names(expr, ids_too, out),
         ExprKind::InList { expr, list } => {
-            collect_variable_names(expr, out);
-            collect_variable_names(list, out);
+            collect_names(expr, ids_too, out);
+            collect_names(list, ids_too, out);
         }
     }
+}
+
+/// The slots whose node or relationship `expr` needs more of than its id: every one it names, but
+/// for a variable only asked for its `id`.
+pub(crate) fn slots_read(expr: &Expr, scope: &BTreeMap<String, Slot>) -> HashSet<Slot> {
+    let mut names = HashSet::new();
+    collect_names(expr, false, &mut names);
+    names.iter().filter_map(|n| scope.get(n)).copied().collect()
 }
 
 /// Names not found in `scope` are silently dropped rather than treated as an error — every name in

@@ -3,7 +3,7 @@
 use crate::cell::EvalCell;
 use crate::error::TraverseError;
 use crate::exec::{ExecCtx, OpId, Operator, Pace};
-use crate::frame::Frame;
+use crate::frame::{cell_size, Frame};
 use crate::profile::ProfileSink;
 
 /// A row filter. No `Send` bound: compiled predicates borrow statement-lifetime (`'t`) data.
@@ -96,8 +96,13 @@ impl<P: ProfileSink> Operator<P> for Filter<'_, P> {
     }
 }
 
+/// A row that holds more checks control each time it has taken this much more.
+const CHECKED_BYTES: usize = 1 << 20;
+
 /// Writes each item's cell into its slot. Every item is evaluated against the incoming row before
-/// any is written, so an item never sees another's output and a failing row writes nothing.
+/// any is written, so an item never sees another's output and a failing row writes nothing. A
+/// value that holds memory of its own is charged to the governor before the next is evaluated, for
+/// as long as the frame holds it.
 pub struct Project<'t, P> {
     id: OpId,
     input: Box<dyn Operator<P> + 't>,
@@ -120,6 +125,32 @@ impl<'t, P> Project<'t, P> {
     }
 }
 
+impl<P> Project<'_, P> {
+    /// Every item's cell with its charged bytes.
+    fn evaluate(
+        &self,
+        frame: &mut Frame,
+        ctx: &ExecCtx<'_, P>,
+    ) -> Result<Vec<(EvalCell, usize)>, TraverseError> {
+        let mut cells = Vec::with_capacity(self.items.len());
+        let mut unchecked = 0usize;
+        for (_, item) in &self.items {
+            let cell = item(frame)?;
+            let bytes = cell_size(&cell);
+            if bytes > 0 {
+                frame.hold_pending(bytes, ctx.governor)?;
+                unchecked = unchecked.saturating_add(bytes);
+                if unchecked >= CHECKED_BYTES {
+                    ctx.check_control()?;
+                    unchecked = 0;
+                }
+            }
+            cells.push((cell, bytes));
+        }
+        Ok(cells)
+    }
+}
+
 impl<P: ProfileSink> Operator<P> for Project<'_, P> {
     fn next(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
         if self.done {
@@ -130,12 +161,10 @@ impl<P: ProfileSink> Operator<P> for Project<'_, P> {
             return Ok(false);
         }
         let cells = self
-            .items
-            .iter()
-            .map(|(_, item)| item(frame))
-            .collect::<Result<Vec<_>, _>>()?;
-        for ((slot, _), cell) in self.items.iter().zip(cells) {
-            frame.set_slot(*slot, cell);
+            .evaluate(frame, ctx)
+            .inspect_err(|_| frame.abandon_pending())?;
+        for ((slot, _), (cell, bytes)) in self.items.iter().zip(cells) {
+            frame.set_held(*slot, cell, bytes);
         }
         ctx.profile().record_row(self.id);
         Ok(true)
@@ -216,9 +245,10 @@ impl<P: ProfileSink> Operator<P> for Limit<'_, P> {
 
 #[cfg(test)]
 mod tests {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::rc::Rc;
 
-    use grax_core::{MemoryGovernor, NodeId, Value};
+    use grax_core::{CancellationToken, MemoryGovernor, NodeId, Value};
 
     use super::{Filter, Limit, Predicate, Project, ProjectFn, ScopeMark, Skip};
     use crate::cell::EvalCell;
@@ -228,6 +258,93 @@ mod tests {
     use crate::profile::{CollectProfile, NoProfile, ProfileSink};
     use crate::test_ops::{Failing, Rows};
     use crate::timed::Timed;
+
+    fn text(bytes: usize) -> ProjectFn<'static> {
+        Box::new(move |_| Ok(EvalCell::Value(Value::Str("x".repeat(bytes)))))
+    }
+
+    fn project(items: Vec<(usize, ProjectFn<'static>)>) -> Project<'static, CollectProfile> {
+        Project::new(OpId(1), Box::new(Rows::new(OpId(0), 3)), items)
+    }
+
+    #[test]
+    fn project_holds_a_charge_for_each_value_until_its_row_is_replaced() {
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let mut op = project(vec![(1, text(100_000)), (2, text(200_000))]);
+        let mut frame = Frame::new(3, 0);
+        assert!(op.next(&mut frame, &ctx).expect("a row"));
+        assert_eq!(gov.in_use(), 300_000);
+        for _ in 0..2 {
+            assert!(op.next(&mut frame, &ctx).expect("a row"));
+            // The new values are built while the frame still holds the old ones.
+            assert!(
+                (300_000..=600_000).contains(&gov.in_use()),
+                "{}",
+                gov.in_use()
+            );
+        }
+        frame.clear_slots();
+        assert_eq!(gov.in_use(), 0);
+    }
+
+    #[test]
+    fn project_stops_within_a_row_and_leaves_no_charge() {
+        let gov = MemoryGovernor::new(4 << 20);
+        let profile = CollectProfile::new(2);
+        let unreached = |_: &Frame| -> Result<EvalCell, TraverseError> { panic!("not evaluated") };
+
+        // Cancelled while the first item's value is charged; the second is large enough for a
+        // check to follow it.
+        let cancel = CancellationToken::new();
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default()).with_cancel(cancel.clone());
+        let governor = gov.clone();
+        let second: ProjectFn<'static> = Box::new(move |_| {
+            assert_eq!(governor.in_use(), 100_000);
+            cancel.cancel();
+            Ok(EvalCell::Value(Value::Str(
+                "x".repeat(super::CHECKED_BYTES),
+            )))
+        });
+        let mut op = project(vec![
+            (1, text(100_000)),
+            (2, second),
+            (0, Box::new(unreached)),
+        ]);
+        let mut frame = Frame::new(3, 0);
+        let cancelled = op.next(&mut frame, &ctx);
+        assert!(
+            matches!(cancelled, Err(TraverseError::Cancelled)),
+            "{cancelled:?}"
+        );
+        assert_eq!(gov.in_use(), 0);
+        assert!(matches!(frame.get(1), EvalCell::Empty), "nothing written");
+
+        // Refused by the budget.
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let mut op = project(vec![
+            (1, text(3 << 20)),
+            (2, text(3 << 20)),
+            (0, Box::new(unreached)),
+        ]);
+        let refused = op.next(&mut frame, &ctx);
+        assert!(
+            matches!(refused, Err(TraverseError::Resource(_))),
+            "{refused:?}"
+        );
+        assert_eq!(gov.in_use(), 0);
+
+        // A panic that unwinds takes the frame's charge with it.
+        let failing: ProjectFn<'static> = Box::new(|_| panic!("item"));
+        let mut op = project(vec![(1, text(100_000)), (2, failing)]);
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            let mut frame = Frame::new(3, 0);
+            op.next(&mut frame, &ctx)
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(gov.in_use(), 0);
+    }
 
     #[test]
     fn scope_mark_passes_rows_and_raises_the_base_downstream() {

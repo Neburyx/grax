@@ -3,8 +3,12 @@
 
 use std::collections::VecDeque;
 
-use grax_core::resultcell::prop_map_extra_bytes;
-use grax_core::{LabelId, MemoryOwner, NodeId, PropKeyId, PropMap, RelTypeId, Reservation, Value};
+use std::mem::size_of;
+
+use grax_core::resultcell::{prop_map_extra_bytes, value_extra_bytes};
+use grax_core::{
+    LabelId, MemoryGovernor, MemoryOwner, NodeId, PropKeyId, PropMap, RelTypeId, Reservation, Value,
+};
 use grax_storage::WriteTxn;
 
 use crate::cell::EvalCell;
@@ -71,6 +75,10 @@ struct Buffered {
     node: Option<NodeId>,
 }
 
+/// What a buffered row of one write is charged besides its frame and properties.
+#[cfg(test)]
+pub(crate) const ONE_WRITE_ROW: usize = size_of::<Buffered>() + size_of::<Write>();
+
 /// Creates, for each input row, every node spec in written order and then every edge spec in
 /// written order, and yields the row with the input's slots intact.
 ///
@@ -136,9 +144,11 @@ impl<'t, P> Create<'t, P> {
     }
 
     /// Stages one row's nodes, then its relationships, binding each created id as it goes.
-    fn stage_row(&self, frame: &mut Frame) -> Result<(), TraverseError> {
+    fn stage_row(&self, frame: &mut Frame, governor: &MemoryGovernor) -> Result<(), TraverseError> {
         for spec in &self.nodes {
-            let props = props(&spec.props, frame)?;
+            // Held until storage, which charges what it keeps, has taken the properties.
+            let mut held = Staged::new(governor);
+            let props = props(&spec.props, frame, &mut held)?;
             #[cfg(any(test, feature = "control-test"))]
             crate::cursor::sample_at_mutation();
             let id = self
@@ -150,7 +160,8 @@ impl<'t, P> Create<'t, P> {
         for spec in &self.edges {
             let from = frame.node_at(spec.from_slot)?;
             let to = frame.node_at(spec.to_slot)?;
-            let props = props(&spec.props, frame)?;
+            let mut held = Staged::new(governor);
+            let props = props(&spec.props, frame, &mut held)?;
             #[cfg(any(test, feature = "control-test"))]
             crate::cursor::sample_at_mutation();
             let id = self
@@ -164,18 +175,22 @@ impl<'t, P> Create<'t, P> {
         Ok(())
     }
 
-    /// The writes of one row of a batchable shape, evaluated on its frame.
-    fn evaluate(&self, frame: &Frame) -> Result<Vec<Write>, TraverseError> {
+    /// The writes of one row of a batchable shape, evaluated on its frame, their properties
+    /// charged to `held`.
+    fn evaluate(&self, frame: &Frame, held: &mut Staged<'_>) -> Result<Vec<Write>, TraverseError> {
+        // One node, or no node and these relationships.
+        let count = self.nodes.len() + self.edges.len();
+        held.add(count * size_of::<Write>())?;
+        let mut writes = Vec::with_capacity(count);
         if let [node] = self.nodes.as_slice() {
-            return Ok(vec![(None, props(&node.props, frame)?)]);
-        }
-        self.edges
-            .iter()
-            .map(|spec| {
+            writes.push((None, props(&node.props, frame, held)?));
+        } else {
+            for spec in &self.edges {
                 let ends = (frame.node_at(spec.from_slot)?, frame.node_at(spec.to_slot)?);
-                Ok((Some(ends), props(&spec.props, frame)?))
-            })
-            .collect()
+                writes.push((Some(ends), props(&spec.props, frame, held)?));
+            }
+        }
+        Ok(writes)
     }
 
     /// Pulls and evaluates up to [`CHUNK_ROWS`] rows, charging each before it is kept. Stops at the
@@ -195,11 +210,18 @@ impl<'t, P> Create<'t, P> {
             }
             // No control is attached on this path, so only the hook runs; kept fallible regardless.
             ctx.checkpoint()?;
-            let writes = self.evaluate(frame)?;
-            let bytes = frame.measured_bytes()?;
+            let mut early = Staged::new(ctx.governor);
+            let writes = self.evaluate(frame, &mut early)?;
+            // The row's entry and its vector of writes are held as long as its frame is.
+            let bytes = frame
+                .measured_bytes()?
+                .saturating_add(size_of::<Buffered>())
+                .saturating_add(writes.capacity() * size_of::<Write>());
             let property_bytes = writes.iter().fold(0usize, |total, (_, props)| {
                 total.saturating_add(prop_map_extra_bytes(props))
             });
+            // The chunk takes the row in one step.
+            drop(early);
             reservation.try_grow(bytes.saturating_add(property_bytes))?;
             self.chunk.push_back(Buffered {
                 snapshot: frame.snapshot(),
@@ -271,7 +293,7 @@ impl<'t, P> Create<'t, P> {
             return Ok(false);
         }
         ctx.checkpoint()?;
-        self.stage_row(frame)?;
+        self.stage_row(frame, ctx.governor)?;
         if injected_failure() {
             return Err(INJECTED);
         }
@@ -345,10 +367,59 @@ pub(crate) fn property_value(cell: &EvalCell) -> Result<Value, TraverseError> {
     }
 }
 
-fn props(specs: &[(PropKeyId, ProjectFn<'_>)], frame: &Frame) -> Result<PropMap, TraverseError> {
+/// Properties that take no more than this in all are not charged before they are all evaluated.
+const UNCHARGED_BYTES: usize = 64 << 10;
+
+/// What properties on their way to storage take, charged past a small allowance and released on
+/// drop.
+pub(crate) struct Staged<'g> {
+    governor: &'g MemoryGovernor,
+    bytes: usize,
+    charge: Option<Reservation>,
+}
+
+impl<'g> Staged<'g> {
+    pub(crate) fn new(governor: &'g MemoryGovernor) -> Self {
+        Self {
+            governor,
+            bytes: 0,
+            charge: None,
+        }
+    }
+
+    fn add(&mut self, bytes: usize) -> Result<(), TraverseError> {
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes <= UNCHARGED_BYTES {
+            return Ok(());
+        }
+        match &mut self.charge {
+            Some(charge) => charge.try_grow(self.bytes - charge.bytes())?,
+            None => {
+                let owner = MemoryOwner::EagerFrontier;
+                self.charge = Some(self.governor.try_reserve(owner, self.bytes)?);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Each property in turn, charged to `held` before the next is evaluated.
+pub(crate) fn props(
+    specs: &[(PropKeyId, ProjectFn<'_>)],
+    frame: &Frame,
+    held: &mut Staged<'_>,
+) -> Result<PropMap, TraverseError> {
     specs
         .iter()
-        .map(|(key, f)| Ok((*key, property_value(&f(frame)?)?)))
+        .map(|(key, f)| {
+            let value = property_value(&f(frame)?)?;
+            held.add(
+                size_of::<PropKeyId>()
+                    .saturating_add(size_of::<Value>())
+                    .saturating_add(value_extra_bytes(&value)),
+            )?;
+            Ok((*key, value))
+        })
         .collect()
 }
 
@@ -388,7 +459,9 @@ mod tests {
     };
     use grax_storage::{Database, StorageError, WriteLimits, WriteTxn};
 
-    use super::{property_value, Create, CreateEdgeSpec, CreateNodeSpec, CHUNK_ROWS};
+    use super::{
+        property_value, Create, CreateEdgeSpec, CreateNodeSpec, CHUNK_ROWS, ONE_WRITE_ROW,
+    };
     use crate::cell::EvalCell;
     use crate::error::TraverseError;
     use crate::exec::{Caps, ExecCtx, OpId, Operator};
@@ -913,7 +986,7 @@ mod tests {
         let mut frame = Frame::new(2, 0);
 
         assert!(op.next(&mut frame, &ctx).expect("row"));
-        let row = frame.measured_bytes().expect("measure");
+        let row = frame.measured_bytes().expect("measure") + ONE_WRITE_ROW;
         assert_eq!(held(), CHUNK_ROWS * row, "the emitted row is still charged");
         for emitted in 2..=CHUNK_ROWS {
             assert!(op.next(&mut frame, &ctx).expect("row"));
@@ -942,6 +1015,34 @@ mod tests {
     }
 
     #[test]
+    fn each_property_is_charged_before_the_next_is_evaluated() {
+        let (_authority, owned) = fresh("create-charged", WriteLimits::default());
+        let write = owned.handle().begin_write().expect("write");
+        let gov = MemoryGovernor::new(64 << 10);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let (probe, _) = Probe::new(vec![vec![int(1)]], Trip::Never);
+        let fails: ProjectFn<'static> =
+            Box::new(|_| Err(TraverseError::NotAPropertyValue("a later property")));
+        let large = lit(Value::Str("x".repeat(128 << 10)));
+        let nodes = vec![node_spec(
+            1,
+            vec![(PropKeyId(0), large), (PropKeyId(1), fails)],
+        )];
+        let mut op = Create::new(OP, Box::new(probe), nodes, Vec::new(), &write);
+        let (rows, end) = drive(&mut op, &ctx, &mut Frame::new(2, 0), 2);
+        assert!(rows.is_empty());
+        let refused = matches!(
+            &end,
+            Err(TraverseError::Resource(limit)) if limit.owner == MemoryOwner::EagerFrontier
+        );
+        assert!(refused, "{end:?}");
+        assert_eq!(gov.in_use(), 0);
+        drop(op);
+        write.rollback();
+    }
+
+    #[test]
     fn a_stored_value_is_not_charged_after_the_write_has_taken_it() {
         let (_authority, owned) = fresh("create-consumed", WriteLimits::default());
         let write = owned.handle().begin_write().expect("write");
@@ -955,7 +1056,7 @@ mod tests {
         let mut frame = Frame::new(2, 0);
         for left in [2, 1] {
             assert!(op.next(&mut frame, &ctx).expect("row"));
-            let row = frame.measured_bytes().expect("measure");
+            let row = frame.measured_bytes().expect("measure") + ONE_WRITE_ROW;
             assert_eq!(
                 gov.in_use_by(MemoryOwner::EagerFrontier),
                 left * row,

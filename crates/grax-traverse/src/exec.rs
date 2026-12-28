@@ -33,6 +33,18 @@ impl Default for Caps {
     }
 }
 
+/// The most memory one value that an expression builds may take under a large budget.
+const MAX_VALUE_BYTES: usize = 64 << 20;
+
+/// What a built value may take however small the budget is.
+const MIN_VALUE_BYTES: usize = 4 << 20;
+
+/// The most memory one value that an expression builds may take under `governor`'s budget: a
+/// sixteenth of the budget, but not less than 4 MiB or more than 64 MiB.
+pub fn value_limit(governor: &MemoryGovernor) -> usize {
+    MAX_VALUE_BYTES.min(MIN_VALUE_BYTES.max(governor.cap() / 16))
+}
+
 /// An operator's position in a compiled plan; profiling records per `OpId`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct OpId(pub u16);

@@ -139,12 +139,12 @@ fn two_writes_beside_a_large_value_fit_two_copies() {
     });
 }
 
-/// The row in the frame and the result: the sort's key is gone once the row has left it.
+/// The projected row, the sort's key and the row it buffers.
 #[test]
-fn an_ordered_large_value_is_returned_within_two_copies() {
+fn an_ordered_large_value_is_returned_within_three_copies() {
     seeded("budget-return-ordered", |db| {
         let src = "MATCH (n:Big) RETURN n.s AS xs ORDER BY xs";
         let value = ITEMS * LEN;
-        run(db, src, 2 * value + value / 2, false).expect("inside the budget");
+        run(db, src, 3 * value + value / 2, false).expect("inside the budget");
     });
 }

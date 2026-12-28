@@ -11,13 +11,13 @@ use std::rc::Rc;
 
 use crate::error::TraverseError;
 use crate::exec::{ExecCtx, Operator};
-use crate::frame::{Frame, FrameSnapshot};
+use crate::frame::{Frame, TakenRow};
 use crate::profile::ProfileSink;
 
 enum State {
     NotRun,
     /// The first pull's result, not yet handed to the plan: its row, or the end.
-    Held(Option<FrameSnapshot>),
+    Held(Option<TakenRow>),
     Passing,
 }
 
@@ -70,8 +70,8 @@ impl<P: ProfileSink> Operator<P> for WriteClause<'_, P> {
     fn next(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
         let mut clause = self.0.borrow_mut();
         match std::mem::replace(&mut clause.state, State::Passing) {
-            State::Held(Some(snapshot)) => {
-                frame.restore(snapshot);
+            State::Held(Some(row)) => {
+                frame.restore_taken(row);
                 Ok(true)
             }
             State::Held(None) => Ok(false),

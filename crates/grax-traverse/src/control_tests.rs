@@ -907,7 +907,7 @@ fn the_chunk_is_charged_to_the_eager_frontier() {
     for (slot, cell) in rows(1, &ends).remove(0).into_iter().enumerate() {
         frame.set_slot(slot, cell);
     }
-    let row = frame.measured_bytes().expect("measure");
+    let row = frame.measured_bytes().expect("measure") + crate::create::ONE_WRITE_ROW;
     let per = row + size_of::<PropKeyId>() + size_of::<Value>();
 
     let gov = MemoryGovernor::new(1 << 30);

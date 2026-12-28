@@ -157,6 +157,11 @@ label and property; without one the statement is refused. The library and the RE
 property in the error; over HTTP and gRPC the answer is the fixed text of the code. Create the index
 first and wait until it is online.
 
+A text or list that an expression builds may take at most a sixteenth of the database's memory
+budget, with that limit kept between 4 MiB and 64 MiB, and the values a statement holds count against
+the budget ([spec 6.4](spec/query-language.md)). Over a server, one value of an answer is at most
+1 MiB as encoded.
+
 Value, result and aggregate semantics are pinned in
 [`value-semantics.md`](spec/value-semantics.md), [`resultcell-semantics.md`](spec/resultcell-semantics.md)
 and [`aggregate-semantics.md`](spec/aggregate-semantics.md).

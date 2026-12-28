@@ -12,9 +12,9 @@ use grax_core::{
 use grax_storage::Database;
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_traverse::{
-    AggColumn, AggKind, Aggregate, Caps, CollectProfile, Distinct, Eager, EvalCell, ExecCtx, Frame,
-    GroupColumn, MaterializeResults, NodesByIds, OpId, Operator, ProfileSink, Project, ProjectFn,
-    Sort, SortColumn, TraverseError,
+    cell_size, AggColumn, AggKind, Aggregate, Caps, CollectProfile, Distinct, Eager, EvalCell,
+    ExecCtx, Frame, GroupColumn, MaterializeResults, NodesByIds, OpId, Operator, ProfileSink,
+    Project, ProjectFn, Sort, SortColumn, TraverseError,
 };
 
 type BoxedOp<'t, P> = Box<dyn Operator<P> + 't>;
@@ -210,12 +210,15 @@ fn sort_accepts_the_deepest_cell_and_refuses_one_level_more() {
         assert_eq!(gov.in_use(), 0);
 
         let too_deep = nest(EvalCell::Empty, DEPTH + 1, maps);
+        let too_deep_bytes = cell_size(&too_deep);
         let mut op = sort_by_slot_zero(rows_of(vec![int(1), too_deep]), false);
         let mut frame = Frame::new(2, 0);
         let err = op.next(&mut frame, &ctx).expect_err("one past the bound");
         assert!(is_depth_cap(&err), "{err:?}");
-        assert_eq!(gov.in_use(), 0, "released on the error");
         assert!(!op.next(&mut frame, &ctx).expect("fused"));
+        assert_eq!(gov.in_use(), too_deep_bytes, "the projected row");
+        drop(frame);
+        assert_eq!(gov.in_use(), 0, "released on the error");
     }
 }
 
@@ -273,17 +276,25 @@ fn distinct_refuses_a_key_nested_past_the_bound() {
         let profile = CollectProfile::new(3);
         let ctx = ExecCtx::new(&profile, &gov, Caps::default());
 
-        let mut op = distinct_over_slot_zero(vec![nest(EvalCell::Empty, DEPTH, maps)]);
+        let at_bound = nest(EvalCell::Empty, DEPTH, maps);
+        let at_bound_bytes = cell_size(&at_bound);
+        let mut op = distinct_over_slot_zero(vec![at_bound]);
         let mut frame = Frame::new(2, 0);
         assert!(op.next(&mut frame, &ctx).expect("at the bound"));
         drop(op);
+        assert_eq!(gov.in_use(), at_bound_bytes, "the projected row");
+        drop(frame);
         assert_eq!(gov.in_use(), 0, "released on drop");
 
-        let mut op = distinct_over_slot_zero(vec![int(1), nest(EvalCell::Empty, DEPTH + 1, maps)]);
+        let too_deep = nest(EvalCell::Empty, DEPTH + 1, maps);
+        let too_deep_bytes = cell_size(&too_deep);
+        let mut op = distinct_over_slot_zero(vec![int(1), too_deep]);
         let mut frame = Frame::new(2, 0);
         assert!(op.next(&mut frame, &ctx).expect("first key"));
         let err = op.next(&mut frame, &ctx).expect_err("one past the bound");
         assert!(is_depth_cap(&err), "{err:?}");
+        assert_eq!(gov.in_use(), too_deep_bytes, "the projected row");
+        drop(frame);
         assert_eq!(gov.in_use(), 0);
     }
 }
@@ -343,10 +354,14 @@ fn aggregate_refuses_a_group_key_nested_past_the_bound() {
         assert!(op.next(&mut frame, &ctx).expect("within the bound"));
         drop(op);
 
-        let mut op = count_by_slot_zero(vec![nest(EvalCell::Empty, DEPTH + 1, maps)]);
+        let too_deep = nest(EvalCell::Empty, DEPTH + 1, maps);
+        let too_deep_bytes = cell_size(&too_deep);
+        let mut op = count_by_slot_zero(vec![too_deep]);
         let mut frame = Frame::new(4, 0);
         let err = op.next(&mut frame, &ctx).expect_err("one past the bound");
         assert!(is_depth_cap(&err), "{err:?}");
+        assert_eq!(gov.in_use(), too_deep_bytes, "the projected row");
+        drop(frame);
         assert_eq!(gov.in_use(), 0);
     }
 }
@@ -416,11 +431,14 @@ fn eager_refuses_a_cell_nested_past_the_bound_without_a_charge() {
         drop(op);
 
         let too_deep = nest(EvalCell::Empty, DEPTH + 1, maps);
+        let too_deep_bytes = cell_size(&too_deep);
         let mut op: BoxedOp<'_, CollectProfile> =
             Box::new(Eager::new(OpId(2), rows_of(vec![int(1), too_deep])));
         let mut frame = Frame::new(2, 0);
         let err = op.next(&mut frame, &ctx).expect_err("one past the bound");
         assert!(is_depth_cap(&err), "{err:?}");
+        assert_eq!(gov.in_use(), too_deep_bytes, "the projected row");
+        drop(frame);
         assert_eq!(gov.in_use(), 0);
     }
 }

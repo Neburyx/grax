@@ -497,7 +497,8 @@ All of this is [Grax decision (§9.14)] (openCypher defines no abstract syntax o
   evaluated is still bound: an unknown variable there is refused, and a parameter there must be
   supplied. The branches may give values of different types. [oC; Grax decision]
 - Returning a list that `collect` built copies it, so it needs about twice the list's size of the
-  statement's memory budget.
+  statement's memory budget, and about three times when a `WITH` takes the list and a later `RETURN`
+  gives it (6.4).
 - The variable of a variable-length relationship is a list of relationships.
 - A relationship is used at most once within one `MATCH` clause; another clause may use it again
   (5.2).
@@ -584,6 +585,26 @@ program that uses the library and runs statements on a thread of its own needs 8
 build; a release build runs within 2 MiB. Separately, a list that an expression builds
 may nest at most 64 lists deep, over all parts; a deeper one is a resource limit error when the statement
 runs. [Grax decision (§9.15)]
+
+### 6.4 Memory limits
+
+A text or list that an expression builds may take at most a sixteenth of the database's memory
+budget, but a limit of no less than 4 MiB and no more than 64 MiB. This counts the bytes of its text
+and, for a list, a slot for each element besides what the element holds. It applies to a text joined
+with `+`, the numbers and booleans in it counting as their text, to a list literal and to the list of
+an `UNWIND` literal. A list written after `IN` is not a built value: the result is that of comparing
+item by item, though its brackets still count as one level of nesting. A value that is read, copied
+or gathered by `collect` has no limit of its own, so a list built around one that is over the limit
+is refused. `labels()` and `keys()` read stored names and are not limited.
+
+The values a statement holds count against the memory budget: a value an item of `WITH` or `RETURN`
+takes until the row is replaced, and the properties a `CREATE` or `SET x = {..}` is about to store. A
+variable that `WITH` carries on under its own or another name is not another value; one that `RETURN`
+gives is copied into the answer. Small amounts are not counted one by one, so small properties and
+intermediate values may be left out. A statement close to the budget can fail for it.
+
+Either limit is a resource limit error, and a writing statement then stores nothing. Over a server,
+one value of an answer is limited besides to 1 MiB as encoded.
 
 ## 7. Query-statement classes (informative)
 

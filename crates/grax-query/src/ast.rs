@@ -252,7 +252,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::eval::{eval, EvalCtx};
+    use crate::eval::{eval, EvalCtx, ValueLimits};
 
     /// An operand as written, and the tree of one `AND` or `OR` chain over others.
     #[derive(Clone, Debug)]
@@ -346,6 +346,7 @@ mod tests {
             strict: false,
             strict_properties: false,
             in_sets: None,
+            limits: ValueLimits::NONE,
         };
         let frame = Frame::new(0, 0);
         exprs

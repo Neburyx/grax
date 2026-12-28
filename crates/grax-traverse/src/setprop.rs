@@ -1,7 +1,7 @@
 //! `SET`: applies each input row's items through the statement's write transaction, in written
 //! order, and yields the row unchanged.
 
-use grax_core::{DatabaseId, EdgeId, LabelId, NodeId, PropKeyId, PropMap, Value};
+use grax_core::{DatabaseId, EdgeId, LabelId, MemoryGovernor, NodeId, PropKeyId, Value};
 use grax_storage::{LocalTraversalReadProduct, WriteTxn};
 
 use crate::cell::EvalCell;
@@ -128,7 +128,12 @@ impl<P, LR: LocalTraversalReadProduct> SetProp<'_, P, LR> {
         Ok(props.into_keys().collect())
     }
 
-    fn apply(&self, item: &SetItemSpec<'_>, frame: &Frame) -> Result<(), TraverseError> {
+    fn apply(
+        &self,
+        item: &SetItemSpec<'_>,
+        frame: &Frame,
+        governor: &MemoryGovernor,
+    ) -> Result<(), TraverseError> {
         match item {
             SetItemSpec::Property { slot, key, value } => {
                 let target = target_at(frame, *slot)?;
@@ -148,10 +153,9 @@ impl<P, LR: LocalTraversalReadProduct> SetProp<'_, P, LR> {
             }
             SetItemSpec::Replace { slot, props } => {
                 let target = target_at(frame, *slot)?;
-                let new = props
-                    .iter()
-                    .map(|(key, f)| Ok((*key, property_value(&f(frame)?)?)))
-                    .collect::<Result<PropMap, TraverseError>>()?;
+                // The new map is held until every entry has been put.
+                let mut held = crate::create::Staged::new(governor);
+                let new = crate::create::props(props, frame, &mut held)?;
                 for key in self.current_keys(target)? {
                     if !new.contains_key(&key) {
                         self.put(target, key, Value::Null)?;
@@ -179,7 +183,7 @@ impl<P, LR: LocalTraversalReadProduct> SetProp<'_, P, LR> {
         }
         ctx.checkpoint()?;
         for item in &self.items {
-            self.apply(item, frame)?;
+            self.apply(item, frame, ctx.governor)?;
         }
         Ok(true)
     }

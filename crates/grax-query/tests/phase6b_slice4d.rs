@@ -612,7 +612,17 @@ fn modeled_unwind_peak_bytes(case: &UnwindCase, source: &Value) -> usize {
         .fold(items.len().saturating_mul(row_bytes), |total, item| {
             total.saturating_add(modeled_result_value_extra(item))
         });
-    source_bytes.saturating_add(output_bytes)
+    // The projected row's own copy: the next row's is evaluated while the frame still holds it.
+    let sizes: Vec<usize> = items.iter().map(modeled_result_value_extra).collect();
+    let row_bytes_held = sizes
+        .windows(2)
+        .map(|pair| pair[0].saturating_add(pair[1]))
+        .chain(sizes.iter().copied())
+        .max()
+        .unwrap_or(0);
+    source_bytes
+        .saturating_add(output_bytes)
+        .saturating_add(row_bytes_held)
 }
 
 fn sequence_admission_failure(case: &UnwindCase, config: DriveConfig<'_>) -> Option<Terminal> {

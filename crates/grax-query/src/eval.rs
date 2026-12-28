@@ -25,6 +25,7 @@
 //! Parameters are pre-validated by the executor before any row is pulled, so a `$name` miss here is
 //! treated as `NULL` defensively, not as a user-visible error.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::BTreeMap;
@@ -39,7 +40,7 @@ use grax_core::{
     NodeId, PropKeyId, Reservation, Value,
 };
 use grax_storage::{Catalog, QueryReadProduct};
-use grax_traverse::{EvalCell, Frame, TraverseError};
+use grax_traverse::{cell_size, value_limit, EvalCell, Frame, TraverseError};
 
 use crate::ast::{BinaryOp, Expr, ExprKind, UnaryOp};
 use crate::bind::Slot;
@@ -60,6 +61,85 @@ pub struct EvalCtx<'a, R: QueryReadProduct> {
     pub strict_properties: bool,
     /// Where `IN` keeps the lists it has hashed; without one it walks the list on each row.
     pub in_sets: Option<&'a InSets>,
+    /// How large a value the expression may build, and where what it holds meanwhile is charged.
+    pub limits: ValueLimits<'a>,
+}
+
+/// The most memory one value that an expression builds may take, and the governor that the values
+/// it holds while it goes on are charged to.
+#[derive(Clone, Copy)]
+pub struct ValueLimits<'a> {
+    max_bytes: usize,
+    governor: Option<&'a MemoryGovernor>,
+}
+
+impl<'a> ValueLimits<'a> {
+    /// For an evaluation that only reads.
+    pub const NONE: Self = Self {
+        max_bytes: usize::MAX,
+        governor: None,
+    };
+
+    /// The limits of a statement that runs under `governor`.
+    pub fn new(governor: &'a MemoryGovernor) -> Self {
+        Self {
+            max_bytes: value_limit(governor),
+            governor: Some(governor),
+        }
+    }
+
+    /// Refuses a value of `bytes` that is over the limit, before it is built.
+    fn admit(self, bytes: usize) -> Result<(), TraverseError> {
+        if bytes > self.max_bytes {
+            return Err(TraverseError::Cap("max_value_bytes"));
+        }
+        Ok(())
+    }
+
+    fn working(self) -> Working<'a> {
+        Working {
+            governor: self.governor,
+            bytes: 0,
+            charge: None,
+        }
+    }
+
+    /// Charges `cell` for as long as the result is kept.
+    fn hold(self, cell: &EvalCell) -> Result<Working<'a>, TraverseError> {
+        let mut working = self.working();
+        let bytes = cell_size(cell);
+        if bytes > 0 {
+            working.add(bytes)?;
+        }
+        Ok(working)
+    }
+}
+
+/// Values no larger than this in all are not charged while an expression holds them.
+const UNCHARGED_BYTES: usize = 64 << 10;
+
+/// The charge for what an expression holds while it evaluates more; released on drop.
+struct Working<'a> {
+    governor: Option<&'a MemoryGovernor>,
+    bytes: usize,
+    charge: Option<Reservation>,
+}
+
+impl Working<'_> {
+    fn add(&mut self, bytes: usize) -> Result<(), TraverseError> {
+        self.bytes = self.bytes.saturating_add(bytes);
+        let Some(governor) = self.governor else {
+            return Ok(());
+        };
+        if self.bytes <= UNCHARGED_BYTES {
+            return Ok(());
+        }
+        match &mut self.charge {
+            Some(charge) => charge.try_grow(self.bytes - charge.bytes())?,
+            None => self.charge = Some(governor.try_reserve(MemoryOwner::Query, self.bytes)?),
+        }
+        Ok(())
+    }
 }
 
 /// Evaluate `expr` against `frame`, producing an [`EvalCell`]. See the module doc for totality.
@@ -100,9 +180,21 @@ pub fn eval<R: QueryReadProduct>(
             eval_label_test(&base, labels, ctx)
         }
         ExprKind::ListLiteral(items) => {
+            let slots = items.len().saturating_mul(size_of::<EvalCell>());
+            ctx.limits.admit(slots)?;
+            let mut working = ctx.limits.working();
+            working.add(slots)?;
             let mut cells = Vec::with_capacity(items.len());
+            let mut size = 0usize;
             for it in items {
-                cells.push(eval(it, frame, ctx)?);
+                let cell = eval(it, frame, ctx)?;
+                let held = cell_size(&cell);
+                size = size.saturating_add(size_of::<EvalCell>().saturating_add(held));
+                ctx.limits.admit(size)?;
+                if held > 0 {
+                    working.add(held)?;
+                }
+                cells.push(cell);
             }
             let list = EvalCell::List(cells);
             // Each statement part may wrap the last one's value again, and `clone`, comparison
@@ -147,6 +239,10 @@ fn eval_case<R: QueryReadProduct>(
     ctx: &EvalCtx<'_, R>,
 ) -> Result<EvalCell, TraverseError> {
     let operand = operand.map(|e| eval(e, frame, ctx)).transpose()?;
+    let _held = operand
+        .as_ref()
+        .map(|cell| ctx.limits.hold(cell))
+        .transpose()?;
     for (when, then) in branches {
         let value = eval(when, frame, ctx)?;
         let matched = match &operand {
@@ -299,6 +395,7 @@ pub(crate) fn property_of<R: QueryReadProduct>(
         strict: false,
         strict_properties,
         in_sets: None,
+        limits: ValueLimits::NONE,
     };
     read_property(base, key, &ctx)
 }
@@ -631,6 +728,7 @@ fn eval_binary<R: QueryReadProduct>(
         _ => {}
     }
     let a = eval(lhs, frame, ctx)?;
+    let _held = ctx.limits.hold(&a)?;
     let b = eval(rhs, frame, ctx)?;
     Ok(match op {
         BinaryOp::Eq => from_trilean(pred_eq_cell(&a, &b)),
@@ -663,6 +761,10 @@ fn eval_in_list<R: QueryReadProduct>(
             return Ok(answer);
         }
     }
+    let _held = ctx.limits.hold(&needle)?;
+    if let ExprKind::ListLiteral(items) = &list.kind {
+        return in_written_list(&needle, items, frame, ctx);
+    }
     let hay = eval(list, frame, ctx)?;
     let items: Vec<EvalCell> = match hay {
         EvalCell::List(cs) => cs,
@@ -671,6 +773,36 @@ fn eval_in_list<R: QueryReadProduct>(
         _ => return Ok(bool_cell(false)),                  // non-list right side
     };
     Ok(in_items(&needle, &items))
+}
+
+/// `needle IN [..]`: each item is evaluated, compared and dropped, so no list is built. As for a
+/// list, every item is evaluated, and one nested too deep to be in a list is refused.
+fn in_written_list<R: QueryReadProduct>(
+    needle: &EvalCell,
+    items: &[Expr],
+    frame: &Frame,
+    ctx: &EvalCtx<'_, R>,
+) -> Result<EvalCell, TraverseError> {
+    let mut nesting = Ok(());
+    let mut found = false;
+    let mut any_unknown = false;
+    for item in items {
+        let item = eval(item, frame, ctx)?;
+        nesting = nesting.and_then(|()| within_depth(&item, deeper(0)?));
+        if nesting.is_ok() && !found {
+            match pred_eq_cell(needle, &item) {
+                Trilean::True => found = true,
+                Trilean::Unknown => any_unknown = true,
+                Trilean::False => {}
+            }
+        }
+    }
+    nesting?;
+    Ok(if any_unknown && !found {
+        null()
+    } else {
+        bool_cell(found)
+    })
 }
 
 fn in_items(needle: &EvalCell, items: &[EvalCell]) -> EvalCell {
@@ -1110,9 +1242,14 @@ fn arith_add<R: QueryReadProduct>(
 ) -> Result<EvalCell, TraverseError> {
     if let (Some(x), Some(y)) = (scalar(a), scalar(b)) {
         if matches!(x, Value::Str(_)) || matches!(y, Value::Str(_)) {
-            // string concat: stringify a scalar operand.
-            if let (Some(sx), Some(sy)) = (stringify(x), stringify(y)) {
-                return Ok(EvalCell::Value(Value::Str(format!("{sx}{sy}"))));
+            // string concat: a scalar operand joins as its text.
+            if let (Some(sx), Some(sy)) = (text_of(x), text_of(y)) {
+                let bytes = sx.len().saturating_add(sy.len());
+                ctx.limits.admit(bytes)?;
+                let mut joined = String::with_capacity(bytes);
+                joined.push_str(&sx);
+                joined.push_str(&sy);
+                return Ok(EvalCell::Value(Value::Str(joined)));
             }
         }
     }
@@ -1166,16 +1303,17 @@ fn as_f64(v: &Value) -> Option<f64> {
     }
 }
 
-fn stringify(v: &Value) -> Option<String> {
+/// The text a scalar joins as; a text is borrowed.
+fn text_of(v: &Value) -> Option<Cow<'_, str>> {
     match v {
-        Value::Str(s) => Some(s.clone()),
-        Value::Int(i) => Some(i.to_string()),
+        Value::Str(s) => Some(Cow::Borrowed(s)),
+        Value::Int(i) => Some(Cow::Owned(i.to_string())),
         Value::Float(f) => {
             let mut text = String::new();
             append_float(&mut text, *f);
-            Some(text)
+            Some(Cow::Owned(text))
         }
-        Value::Bool(b) => Some(b.to_string()),
+        Value::Bool(b) => Some(Cow::Owned(b.to_string())),
         _ => None,
     }
 }

@@ -23,9 +23,9 @@ use grax_core::{
 use grax_storage::StorageError;
 use grax_topology::TopologyError;
 use grax_traverse::{
-    check_control, map_write_error, Caps, CollectProfile, EvalCell, ExecCtx, Frame, NoProfile,
-    OpId, Operator, Predicate, Predicate as KeepFn, ProfileSink, ProjectFn, ResultRow, ScopeMark,
-    SingleRow, Timed, TraverseError,
+    cell_size, check_control, map_write_error, value_limit, Caps, CollectProfile, EvalCell,
+    ExecCtx, Frame, NoProfile, OpId, Operator, Predicate, Predicate as KeepFn, ProfileSink,
+    ProjectFn, ResultRow, ScopeMark, SingleRow, Timed, TraverseError,
 };
 
 /// The 17 V1 root names: the crate root's public surface before the V2 additions.
@@ -116,6 +116,9 @@ const CONTROL_ITEMS: [&str; 1] = ["check_control"];
 
 /// Folding an aggregation in parts.
 const PART_ITEMS: [&str; 3] = ["Folded", "Parts", "LabelRangeScan"];
+
+/// What a value takes in memory, and what a built one may.
+const SIZE_ITEMS: [&str; 2] = ["cell_size", "value_limit"];
 
 /// The root's test-only names, each under `CONTROL_GATE`.
 const GATED_ITEMS: [&str; 2] = ["control_test", "cursor_liveness"];
@@ -355,6 +358,23 @@ fn check_control_takes_the_signals_alone() {
         check_control(Some(&cancel), None),
         Err(TraverseError::Cancelled)
     ));
+}
+
+// ---- sizes --------------------------------------------------------------------------------
+
+/// `eval.rs` in `grax-query`: what a built value may take, and what one takes.
+#[test]
+fn value_sizes_are_measured_and_limited() {
+    let text = EvalCell::Value(Value::Str("abcd".to_owned()));
+    assert_eq!(cell_size(&text), 4);
+    // A governor is only a count, so a large budget allocates nothing.
+    for (budget, limit) in [
+        (1 << 20, 4 << 20),
+        (128 << 20, 8 << 20),
+        (1 << 40, 64 << 20),
+    ] {
+        assert_eq!(value_limit(&MemoryGovernor::new(budget)), limit);
+    }
 }
 
 // ---- Caps ----------------------------------------------------------------------------------
@@ -1050,16 +1070,17 @@ fn every_root_export_is_mirrored() {
         .chain(STORED_COUNT_ITEMS.iter())
         .chain(CONTROL_ITEMS.iter())
         .chain(PART_ITEMS.iter())
+        .chain(SIZE_ITEMS.iter())
         .map(|s| s.to_string())
         .collect();
     assert_eq!(
         exports, expected,
-        "the crate root is exactly the §1a surface plus the V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7, V8, V9, stored-count, control and part names"
+        "the crate root is exactly the §1a surface plus the V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7, V8, V9, stored-count, control, part and size names"
     );
     assert_eq!(
         exports.len(),
-        70,
-        "V1, V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7, V8, V9, stored-count, control and part names do not overlap"
+        72,
+        "V1, V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7, V8, V9, stored-count, control, part and size names do not overlap"
     );
 }
 

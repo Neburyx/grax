@@ -8,7 +8,7 @@ use grax_core::{MemoryOwner, Reservation, Value};
 
 use crate::cell::EvalCell;
 use crate::error::TraverseError;
-use crate::exec::{ExecCtx, OpId, Operator};
+use crate::exec::{value_limit, ExecCtx, OpId, Operator};
 use crate::frame::{cell_bytes, Frame};
 use crate::pipe::ProjectFn;
 use crate::profile::ProfileSink;
@@ -300,13 +300,21 @@ impl<P: ProfileSink> ApplyUnwind<'_, P> {
             Source::Computed(UnwindExpr::Value(value)) => value(frame)?,
             Source::Computed(UnwindExpr::List { len, item }) => {
                 Self::charge(reservation, ctx, *len as u64, 2 * size_of::<Value>())?;
+                let limit = value_limit(ctx.governor);
+                if len.saturating_mul(size_of::<EvalCell>()) > limit {
+                    return Err(TraverseError::Cap("max_value_bytes"));
+                }
                 let mut cells = Vec::new();
+                let mut size = 0usize;
                 for index in 0..*len {
                     ctx.check_control()?;
                     let cell = item(index, frame)?;
-                    let bytes = size_of::<EvalCell>()
-                        .saturating_add(cell_bytes(&cell, 0)?)
-                        .saturating_mul(2);
+                    let cell_size = size_of::<EvalCell>().saturating_add(cell_bytes(&cell, 0)?);
+                    size = size.saturating_add(cell_size);
+                    if size > limit {
+                        return Err(TraverseError::Cap("max_value_bytes"));
+                    }
+                    let bytes = cell_size.saturating_mul(2);
                     Self::charge(reservation, ctx, *len as u64, bytes)?;
                     cells.push(cell);
                 }

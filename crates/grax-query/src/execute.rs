@@ -61,7 +61,7 @@ use crate::bind::{
 };
 use crate::eval::{
     eval, eval_predicate, pred_eq_cell, property_of, read_edge_prop, read_node_prop, EvalCtx,
-    InSets, ParameterSets,
+    InSets, ParameterSets, ValueLimits,
 };
 use crate::explain::render_plan_with_caps;
 use crate::label_bitmap::LabelBitmaps;
@@ -4673,6 +4673,7 @@ where
         let db = self.db;
         let writing = self.writing;
         let in_sets = self.in_sets();
+        let limits = self.value_limits();
         Box::new(move |index, frame: &Frame| {
             let ectx = EvalCtx {
                 view,
@@ -4683,6 +4684,7 @@ where
                 strict: writing,
                 strict_properties: writing,
                 in_sets: Some(&in_sets),
+                limits,
             };
             eval(&items[index], frame, &ectx)
         })
@@ -4728,6 +4730,7 @@ where
             })
             .collect();
         let in_sets = self.in_sets();
+        let limits = self.value_limits();
         Box::new(move |frame: &Frame| -> Result<bool, TraverseError> {
             let ectx = EvalCtx {
                 view,
@@ -4738,6 +4741,7 @@ where
                 strict: false,
                 strict_properties,
                 in_sets: Some(&in_sets),
+                limits,
             };
             for (c, (reads, told)) in checks.iter().zip(&read_anyway) {
                 let reads = *reads || told.as_ref().is_some_and(|told| told.get());
@@ -4790,6 +4794,7 @@ where
         let db = self.db;
         let strict_properties = self.writing;
         let in_sets = self.in_sets();
+        let limits = self.value_limits();
         Box::new(move |frame: &Frame| -> Result<bool, TraverseError> {
             let ectx = EvalCtx {
                 view,
@@ -4800,6 +4805,7 @@ where
                 strict: false,
                 strict_properties,
                 in_sets: Some(&in_sets),
+                limits,
             };
             Ok(eval_predicate(&predicate, frame, &ectx)? == Trilean::True)
         })
@@ -4855,6 +4861,10 @@ where
         }
     }
 
+    fn value_limits(&self) -> ValueLimits<'t> {
+        ValueLimits::new(self.governor)
+    }
+
     fn project_fn(&self, expr: Expr) -> ProjectFn<'t> {
         self.eval_fn(expr, false)
     }
@@ -4885,6 +4895,7 @@ where
         let db = self.db;
         let strict_properties = self.writing;
         let in_sets = self.in_sets();
+        let limits = self.value_limits();
         Box::new(move |frame: &Frame| {
             let ectx = EvalCtx {
                 view,
@@ -4895,6 +4906,7 @@ where
                 strict,
                 strict_properties,
                 in_sets: Some(&in_sets),
+                limits,
             };
             eval(&expr, frame, &ectx)
         })
@@ -4911,6 +4923,7 @@ where
         let db = self.db;
         let strict = self.writing && !self.terminal;
         let in_sets = self.in_sets();
+        let limits = self.value_limits();
         Box::new(move |frame: &Frame| {
             let ectx = EvalCtx {
                 view,
@@ -4921,6 +4934,7 @@ where
                 strict,
                 strict_properties: true,
                 in_sets: Some(&in_sets),
+                limits,
             };
             eval(&expr, frame, &ectx)
         })
@@ -5763,6 +5777,7 @@ where
             strict: false,
             strict_properties: self.writing,
             in_sets: None,
+            limits: self.value_limits(),
         };
         match eval(expr, &frame, &ectx)? {
             grax_traverse::EvalCell::Value(Value::Int(n)) if n >= 0 => Ok(n as u64),

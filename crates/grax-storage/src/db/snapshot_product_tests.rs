@@ -3239,6 +3239,42 @@ fn removed_relationships_neither_end_a_source_early_nor_cost_more_than_a_bounded
 }
 
 #[test]
+fn a_share_is_charged_for_its_cursor_once_and_for_its_iterator_once() {
+    let owned = owned_db("shared-charge", WriteLimits::default());
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    let made = sources(db, &[2, 2, 2]);
+    let view = db.snapshot_read().unwrap();
+    // Room for two of the four a pair of shares asks for, and one more.
+    let governor = MemoryGovernor::new(3 * 4096);
+    let held = || governor.in_use_by(MemoryOwner::Query);
+    let open = |share: &mut AdjShare, of: usize| {
+        view.shared_cursor(share, true, made[of].0 .0, None, Some(&governor))
+    };
+
+    let (mut outer, mut inner) = (AdjShare::default(), AdjShare::default());
+    let mut first = open(&mut outer, 0).unwrap();
+    assert!(first.next().is_some());
+    assert_eq!(held(), 4096);
+    // A cursor open meanwhile, as under a nested expansion, has a charge of its own.
+    open(&mut inner, 0).unwrap().for_each(drop);
+    assert_eq!(held(), 2 * 4096);
+    drop(first);
+    for of in [1, 2, 0] {
+        open(&mut outer, of).unwrap().for_each(drop);
+        assert_eq!(held(), 3 * 4096, "cursor open or not");
+    }
+    assert!(matches!(
+        open(&mut inner, 1),
+        Err(StorageError::Resource(_))
+    ));
+    drop(outer);
+    assert_eq!(held(), 4096);
+    drop(inner);
+    assert_eq!(held(), 0);
+}
+
+#[test]
 fn a_shared_iterator_reports_a_failed_read_and_is_let_go_with_its_share() {
     let owned = owned_db("shared-release", WriteLimits::default());
     let borrowed = owned.borrow();

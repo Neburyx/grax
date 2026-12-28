@@ -136,7 +136,8 @@ impl<P: ProfileSink, T: Topology + ?Sized> Operator<P> for Expand<'_, P, T> {
 #[cfg(test)]
 mod tests {
     use grax_core::{
-        Direction, EdgeId, EdgeRef, MemoryGovernor, MemoryOwner, NodeId, PropMap, RelTypeId,
+        CancellationToken, Direction, EdgeId, EdgeRef, MemoryGovernor, MemoryOwner, NodeId,
+        PropMap, RelTypeId,
     };
     use grax_storage::Database;
     use grax_testkit::{
@@ -348,6 +349,28 @@ mod tests {
         assert!(held() > 0);
         drop(op);
         assert_eq!(held(), 0);
+
+        // Cancelled between two rows, the operator still alive.
+        let token = CancellationToken::new();
+        let cancelled = ExecCtx::new(&profile, &gov, Caps::default()).with_cancel(token.clone());
+        // Enough sources for the operator to come to its own check.
+        let input = seed(from.repeat(200));
+        let mut op = expand(1, input, &topo, 0, 1, Direction::Outgoing, None);
+        let mut frame = Frame::new(3, 8);
+        assert!(op.next(&mut frame, &cancelled).expect("pull"));
+        assert!(held() > 0);
+        token.cancel();
+        let stopped = loop {
+            match op.next(&mut frame, &cancelled) {
+                Ok(true) => {}
+                other => break other,
+            }
+        };
+        assert!(
+            matches!(stopped, Err(TraverseError::Cancelled)),
+            "{stopped:?}"
+        );
+        assert_eq!(held(), 0, "the operator is still alive");
 
         // An input that fails after its sources.
         let input = Box::new(Then(seed(from.clone()), Failing));

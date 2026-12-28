@@ -630,6 +630,9 @@ pub trait TopologyReadProduct: topology_read_private::Sealed + Sized {
     /// As [`Self::out_cursor`] or [`Self::in_cursor`], for one source of an expansion that holds
     /// `share` for this direction. A snapshot may read the sources after the first through one
     /// iterator; a write transaction reads each as usual.
+    ///
+    /// A snapshot's cursor is charged to `share`, not to itself: one cursor at a time per share,
+    /// and `share` outlives it.
     fn shared_cursor(
         &self,
         share: &mut AdjShare,
@@ -1087,14 +1090,17 @@ impl TopologyReadProduct for SnapshotRead {
         ty: Option<u32>,
         governor: Option<&MemoryGovernor>,
     ) -> Result<AdjCursor, StorageError> {
-        // For the iterator kept between sources, which the second source opens; each cursor
-        // charges itself besides.
+        // One charge for the iterator kept between sources, which the second source opens, and
+        // one for the cursor, which the first takes and every later one goes on under.
         let kept = if share.charge.is_none() && share.iterator.used() {
             reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?
         } else {
             None
         };
-        let charge = reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?;
+        let own = match share.cursor {
+            None => reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?,
+            Some(_) => None,
+        };
         let family = if outgoing { CfId::OutAdj } else { CfId::InAdj };
         let lo = tables::k_out(node, ty.unwrap_or(0), 0);
         let hi = tables::k_out(node, ty.unwrap_or(u32::MAX), u64::MAX);
@@ -1102,7 +1108,8 @@ impl TopologyReadProduct for SnapshotRead {
             .lease()
             .traverse_shared(&share.iterator, family, &lo, &hi)?;
         share.charge = share.charge.take().or(kept);
-        Ok(AdjCursor::stream(cursor, charge, decode_adj_entry))
+        share.cursor = share.cursor.take().or(own);
+        Ok(AdjCursor::stream(cursor, None, decode_adj_entry))
     }
 
     fn out_cursor(
@@ -2043,12 +2050,15 @@ impl<'txn> LocalCursorCore<'txn> {
     }
 }
 
-/// What an expansion keeps from one source to the next, for one direction. Dropping it lets go
-/// of the iterator and its charge.
+/// What an expansion keeps from one source to the next, for one direction: an iterator and the
+/// charges. Dropping it lets all of it go.
 #[derive(Default)]
 pub struct AdjShare {
     iterator: kv::owner::SharedIterator,
+    /// For the kept iterator.
     charge: Option<Reservation>,
+    /// For the source's cursor, taken once and not again for each source.
+    cursor: Option<Reservation>,
 }
 
 /// How an adjacency-shaped cursor reads one entry of its family into `(edge, other, type)`.

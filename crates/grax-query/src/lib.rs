@@ -61,10 +61,11 @@ pub use dispatch::{
 pub use eval::{eval, eval_predicate, EvalCtx, InSets};
 pub use execute::{
     drive_plan_into_sink, execute, execute_chunked_into_sink, execute_chunked_into_sink_logged,
-    execute_chunked_into_sink_logged_product, execute_chunked_into_sink_product, execute_into_sink,
-    execute_into_sink_product, execute_logged, execute_logged_controlled,
-    execute_logged_controlled_product, execute_logged_product, execute_on_threads, execute_product,
-    execute_profile, execute_profile_and_commit, execute_profile_and_commit_controlled,
+    execute_chunked_into_sink_logged_on, execute_chunked_into_sink_logged_product,
+    execute_chunked_into_sink_product, execute_into_sink, execute_into_sink_product,
+    execute_logged, execute_logged_controlled, execute_logged_controlled_product,
+    execute_logged_product, execute_on_threads, execute_product, execute_profile,
+    execute_profile_and_commit, execute_profile_and_commit_controlled,
     execute_profile_and_commit_logged, execute_profile_and_commit_logged_controlled,
     execute_profile_controlled, execute_profile_logged, execute_profile_logged_controlled,
     execute_profile_logged_controlled_product, execute_profile_logged_product,
@@ -76,6 +77,7 @@ pub use execute::{
     execute_write_product, ChunkSink, ExecError, ExecSink, ResultSet, StatementRecords,
 };
 pub use explain::{render_plan, render_plan_logged, PlanArg, PlanDocument, PlanNode};
+pub use parallel::{QueryThreads, LEAST_SPLIT_THREADS};
 // Re-export the traversal `Caps` construction so a downstream crate that only depends on `grax-query`
 // (e.g. `grax-server`'s writer-lane dispatch job, Phase 5 Slice 14c) can supply the standard
 // `Caps::default()`, or sub-slice 4b's plan-conditional [`default_caps_for`]/

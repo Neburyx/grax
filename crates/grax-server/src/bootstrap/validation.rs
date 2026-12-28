@@ -164,6 +164,20 @@ impl ValidatedBootstrapPlan {
         self.candidate.config().backup_root.as_deref()
     }
 
+    /// The threads one statement may use.
+    pub fn query_threads(&self) -> usize {
+        usize::try_from(self.candidate.config().query_threads).unwrap_or(usize::MAX)
+    }
+
+    /// The threads all statements may use between them beside their own; unless set, one fewer
+    /// than the machine's cores.
+    pub fn query_extra_threads(&self) -> usize {
+        match self.candidate.config().query_extra_threads {
+            Some(extra) => usize::try_from(extra).unwrap_or(usize::MAX),
+            None => std::thread::available_parallelism().map_or(0, |cores| cores.get() - 1),
+        }
+    }
+
     /// Project the already-validated loopback gRPC listener configuration.
     pub fn grpc_config(&self) -> GrpcConfig {
         self.candidate.config().grpc_config()

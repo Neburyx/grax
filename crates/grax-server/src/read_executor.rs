@@ -6,7 +6,7 @@
 //! (never before — a read waiting on the permit holds no snapshot, so the shared
 //! `max_open_read_txns` registry is never oversubscribed by queued reads) and streams owned
 //! [`grax_core::RowBatch`]es over a per-query bounded channel to a [`ServerReadHandle`]. The drive
-//! itself is the ONE canonical [`grax::drive_chunked_read`] recipe the embedded streaming path also
+//! itself is the ONE canonical [`grax::drive_chunked_read_on`] recipe the embedded streaming path also
 //! uses — there is no divergent second engine.
 //!
 //! **Admission (Slice 10b) fronts this core** ([`crate::admission`]): before acquiring an execution
@@ -56,15 +56,16 @@ use std::num::NonZeroUsize;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::Pin;
 use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use grax::{drive_chunked_read, ActiveServiceGuard, Database, Error as GraxError};
+use grax::{drive_chunked_read_on, ActiveServiceGuard, Database, Error as GraxError};
 use grax_core::{
     CancellationToken, Deadline, ErrorCode, Reservation, ResourceLimit, RowBatch, StatementFailure,
     Value,
 };
+use grax_query::QueryThreads;
 use grax_query::{
     dispatch_parsed_statement, execute_dispatched_statement, log_query_panic, parse_statement,
     ChunkSink, DispatchError, ParseError, ParsedStatement, QueryLogCtx, StatementClass,
@@ -991,6 +992,8 @@ pub(crate) struct ServerReadExecutor {
     /// check that reads it.
     #[cfg(feature = "occupier-hold")]
     occupier_hold: Arc<Mutex<Option<Arc<OccupierHold>>>>,
+    /// The threads the reads may split their folds over, if the service was given any.
+    pub(crate) query_threads: OnceLock<Arc<QueryThreads>>,
 }
 
 impl ServerReadExecutor {
@@ -1019,6 +1022,7 @@ impl ServerReadExecutor {
             hook: TestHook::default(),
             #[cfg(feature = "occupier-hold")]
             occupier_hold: Arc::new(Mutex::new(None)),
+            query_threads: OnceLock::new(),
         }
     }
 
@@ -1415,6 +1419,7 @@ impl ServerReadExecutor {
             parsed,
             params,
             cancel: task_cancel,
+            query_threads: self.query_threads.get().cloned(),
             slow_client_timeout: self.slow_client_timeout,
             request_id: owned_request_id,
             terminal_authority,
@@ -2019,6 +2024,7 @@ struct StreamingReadUnwindOwner {
     parsed: ParsedStatement,
     params: ChargedParams,
     cancel: CancellationToken,
+    query_threads: Option<Arc<QueryThreads>>,
     /// The maximum continuous-full duration before the output sink cancels this read.
     slow_client_timeout: Duration,
     /// The owned correlation id (Phase 5 Slice 16a), threaded onto the read thread so the query-log
@@ -2146,7 +2152,7 @@ fn run_server_read(mut owner: StreamingReadUnwindOwner, #[cfg(test)] hook: TestH
                 #[cfg(test)]
                 hook: &hook,
             };
-            let drive = drive_chunked_read(
+            let drive = drive_chunked_read_on(
                 snapshot,
                 &owner.src,
                 &owner.parsed,
@@ -2155,6 +2161,7 @@ fn run_server_read(mut owner: StreamingReadUnwindOwner, #[cfg(test)] hook: TestH
                 &owner.cancel,
                 owner.request_id.as_deref(),
                 &mut sink,
+                owner.query_threads.clone(),
             );
             let result = if let Some(error) = sink.name_error.take() {
                 Err(ServerReadError::NameTable(error))

@@ -29,7 +29,7 @@ use grax_core::{
 };
 #[cfg(test)]
 use grax_core::{PropMap, PublicPlanArg, PublicPlanNode, ResultCell};
-use grax_query::{parse_statement, ParseError, StatementClass};
+use grax_query::{parse_statement, ParseError, QueryThreads, StatementClass};
 use grax_storage::{IndexState, JobKind, StorageError};
 use tokio::sync::oneshot;
 
@@ -1761,6 +1761,17 @@ impl ExecutionService {
             return Err(root);
         }
         self.backup_root.set(root)
+    }
+
+    /// Lets the service's plain reads split their folds over `threads`. Gives them back if it
+    /// already has some.
+    pub fn adopt_query_threads(&self, threads: Arc<QueryThreads>) -> Result<(), Arc<QueryThreads>> {
+        self.read_executor.query_threads.set(threads)
+    }
+
+    /// The threads given to [`ExecutionService::adopt_query_threads`], if any.
+    pub fn query_threads(&self) -> Option<&Arc<QueryThreads>> {
+        self.read_executor.query_threads.get()
     }
 
     /// The directory given to [`ExecutionService::adopt_backup_root`], if any.

@@ -90,7 +90,7 @@ pub use grax_traverse::{Frame, IntoTarget, NoProfile, Plan, Predicate, VarTarget
 /// producer AND grax-server's semaphore-bounded `spawn_blocking` read executor both funnel through
 /// this one function, so there is a single execution/hydration engine (never a divergent second
 /// path). Parse once and open the snapshot beforehand; this borrows both and owns neither.
-pub use producer::drive_chunked_read;
+pub use producer::{drive_chunked_read, drive_chunked_read_on};
 /// The **streaming** result of a query: a channel-backed consumer handle over a bounded producer
 /// thread ([`Session::stream`]/[`ReadTxn::stream`]). Drain it batch-by-batch with
 /// [`ResultSet::next_batch`]; on the successful/idle path it holds one read snapshot for its whole

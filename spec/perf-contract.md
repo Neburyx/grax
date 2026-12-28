@@ -100,8 +100,8 @@ store cache (fixed)  +  read-executor query reservations  +  output channels
   the node scan is seen to end (a `LIMIT` that stops pulling does not), when a read goes to the
   engine for an earlier node (one served from a kept record does not), and at the end of the
   statement. While a statement waits for its client, it stays.
-- **Open adjacency cursors are charged only on query threads.** Where a statement is folded on
-  several threads, their adjacency cursors are charged (4,096 nominal bytes each, and as much for an
+- **Open adjacency cursors are charged only on query threads.** Where a statement is folded in
+  pieces for several threads, their adjacency cursors are charged (4,096 nominal bytes each, and as much for an
   iterator an expansion keeps; an expansion holds both until its input ends). On the statement's own
   thread, when it is not folding a split statement, they are not charged; they follow the number of
   open cursors, not the amount of data. A known limit: the governor is not connected to the topology

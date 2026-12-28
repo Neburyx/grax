@@ -1,7 +1,9 @@
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use grax_core::{CancellationToken, MemoryGovernor, PropMap, Value};
@@ -9,15 +11,20 @@ use grax_storage::{Database, RefCatalog};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_topology::StoreProductTopology;
 use grax_traverse::control_test::take_group_openings;
-use grax_traverse::{Caps, Folded, TraverseError};
+use grax_traverse::{Caps, Folded, NoProfile, TraverseError};
 
-use super::{Failed, Halt, Scanned};
+use super::{Failed, Halt, QueryThreads, Scanned};
 use crate::node_grouping::tests::PROVEN;
-use crate::{execute_on_threads, parse_statement, prepare_statement, ExecError};
+use crate::{
+    execute_chunked_into_sink_logged_on, execute_on_threads, parse_statement, prepare_statement,
+    ChunkSink, ExecError, QueryLogCtx,
+};
 
 thread_local! {
     /// Stands in for [`super::LEADING_ROWS`].
     pub(super) static LEADING: Cell<Option<u64>> = const { Cell::new(None) };
+    /// Stands in for [`super::LEAST_SPLIT_NODES`].
+    pub(super) static LEAST_NODES: Cell<Option<u64>> = const { Cell::new(None) };
     pub(super) static FAILING: Cell<&'static [usize]> = const { Cell::new(&[]) };
     pub(super) static CANCEL_AT: Cell<Option<usize>> = const { Cell::new(None) };
     /// The parts this thread has taken in.
@@ -47,6 +54,8 @@ pub(super) struct Faults {
     after_held: Option<usize>,
     /// Set once a fold is held.
     held: Option<&'static AtomicBool>,
+    /// The statement's thread panics as it takes in this chunk, its threads still running.
+    absorb_panic_at: Option<usize>,
 }
 
 fn wait_for(done: impl Fn() -> bool) {
@@ -58,6 +67,10 @@ fn wait_for(done: impl Fn() -> bool) {
 }
 
 impl Faults {
+    pub(super) fn absorb(self, chunk: usize) {
+        assert!(self.absorb_panic_at != Some(chunk), "secret {chunk}");
+    }
+
     pub(super) fn lead(self, chunk: usize) {
         assert!(self.lead_panic_at != Some(chunk), "secret {chunk}");
     }
@@ -217,6 +230,154 @@ fn run_charging(
         None,
     )
     .map(|result| format!("{:?}", result.rows))
+}
+
+#[derive(Default)]
+struct Rows(Vec<Vec<grax_core::ResultCell>>);
+
+impl ChunkSink for Rows {
+    fn columns(&mut self, _columns: Vec<String>) {}
+
+    fn batch(&mut self, batch: grax_core::RowBatch) {
+        self.0.extend(batch.into_rows());
+    }
+}
+
+/// The rows of `src` as a server with `threads` reads it.
+fn run_shared(
+    db: &Database,
+    src: &str,
+    threads: &Arc<QueryThreads>,
+    cancel: Option<&CancellationToken>,
+) -> Result<String, ExecError> {
+    let governor = MemoryGovernor::new(1 << 26);
+    let read = db.snapshot_read().unwrap();
+    let prepared = prepare_statement(&parse_statement(src).unwrap(), &read).unwrap();
+    let topology = StoreProductTopology::new(read);
+    let catalog = RefCatalog::new(topology.read());
+    let params = HashMap::new();
+    let mut rows = Rows::default();
+    PARTS.set(0);
+    SEEN.set((0, 0, 0));
+    let result = execute_chunked_into_sink_logged_on(
+        src,
+        &prepared.physical,
+        &prepared.scopes,
+        topology.read(),
+        &topology,
+        &catalog,
+        &params,
+        db.database_id(),
+        &governor,
+        Caps::default(),
+        cancel.cloned(),
+        NonZeroUsize::MIN,
+        &NoProfile,
+        QueryLogCtx::with_request_id(None),
+        &mut rows,
+        Some(Arc::clone(threads)),
+    );
+    assert_eq!(governor.in_use(), 0, "{src}");
+    result.map(|()| format!("{:?}", rows.0))
+}
+
+#[test]
+fn what_is_free_is_taken_in_fours_or_more_and_given_back() {
+    let threads = QueryThreads::new(8, 5);
+    let held = threads.take(8).unwrap();
+    assert_eq!((held.extra, threads.free()), (5, 0));
+    assert!(threads.take(8).is_none());
+    drop(held);
+    assert_eq!((threads.free(), threads.splits()), (5, 1));
+    let few = QueryThreads::new(8, 2);
+    assert!(few.take(8).is_none());
+    assert_eq!((few.free(), few.splits()), (2, 0));
+}
+
+#[test]
+fn a_server_s_threads_give_the_same_rows_whether_any_are_free() {
+    films(|db| {
+        LEADING.set(Some(16));
+        LEAST_NODES.set(Some(0));
+        for src in [QUERIES[1], QUERIES[2]] {
+            let one = run_shared(db, src, &Arc::new(QueryThreads::new(1, 7)), None).unwrap();
+            // None free, too few free for a split, and enough.
+            for (extra, workers) in [(0, 1), (2, 1), (7, 8)] {
+                let threads = Arc::new(QueryThreads::new(8, extra));
+                assert_eq!(run_shared(db, src, &threads, None).unwrap(), one, "{src}");
+                assert!(PARTS.get() > 1, "{src}");
+                assert_eq!(SEEN.get().0, workers, "{src}: {extra} free");
+                assert_eq!(threads.splits(), u64::from(workers > 1));
+                assert_eq!(threads.free(), extra);
+            }
+        }
+        // Set to fewer than four, or a label under the least, nothing is cut at all.
+        for (each, least) in [(2, Some(0)), (3, Some(0)), (8, None)] {
+            LEAST_NODES.set(least);
+            let threads = Arc::new(QueryThreads::new(each, 7));
+            run_shared(db, QUERIES[1], &threads, None).unwrap();
+            assert_eq!((PARTS.get(), threads.splits()), (0, 0), "{each} {least:?}");
+        }
+        LEAST_NODES.set(None);
+        LEADING.set(None);
+    });
+}
+
+#[test]
+fn a_server_s_threads_are_given_back_however_a_statement_ends() {
+    films(|db| {
+        LEADING.set(Some(16));
+        LEAST_NODES.set(Some(0));
+        let threads = Arc::new(QueryThreads::new(8, 7));
+        let run = |cancel: Option<&CancellationToken>| {
+            catch_unwind(AssertUnwindSafe(|| {
+                run_shared(db, QUERIES[1], &threads, cancel)
+            }))
+        };
+        let given_back = |ended: &str| assert_eq!(threads.free(), 7, "{ended}");
+
+        FAILING.set(&[20]);
+        assert!(run(None).unwrap().is_err());
+        given_back("error");
+        FAILING.set(&[]);
+
+        CANCEL_AT.set(Some(30));
+        assert!(run(Some(&CancellationToken::new())).unwrap().is_err());
+        given_back("cancel");
+        CANCEL_AT.set(None);
+
+        for (faults, ended) in [
+            (
+                Faults {
+                    panic_at: &[20],
+                    ..Faults::default()
+                },
+                "a worker's panic",
+            ),
+            (
+                Faults {
+                    lead_panic_at: Some(0),
+                    ..Faults::default()
+                },
+                "a panic in the lead",
+            ),
+            (
+                Faults {
+                    absorb_panic_at: Some(20),
+                    ..Faults::default()
+                },
+                "a panic of the statement's thread while it holds them",
+            ),
+        ] {
+            FAULTS.set(faults);
+            assert!(run(None).is_err(), "{ended}");
+            given_back(ended);
+        }
+        FAULTS.set(Faults::default());
+        assert_eq!(threads.splits(), 4);
+        LEAST_NODES.set(None);
+        LEADING.set(None);
+    });
 }
 
 const QUERIES: [&str; 6] = [
@@ -460,18 +621,23 @@ fn a_cancel_ends_a_split_fold_whatever_its_callbacks_do() {
         });
         let token = CancellationToken::new();
         let _blocking = token.register(|| wait_for(|| ENDED.load(Ordering::SeqCst)));
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
+        let cancelling = token.clone();
+        let canceller = std::thread::Builder::new()
+            // A statement thread's name: the thread check reads this file and lists every other.
+            .name("grax-query".to_owned())
+            .stack_size(grax_core::STATEMENT_THREAD_STACK_BYTES)
+            .spawn(move || {
                 wait_for(|| HELD.load(Ordering::SeqCst));
-                token.cancel();
-            });
-            let (result, _) = run(db, QUERIES[1], 8, 1 << 26, Some(&token));
-            ENDED.store(true, Ordering::SeqCst);
-            assert!(matches!(
-                result,
-                Err(ExecError::Traverse(TraverseError::Cancelled))
-            ));
-        });
+                cancelling.cancel();
+            })
+            .unwrap();
+        let (result, _) = run(db, QUERIES[1], 8, 1 << 26, Some(&token));
+        ENDED.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            result,
+            Err(ExecError::Traverse(TraverseError::Cancelled))
+        ));
+        canceller.join().unwrap();
         FAULTS.set(Faults::default());
         LEADING.set(None);
     });

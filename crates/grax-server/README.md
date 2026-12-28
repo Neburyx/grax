@@ -91,12 +91,30 @@ that starts its own service reads the setting from `ValidatedBootstrapPlan::back
 to a hosted service with `ExecutionService::adopt_backup_root`. Backups are taken under it as
 described in "Operator operations".
 
+`query.threads`, the most threads one statement may use, and `query.extra_threads`, the most that all
+statements may use between them beside their own, are set in the configuration file only.
+`query.threads` is from 1 to 16, 1 by default. `query.extra_threads` is from 0 to 1024, one fewer
+than the machine's cores by default. Nothing is split below 4 threads: with `query.threads` at 2 or 3,
+or with fewer than 3 extra threads, every statement runs on one thread, and the server says so as it
+starts, in the line `event=query_threads` that gives both numbers.
+
+What may be split is an aggregation in a plain read, over the scan of one label of 100,000 nodes or
+more and the expansions from it. Writes, `EXPLAIN`, `PROFILE` and reads in a write transaction are
+not split. A statement takes what is free and never waits for more: with fewer than 3 free, it runs on
+its own thread. The threads work within the same memory budget, and a statement that is refused memory
+is run again on one thread. A `Float` sum or average of a split statement can differ in its last
+digits from one thread's. Code that starts its own service gives it
+`ExecutionService::adopt_query_threads`.
+
 ```toml
 config_version = 1
 
 [storage]
 close_time_limit_ms = 30000
 backup_root = "backups"
+
+[query]
+threads = 4
 ```
 
 The exit numbers, with the name the `event=failed` and `event=exit` lines give them in `exit=`:

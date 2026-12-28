@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 
 use grax_core::panic_relay::{self, Caught};
 use grax_core::{
@@ -39,13 +39,19 @@ use crate::Slot;
 const CHUNKS: usize = 64;
 /// The most threads one statement starts, whatever it may use.
 const MOST_THREADS: usize = 16;
+/// The least threads a server's statement is split for, and the fewest nodes of the label it
+/// scans. From timings on one machine, on 1, 2 and 4 threads: a grouping over an expansion took
+/// 441, 505 to 540 and 252 ms; a grouped label scan 160, 164 to 222 and 64. Three were not timed,
+/// nor any label under 650,000 nodes. Another system may move both.
+pub const LEAST_SPLIT_THREADS: usize = 4;
+const LEAST_SPLIT_NODES: u64 = 100_000;
 /// The rows the statement's own thread folds before others start.
 const LEADING_ROWS: u64 = 16_384;
 
 /// That the statement may fold on `threads` threads, and the snapshot they fork.
 pub(crate) struct SplitBy<'t> {
     pub(crate) read: &'t SnapshotRead,
-    pub(crate) threads: usize,
+    pub(crate) threads: Threads,
 }
 
 /// The label whose scan the input stands on, if it is that scan and expansions from it.
@@ -104,7 +110,7 @@ impl Scanned {
 /// The parts of one aggregation.
 pub(crate) struct Split<'t> {
     pub(crate) read: &'t SnapshotRead,
-    pub(crate) threads: usize,
+    pub(crate) threads: Threads,
     pub(crate) label: LabelId,
     pub(crate) plan: SplitPlan,
     pub(crate) scopes: &'t BTreeMap<String, Slot>,
@@ -115,6 +121,89 @@ pub(crate) struct Split<'t> {
     pub(crate) caps: Caps,
     pub(crate) cancel: Option<CancellationToken>,
     pub(crate) deadline: Option<Deadline>,
+}
+
+/// What the statements of one server may use between them.
+#[derive(Debug)]
+pub struct QueryThreads {
+    each: usize,
+    free: AtomicUsize,
+    split: AtomicU64,
+}
+
+impl QueryThreads {
+    /// Up to `each` threads for one statement, and `extra` beside the statements' own for all.
+    pub fn new(each: usize, extra: usize) -> Self {
+        Self {
+            each,
+            free: AtomicUsize::new(extra),
+            split: AtomicU64::new(0),
+        }
+    }
+
+    /// The threads beside the statements' own that nothing holds now.
+    pub fn free(&self) -> usize {
+        self.free.load(Ordering::Relaxed)
+    }
+
+    /// How many folds have been given threads.
+    pub fn splits(&self) -> u64 {
+        self.split.load(Ordering::Relaxed)
+    }
+
+    /// Up to `wanted` threads, one of them in the place of the statement's own, which waits
+    /// meanwhile; none if fewer than [`LEAST_SPLIT_THREADS`] are to be had. Never waits.
+    fn take(&self, wanted: usize) -> Option<Taken<'_>> {
+        let extra = |free: usize| {
+            let extra = free.min(wanted.saturating_sub(1));
+            (extra + 1 >= LEAST_SPLIT_THREADS).then_some(extra)
+        };
+        let free = self
+            .free
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |free| {
+                extra(free).map(|extra| free - extra)
+            })
+            .ok()?;
+        self.split.fetch_add(1, Ordering::Relaxed);
+        extra(free).map(|extra| Taken { from: self, extra })
+    }
+}
+
+/// Threads a statement holds, given back however it ends.
+struct Taken<'a> {
+    from: &'a QueryThreads,
+    extra: usize,
+}
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        self.from.free.fetch_add(self.extra, Ordering::Relaxed);
+    }
+}
+
+/// The threads a statement's folds may be split over.
+#[derive(Clone)]
+pub(crate) enum Threads {
+    /// This many, whatever else runs.
+    Each(usize),
+    /// What is free of a server's, under its least sizes.
+    Shared(Arc<QueryThreads>),
+}
+
+impl Threads {
+    fn each(&self) -> usize {
+        match self {
+            Self::Each(each) => *each,
+            Self::Shared(shared) => shared.each,
+        }
+    }
+
+    pub(crate) fn may_split(&self) -> bool {
+        match self {
+            Self::Each(each) => *each > 1,
+            Self::Shared(shared) => shared.each >= LEAST_SPLIT_THREADS,
+        }
+    }
 }
 
 /// Ends the work of chunks whose folds are no longer wanted.
@@ -231,7 +320,7 @@ impl Worker<'_> {
         halt: &Halt,
         shared: &Shared,
         by_node: Option<usize>,
-        send: &mpsc::Sender<(usize, Result<Folded, Failed>)>,
+        send: &mut dyn FnMut(usize, Result<Folded, Failed>) -> bool,
     ) {
         let view = self.topology.read();
         let lookups = RefCatalog::new(view);
@@ -279,7 +368,7 @@ impl Worker<'_> {
             if part.is_err() {
                 halt.above(chunk);
             }
-            if send.send((chunk, part)).is_err() {
+            if !send(chunk, part) {
                 break;
             }
         }
@@ -375,7 +464,8 @@ impl Split<'_> {
     /// The chunks of the label's ids, ascending and apart.
     fn chunks(&self) -> Result<Vec<RangeInclusive<u64>>, TraverseError> {
         let rows = self.read.label_cardinality(self.label)?;
-        if rows <= leading_rows() {
+        let small = matches!(self.threads, Threads::Shared(_)) && rows < least_nodes();
+        if small || rows <= leading_rows() {
             return Ok(Vec::new());
         }
         let ranges = self.read.label_ranges(self.label.get())?;
@@ -425,13 +515,35 @@ impl Split<'_> {
         if done == chunks.len() {
             return Ok(folded);
         }
-        let threads = self.threads.min(chunks.len() - done).min(MOST_THREADS);
-        let by_node = folded.by_node().then(|| folded.limit() / threads);
+        let wanted = self.threads.each().min(chunks.len() - done);
+        let wanted = wanted.min(MOST_THREADS);
+        // By what is wanted, not by what is free: the load must not change what is folded how.
+        let by_node = folded.by_node().then(|| folded.limit() / wanted);
         let next = AtomicUsize::new(done);
         let halt = Halt::new(chunks.len(), self.cancel.as_ref());
+        let (mut failed, mut panicked) = (None, None);
+        let mut taken = None;
+        if let Threads::Shared(threads) = &self.threads {
+            taken = threads.take(wanted);
+            if taken.is_none() {
+                // The same pieces, here: the answer is the same whether threads are free or not.
+                let here = self.worker(scanned);
+                here.run(&chunks, &next, &halt, &shared, by_node, &mut |_, part| {
+                    let part =
+                        part.and_then(|part| Ok(aggregate.absorb(&mut folded, part, ctx)?));
+                    if matches!(part, Ok(true)) {
+                        count_part();
+                        return true;
+                    }
+                    failed = Some(part.err().unwrap_or(Failed::Refused));
+                    false
+                });
+                return failed.map_or(Ok(folded), Err);
+            }
+        }
+        let threads = taken.as_ref().map_or(wanted, |taken| taken.extra + 1);
         let (send, receive) = mpsc::channel();
         let (next, halt, chunks, shared) = (&next, &halt, &chunks, &shared);
-        let (mut failed, mut panicked) = (None, None);
         std::thread::scope(|scope| {
             // However this thread leaves, a panic included, the others stop.
             let _halted = HaltOnDrop(halt);
@@ -439,7 +551,11 @@ impl Split<'_> {
                 let worker = self.worker(scanned);
                 let send = send.clone();
                 let work = move || {
-                    let folding = || worker.run(chunks, next, halt, shared, by_node, &send);
+                    let folding = || {
+                        worker.run(chunks, next, halt, shared, by_node, &mut |chunk, part| {
+                            send.send((chunk, part)).is_ok()
+                        });
+                    };
                     if let Err(caught) = panic_relay::hold(folding) {
                         halt.all();
                         // The channel is read to its end, so this arrives.
@@ -470,6 +586,8 @@ impl Split<'_> {
                 }
                 early.insert(chunk, part);
                 while let Some(part) = early.remove(&at).filter(|_| failed.is_none()) {
+                    #[cfg(test)]
+                    tests::FAULTS.get().absorb(at);
                     let taken =
                         part.and_then(|part| Ok(aggregate.absorb(&mut folded, part, ctx)?));
                     match taken {
@@ -575,6 +693,14 @@ fn leading_rows() -> u64 {
         return rows;
     }
     LEADING_ROWS
+}
+
+fn least_nodes() -> u64 {
+    #[cfg(test)]
+    if let Some(least) = tests::LEAST_NODES.get() {
+        return least;
+    }
+    LEAST_SPLIT_NODES
 }
 
 /// Whether a test has the `nth` thread not start.

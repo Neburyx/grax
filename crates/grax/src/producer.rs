@@ -51,8 +51,8 @@ use std::sync::Arc;
 
 use grax_core::{CancellationToken, Value};
 use grax_query::{
-    default_caps_for, execute_chunked_into_sink_logged_product, prepare_statement_with_values,
-    ChunkSink, ParsedStatement, QueryLogCtx,
+    default_caps_for, execute_chunked_into_sink_logged_on, prepare_statement_with_values,
+    ChunkSink, ParsedStatement, QueryLogCtx, QueryThreads,
 };
 use grax_traverse::NoProfile;
 
@@ -277,6 +277,25 @@ pub fn drive_chunked_read(
     request_id: Option<&str>,
     sink: &mut impl ChunkSink,
 ) -> Result<(), Error> {
+    drive_chunked_read_on(
+        rtxn, src, parsed, params, batch_rows, cancel, request_id, sink, None,
+    )
+}
+
+/// [`drive_chunked_read`], whose folds may take a server's free threads.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn drive_chunked_read_on(
+    rtxn: &ReadTxn,
+    src: &str,
+    parsed: &ParsedStatement,
+    params: &HashMap<String, Value>,
+    batch_rows: NonZeroUsize,
+    cancel: &CancellationToken,
+    request_id: Option<&str>,
+    sink: &mut impl ChunkSink,
+    threads: Option<Arc<QueryThreads>>,
+) -> Result<(), Error> {
     let topo = rtxn.topo();
     let read = rtxn.read();
     // Canonical single-product prep (bind + stats + index). Owned output retains no product borrow.
@@ -287,7 +306,7 @@ pub fn drive_chunked_read(
     // redacted query-log event on the calling thread when the drive finishes (ADR-038 parity in KIND;
     // see the module doc). `&NoProfile` because streaming has no PROFILE requirement; the single
     // log-emission point stays inside `grax-query`.
-    execute_chunked_into_sink_logged_product(
+    execute_chunked_into_sink_logged_on(
         src,
         &prepared.physical,
         &prepared.scopes,
@@ -303,6 +322,7 @@ pub fn drive_chunked_read(
         &NoProfile,
         QueryLogCtx::with_request_id(request_id),
         sink,
+        threads,
     )?;
     Ok(())
 }

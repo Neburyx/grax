@@ -69,7 +69,7 @@ impl Drop for Fixture {
 }
 
 /// Every extended key in the order it is reported.
-const ORDER: [BootstrapExtendedKey; 8] = [
+const ORDER: [BootstrapExtendedKey; 10] = [
     EXTENDED,
     BootstrapExtendedKey::ShutdownReaderDrainMs,
     BootstrapExtendedKey::ShutdownTransportJoinMs,
@@ -78,6 +78,8 @@ const ORDER: [BootstrapExtendedKey; 8] = [
     BootstrapExtendedKey::StorageCloseTimeLimitMs,
     BootstrapExtendedKey::StorageBackupRoot,
     BootstrapExtendedKey::ServerSlowClientTimeoutMs,
+    BootstrapExtendedKey::QueryThreads,
+    BootstrapExtendedKey::QueryExtraThreads,
 ];
 
 /// The `shutdown` table's key names, their public keys and their default milliseconds.
@@ -1190,4 +1192,37 @@ fn a_changed_slow_client_limit_changes_the_digest_and_needs_a_restart() {
     assert!(diff.is_required());
     assert_eq!(diff.changed_keys(), &[]);
     assert_eq!(diff.extended_changes(), &[SLOW]);
+}
+
+#[test]
+fn the_query_thread_settings_come_from_the_file_within_their_bounds() {
+    let fixture = Fixture::new();
+    let query = |body: &str| format!("config_version = 1\n[query]\n{body}\n");
+    let resolve = |body: &str| fixture.resolve(Some(&query(body)), &[], &[]);
+
+    let plan = resolve("threads = 16\nextra_threads = 1024").unwrap();
+    assert_eq!(
+        (plan.query_threads(), plan.query_extra_threads()),
+        (16, 1024)
+    );
+    for key in [
+        BootstrapExtendedKey::QueryThreads,
+        BootstrapExtendedKey::QueryExtraThreads,
+    ] {
+        assert_eq!(source_of(&plan, key), BootstrapValueSource::SelectedFile);
+    }
+    let plan = resolve("extra_threads = 0").unwrap();
+    assert_eq!((plan.query_threads(), plan.query_extra_threads()), (1, 0));
+
+    for body in ["threads = 0", "threads = 17", "extra_threads = 1025"] {
+        let error = parse_bootstrap_file_layer(&query(body)).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            BootstrapConfigErrorKind::InvalidValue,
+            "{body}"
+        );
+    }
+    let defaults = fixture.resolve(None, &[], &[]).unwrap().effective_config();
+    let split = resolve("threads = 4").unwrap().effective_config();
+    assert_ne!(defaults.digest(), split.digest());
 }

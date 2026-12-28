@@ -23,7 +23,7 @@ const DIRECTORY: &str = "GRAX_TEST_EXIT_DIRECTORY";
 
 /// The keys in the order they are reported, each with a valid value. `config_version` has none: only
 /// a file sets it.
-const KEYS: [(&str, Option<&str>); 16] = [
+const KEYS: [(&str, Option<&str>); 18] = [
     ("config_version", None),
     // Needs IPv6 loopback. Not the value the other runs take, so its digest differs.
     ("server.listen", Some("[::1]:0")),
@@ -42,6 +42,8 @@ const KEYS: [(&str, Option<&str>); 16] = [
     ("storage.close_time_limit_ms", None),
     ("storage.backup_root", None),
     ("server.slow_client_timeout_ms", Some("1005")),
+    ("query.threads", None),
+    ("query.extra_threads", None),
 ];
 
 struct Fixture {

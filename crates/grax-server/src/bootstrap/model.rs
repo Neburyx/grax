@@ -138,6 +138,8 @@ impl fmt::Debug for BootstrapLoggingLayer {
 pub struct BootstrapQueryLayer {
     default_deadline_ms: Option<u64>,
     max_deadline_ms: Option<u64>,
+    threads: Option<u64>,
+    extra_threads: Option<u64>,
 }
 
 impl BootstrapQueryLayer {
@@ -146,7 +148,31 @@ impl BootstrapQueryLayer {
         Self {
             default_deadline_ms,
             max_deadline_ms,
+            threads: None,
+            extra_threads: None,
         }
+    }
+
+    /// The same section with a selected number of threads for one statement.
+    pub fn with_threads(mut self, value: Option<u64>) -> Self {
+        self.threads = value;
+        self
+    }
+
+    /// The selected number of threads for one statement, if supplied.
+    pub fn threads(&self) -> Option<u64> {
+        self.threads
+    }
+
+    /// The same section with a selected number of extra threads for all statements.
+    pub fn with_extra_threads(mut self, value: Option<u64>) -> Self {
+        self.extra_threads = value;
+        self
+    }
+
+    /// The selected number of extra threads for all statements, if supplied.
+    pub fn extra_threads(&self) -> Option<u64> {
+        self.extra_threads
     }
 
     /// The selected default deadline in milliseconds, if supplied.
@@ -386,6 +412,9 @@ pub(crate) struct BootstrapConfig {
     pub(super) logging: BootstrapLogging,
     pub(super) default_query_deadline: Duration,
     pub(super) max_query_deadline: Duration,
+    pub(super) query_threads: u64,
+    /// `None` for one fewer than the machine's cores.
+    pub(super) query_extra_threads: Option<u64>,
     pub(super) shutdown: BootstrapShutdownLimits,
 }
 
@@ -407,6 +436,8 @@ impl BootstrapConfig {
             logging,
             default_query_deadline,
             max_query_deadline,
+            query_threads: super::defaults::DEFAULT_QUERY_THREADS,
+            query_extra_threads: None,
             shutdown: super::defaults::DEFAULT_SHUTDOWN_LIMITS,
             close_time_limit: super::defaults::DEFAULT_CLOSE_TIME_LIMIT,
             slow_client_timeout: super::defaults::DEFAULT_SLOW_CLIENT_TIMEOUT,

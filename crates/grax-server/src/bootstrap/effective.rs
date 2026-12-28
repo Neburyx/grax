@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use super::defaults::DEFAULT_SLOW_CLIENT_TIMEOUT;
+use super::defaults::{DEFAULT_QUERY_THREADS, DEFAULT_SLOW_CLIENT_TIMEOUT};
 use super::parser::{ExtendedSlot, EXTENDED_VALUE_KEYS};
 use super::{
     BootstrapConfigKey, BootstrapExtendedKey, BootstrapLogDestination, BootstrapLogFormat,
@@ -191,6 +191,8 @@ pub(super) struct EffectiveIdentity {
     close_time_limit: Duration,
     backup_root: Option<PathBuf>,
     slow_client_timeout: Duration,
+    query_threads: u64,
+    query_extra_threads: Option<u64>,
 }
 
 impl EffectiveIdentity {
@@ -226,6 +228,10 @@ impl EffectiveIdentity {
             ExtendedSlot::BackupRoot => self.backup_root != other.backup_root,
             ExtendedSlot::SlowClientTimeout => {
                 self.slow_client_timeout != other.slow_client_timeout
+            }
+            ExtendedSlot::QueryThreads => self.query_threads != other.query_threads,
+            ExtendedSlot::QueryExtraThreads => {
+                self.query_extra_threads != other.query_extra_threads
             }
         }
     }
@@ -277,6 +283,8 @@ impl EffectiveIdentity {
                 ExtendedSlot::SlowClientTimeout => {
                     self.slow_client_timeout == DEFAULT_SLOW_CLIENT_TIMEOUT
                 }
+                ExtendedSlot::QueryThreads => self.query_threads == DEFAULT_QUERY_THREADS,
+                ExtendedSlot::QueryExtraThreads => self.query_extra_threads.is_none(),
                 _ => false,
             };
             if unset {
@@ -288,6 +296,12 @@ impl EffectiveIdentity {
                 ExtendedSlot::Shutdown(place) => digest.duration_field(self.shutdown.0[place]),
                 ExtendedSlot::CloseTimeLimit => digest.duration_field(self.close_time_limit),
                 ExtendedSlot::SlowClientTimeout => digest.duration_field(self.slow_client_timeout),
+                ExtendedSlot::QueryThreads => digest.field(&self.query_threads.to_le_bytes()),
+                ExtendedSlot::QueryExtraThreads => {
+                    if let Some(extra) = self.query_extra_threads {
+                        digest.field(&extra.to_le_bytes());
+                    }
+                }
                 ExtendedSlot::BackupRoot => {
                     if let Some(root) = &self.backup_root {
                         digest.os_field(root.as_os_str());
@@ -317,6 +331,8 @@ impl ValidatedBootstrapPlan {
             close_time_limit: config.close_time_limit,
             backup_root: config.backup_root.clone(),
             slow_client_timeout: config.slow_client_timeout,
+            query_threads: config.query_threads,
+            query_extra_threads: config.query_extra_threads,
         };
         let entries = SCHEMA_V1_VALUE_KEYS.map(|key| EffectiveBootstrapEntry {
             key,
@@ -547,6 +563,8 @@ mod tests {
             close_time_limit: Duration::from_millis(30_000),
             backup_root: None,
             slow_client_timeout: DEFAULT_SLOW_CLIENT_TIMEOUT,
+            query_threads: DEFAULT_QUERY_THREADS,
+            query_extra_threads: None,
         };
         assert_eq!(format!("{}", identity.digest()), "d3821a215430d333");
     }

@@ -1,6 +1,7 @@
 //! Start the service over the database, serve it until a stop is asked for, shut it down, and never
 //! leave it before its report.
 
+use grax_query::QueryThreads;
 use std::fmt;
 use std::future::{poll_fn, Future};
 use std::pin::pin;
@@ -375,6 +376,11 @@ fn start(
     if let Some(root) = plan.backup_root() {
         // A service just started hosted, with no root yet, takes it.
         let _ = service.adopt_backup_root(root.to_path_buf());
+    }
+    if plan.query_threads() > 1 {
+        let threads = QueryThreads::new(plan.query_threads(), plan.query_extra_threads());
+        // As the root: a service just started has none yet.
+        let _ = service.adopt_query_threads(Arc::new(threads));
     }
     Ok(service)
 }

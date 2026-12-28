@@ -1169,9 +1169,33 @@ fn report(diagnostics: &mut Diagnostics, plan: &ValidatedBootstrapPlan) -> Resul
     for entry in effective.extended_entries() {
         setting(diagnostics, entry.key().label(), entry.source())?;
     }
+    query_threads(
+        diagnostics,
+        plan.query_threads(),
+        plan.query_extra_threads(),
+    )?;
     diagnostics.startup_line(format_args!(
         "event=configuration schema=1 digest={}",
         effective.digest()
+    ))
+}
+
+/// What statements may use, if more than one thread, and when none of them will be split.
+fn query_threads(diagnostics: &mut Diagnostics, each: usize, extra: usize) -> Result<(), Failure> {
+    if each == 1 {
+        return Ok(());
+    }
+    let least = grax_query::LEAST_SPLIT_THREADS;
+    let off = if each < least {
+        format!(" split=off reason=\"nothing is split below {least} threads\"")
+    } else if extra < least - 1 {
+        let needed = least - 1;
+        format!(" split=off reason=\"a split needs {needed} extra threads or more\"")
+    } else {
+        String::new()
+    };
+    diagnostics.startup_line(format_args!(
+        "event=query_threads threads={each} extra={extra}{off}"
     ))
 }
 

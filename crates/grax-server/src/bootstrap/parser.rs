@@ -106,6 +106,10 @@ pub enum BootstrapExtendedKey {
     StorageCloseTimeLimitMs,
     /// `storage.backup_root`. Set in the configuration file only.
     StorageBackupRoot,
+    /// `query.threads`. Set in the configuration file only.
+    QueryThreads,
+    /// `query.extra_threads`. Set in the configuration file only.
+    QueryExtraThreads,
 }
 
 impl BootstrapExtendedKey {
@@ -119,6 +123,8 @@ impl BootstrapExtendedKey {
             Self::ShutdownLogJoinMs => "shutdown.log_join_ms",
             Self::StorageCloseTimeLimitMs => "storage.close_time_limit_ms",
             Self::StorageBackupRoot => "storage.backup_root",
+            Self::QueryThreads => "query.threads",
+            Self::QueryExtraThreads => "query.extra_threads",
         }
     }
 
@@ -133,6 +139,8 @@ impl BootstrapExtendedKey {
             Self::ShutdownLogJoinMs => ExtendedSlot::Shutdown(3),
             Self::StorageCloseTimeLimitMs => ExtendedSlot::CloseTimeLimit,
             Self::StorageBackupRoot => ExtendedSlot::BackupRoot,
+            Self::QueryThreads => ExtendedSlot::QueryThreads,
+            Self::QueryExtraThreads => ExtendedSlot::QueryExtraThreads,
         }
     }
 }
@@ -145,6 +153,8 @@ pub(super) enum ExtendedSlot {
     CloseTimeLimit,
     BackupRoot,
     SlowClientTimeout,
+    QueryThreads,
+    QueryExtraThreads,
 }
 
 /// The number of `shutdown.*` keys.
@@ -153,6 +163,19 @@ pub(super) const SHUTDOWN_KEY_COUNT: usize = 4;
 /// The keys of the `storage` table.
 const CLOSE_TIME_LIMIT_LEAF: &str = "close_time_limit_ms";
 const BACKUP_ROOT_LEAF: &str = "backup_root";
+/// The keys of the `query` table that say how many threads statements may use, with their ranges.
+const THREADS_LEAF: &str = "threads";
+const EXTRA_THREADS_LEAF: &str = "extra_threads";
+const THREADS: Location = (
+    BootstrapConfigKey::Query,
+    Some(BootstrapExtendedKey::QueryThreads),
+);
+const EXTRA_THREADS: Location = (
+    BootstrapConfigKey::Query,
+    Some(BootstrapExtendedKey::QueryExtraThreads),
+);
+const THREADS_RANGE: std::ops::RangeInclusive<i64> = 1..=16;
+const EXTRA_THREADS_RANGE: std::ops::RangeInclusive<i64> = 0..=1024;
 const BACKUP_ROOT: Location = (
     BootstrapConfigKey::Root,
     Some(BootstrapExtendedKey::StorageBackupRoot),
@@ -176,7 +199,7 @@ const SHUTDOWN_LEAVES: [(&str, BootstrapExtendedKey); SHUTDOWN_KEY_COUNT] = [
 ];
 
 /// The one canonical order of the extended values.
-pub(super) const EXTENDED_VALUE_KEYS: [BootstrapExtendedKey; 4 + SHUTDOWN_KEY_COUNT] = [
+pub(super) const EXTENDED_VALUE_KEYS: [BootstrapExtendedKey; 6 + SHUTDOWN_KEY_COUNT] = [
     BootstrapExtendedKey::ServerGrpcListen,
     BootstrapExtendedKey::ShutdownReaderDrainMs,
     BootstrapExtendedKey::ShutdownTransportJoinMs,
@@ -185,6 +208,8 @@ pub(super) const EXTENDED_VALUE_KEYS: [BootstrapExtendedKey; 4 + SHUTDOWN_KEY_CO
     BootstrapExtendedKey::StorageCloseTimeLimitMs,
     BootstrapExtendedKey::StorageBackupRoot,
     BootstrapExtendedKey::ServerSlowClientTimeoutMs,
+    BootstrapExtendedKey::QueryThreads,
+    BootstrapExtendedKey::QueryExtraThreads,
 ];
 
 /// A schema location: the nearest [`BootstrapConfigKey`], and the extended key when there is one.
@@ -688,6 +713,8 @@ fn bounded_location(path: &[String]) -> Location {
         [root, leaf, ..] if root == "query" && leaf == "max_deadline_ms" => {
             BootstrapConfigKey::QueryMaxDeadlineMs
         }
+        [root, leaf, ..] if root == "query" && leaf == THREADS_LEAF => return THREADS,
+        [root, leaf, ..] if root == "query" && leaf == EXTRA_THREADS_LEAF => return EXTRA_THREADS,
         [root, ..] if root == "server" => BootstrapConfigKey::Server,
         [root, ..] if root == "database" => BootstrapConfigKey::Database,
         [root, ..] if root == "logging" => BootstrapConfigKey::Logging,
@@ -732,7 +759,12 @@ const ROOT_KEYS: [&str; 7] = [
 const SERVER_KEYS: [&str; 3] = ["listen", "grpc_listen", SLOW_CLIENT_TIMEOUT_LEAF];
 const DATABASE_KEYS: [&str; 1] = ["path"];
 const LOGGING_KEYS: [&str; 3] = ["filter", "format", "destination"];
-const QUERY_KEYS: [&str; 2] = ["default_deadline_ms", "max_deadline_ms"];
+const QUERY_KEYS: [&str; 4] = [
+    "default_deadline_ms",
+    "max_deadline_ms",
+    THREADS_LEAF,
+    EXTRA_THREADS_LEAF,
+];
 const STORAGE_KEYS: [&str; 2] = [CLOSE_TIME_LIMIT_LEAF, BACKUP_ROOT_LEAF];
 
 /// Every key a table of the file may hold.
@@ -825,6 +857,13 @@ fn validate_schema(table: &toml::Table) -> Result<(), BootstrapConfigError> {
             query,
             "max_deadline_ms",
             (BootstrapConfigKey::QueryMaxDeadlineMs, None),
+        )?;
+        validate_optional_within(query, THREADS_LEAF, THREADS, THREADS_RANGE)?;
+        validate_optional_within(
+            query,
+            EXTRA_THREADS_LEAF,
+            EXTRA_THREADS,
+            EXTRA_THREADS_RANGE,
         )?;
     }
 
@@ -949,6 +988,23 @@ fn validate_optional_u64(
     Ok(())
 }
 
+/// As [`validate_optional_u64`], for a value with a closed range.
+fn validate_optional_within(
+    table: &toml::Table,
+    name: &str,
+    location: Location,
+    range: std::ops::RangeInclusive<i64>,
+) -> Result<(), BootstrapConfigError> {
+    validate_optional_u64(table, name, location)?;
+    match table.get(name).and_then(toml::Value::as_integer) {
+        Some(value) if !range.contains(&value) => Err(BootstrapConfigError::at(
+            location,
+            BootstrapConfigErrorKind::InvalidValue,
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn classify_schema_error(error: toml::de::Error) -> BootstrapConfigError {
     let kind = if error
         .message()
@@ -1020,7 +1076,9 @@ impl BootstrapIngress {
                 logging.format.map(Into::into),
                 logging.destination.map(Into::into),
             ),
-            BootstrapQueryLayer::new(query.default_deadline_ms, query.max_deadline_ms),
+            BootstrapQueryLayer::new(query.default_deadline_ms, query.max_deadline_ms)
+                .with_threads(query.threads)
+                .with_extra_threads(query.extra_threads),
         )
         .with_shutdown(
             BootstrapShutdownLayer::default()
@@ -1112,6 +1170,8 @@ struct StorageIngress {
 struct QueryIngress {
     default_deadline_ms: Option<u64>,
     max_deadline_ms: Option<u64>,
+    threads: Option<u64>,
+    extra_threads: Option<u64>,
 }
 
 #[cfg(test)]

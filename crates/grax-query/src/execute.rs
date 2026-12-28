@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::ops::{Bound, RangeInclusive};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use grax_core::cmp::{self, Trilean};
@@ -73,7 +74,7 @@ use crate::optimize::{
     match_pushed_equality, match_pushed_prefix, match_pushed_range, value_source_candidate,
     Candidate, RangeAtomKind,
 };
-use crate::parallel::{self, SplitBy};
+use crate::parallel::{self, QueryThreads, SplitBy, Threads};
 use crate::pattern::Direction as PatternDirection;
 use crate::physical::{
     PhysicalCloseTarget, PhysicalOp, PhysicalParsedStatement, PhysicalPlan, PhysicalStatement,
@@ -1071,7 +1072,7 @@ pub fn execute_on_threads<'t>(
         deadline,
         &NoProfile,
         false,
-        query_threads,
+        Threads::Each(query_threads),
     )?;
     let mut sink = CapturingSink::default();
     drive_into_sink_product(
@@ -1513,7 +1514,7 @@ where
             deadline,
             &dummy,
             false,
-            1,
+            Threads::Each(1),
         ) {
             Ok(compiled) => compiled.n_ops,
             Err(e) => return ProfileOutcome::Failed(e),
@@ -1538,7 +1539,7 @@ where
         deadline,
         &collect,
         true,
-        1,
+        Threads::Each(1),
     ) {
         Ok(c) => c,
         Err(e) => return ProfileOutcome::Failed(e),
@@ -2397,7 +2398,7 @@ where
         deadline,
         profile,
         timed,
-        1,
+        Threads::Each(1),
     )
 }
 
@@ -2505,7 +2506,7 @@ fn compile_query_product<'t, 'p, P, R, T, LR>(
     deadline: Option<Deadline>,
     profile: &'p P,
     timed: bool,
-    query_threads: usize,
+    threads: Threads,
 ) -> Result<CompiledQuery<'t, P>, ExecError>
 where
     P: ProfileSink + 't,
@@ -2549,11 +2550,8 @@ where
 
     let base_slots = 1 + max_slot(query, scopes);
     // Only a read of one committed snapshot can be folded in parts.
-    let split = if query_threads > 1 && !writes(physical) && local_read.is_none() {
-        read.as_snapshot().map(|read| SplitBy {
-            read,
-            threads: query_threads,
-        })
+    let split = if threads.may_split() && !writes(physical) && local_read.is_none() {
+        read.as_snapshot().map(|read| SplitBy { read, threads })
     } else {
         None
     };
@@ -2834,7 +2832,7 @@ where
         deadline,
         profile,
         timed,
-        1,
+        Threads::Each(1),
     )?;
     drive_into_sink_product(
         compiled, read, db, governor, caps, cancel, deadline, profile, sink,
@@ -2969,6 +2967,46 @@ where
     R: QueryReadProduct,
     T: Topology + ?Sized,
 {
+    chunked_into_sink(
+        physical,
+        scopes,
+        read,
+        topology,
+        catalog,
+        params,
+        db,
+        governor,
+        caps,
+        cancel,
+        batch_rows,
+        profile,
+        sink,
+        Threads::Each(1),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chunked_into_sink<'t, 'p, P, R, T>(
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    read: &'t R,
+    topology: &'t T,
+    catalog: &'t dyn Catalog,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    cancel: Option<grax_core::CancellationToken>,
+    batch_rows: NonZeroUsize,
+    profile: &'p P,
+    sink: &mut impl ChunkSink,
+    threads: Threads,
+) -> Result<(), ExecError>
+where
+    P: ProfileSink + 't,
+    R: QueryReadProduct,
+    T: Topology + ?Sized,
+{
     // `write: None` — streaming is strictly read-only (see this function's doc); a write clause or DDL
     // takes `compile_query`'s typed deferral without mutation. One
     // compile per call, so a call-local cache is sufficient (see `ParamCache`'s own doc).
@@ -2992,7 +3030,7 @@ where
         None,
         profile,
         false,
-        1,
+        threads,
     )?;
     drive_compiled_chunked_product(
         compiled, read, db, governor, caps, cancel, batch_rows, profile, sink,
@@ -3111,12 +3149,44 @@ where
     R: QueryReadProduct,
     T: Topology + ?Sized,
 {
+    execute_chunked_into_sink_logged_on(
+        src, physical, scopes, read, topology, catalog, params, db, governor, caps, cancel,
+        batch_rows, profile, ctx, sink, None,
+    )
+}
+
+/// [`execute_chunked_into_sink_logged_product`], whose folds may take a server's free threads.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn execute_chunked_into_sink_logged_on<'t, 'p, P, R, T>(
+    src: &str,
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    read: &'t R,
+    topology: &'t T,
+    catalog: &'t dyn Catalog,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    cancel: Option<grax_core::CancellationToken>,
+    batch_rows: NonZeroUsize,
+    profile: &'p P,
+    ctx: QueryLogCtx<'_>,
+    sink: &mut impl ChunkSink,
+    threads: Option<Arc<QueryThreads>>,
+) -> Result<(), ExecError>
+where
+    P: ProfileSink + 't,
+    R: QueryReadProduct,
+    T: Topology + ?Sized,
+{
     let start = Instant::now();
     let mut counting = CountingChunkSink {
         inner: sink,
         rows: 0,
     };
-    let result = execute_chunked_into_sink_product(
+    let result = chunked_into_sink(
         physical,
         scopes,
         read,
@@ -3130,6 +3200,7 @@ where
         batch_rows,
         profile,
         &mut counting,
+        threads.map_or(Threads::Each(1), Threads::Shared),
     );
     let outcome: Result<u64, &ExecError> = match &result {
         Ok(()) => Ok(counting.rows),
@@ -4952,7 +5023,7 @@ where
         };
         Some(Box::new(parallel::Split {
             read: split.read,
-            threads: split.threads,
+            threads: split.threads.clone(),
             label,
             plan,
             scopes: self.cur_scope,

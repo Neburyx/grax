@@ -97,6 +97,7 @@ pub fn configuration_surface_names() -> Vec<String> {
     names
 }
 // The options of a hosted service; `CloseLimits` is storage's own, named here for hosts.
+pub use grax_query::QueryThreads;
 pub use grax_storage::{CloseLimits, CloseStep};
 pub use host::{run_host, ExitClass, HostInput, HostRun, HostStop};
 pub use host_log::{

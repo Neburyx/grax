@@ -34,6 +34,8 @@ pub struct ResolvedBootstrapCandidate {
     close_time_limit_source: BootstrapValueSource,
     backup_root_source: BootstrapValueSource,
     slow_client_timeout_source: BootstrapValueSource,
+    query_threads_source: BootstrapValueSource,
+    query_extra_threads_source: BootstrapValueSource,
 }
 
 impl ResolvedBootstrapCandidate {
@@ -49,6 +51,8 @@ impl ResolvedBootstrapCandidate {
             ExtendedSlot::CloseTimeLimit => self.close_time_limit_source,
             ExtendedSlot::BackupRoot => self.backup_root_source,
             ExtendedSlot::SlowClientTimeout => self.slow_client_timeout_source,
+            ExtendedSlot::QueryThreads => self.query_threads_source,
+            ExtendedSlot::QueryExtraThreads => self.query_extra_threads_source,
         }
     }
 
@@ -74,6 +78,11 @@ impl fmt::Debug for ResolvedBootstrapCandidate {
             .field(
                 "slow_client_timeout_source",
                 &self.slow_client_timeout_source,
+            )
+            .field("query_threads_source", &self.query_threads_source)
+            .field(
+                "query_extra_threads_source",
+                &self.query_extra_threads_source,
             )
             .finish()
     }
@@ -116,6 +125,10 @@ struct Working {
     backup_root_source: BootstrapValueSource,
     slow_client_timeout: Duration,
     slow_client_timeout_source: BootstrapValueSource,
+    query_threads: u64,
+    query_threads_source: BootstrapValueSource,
+    query_extra_threads: Option<u64>,
+    query_extra_threads_source: BootstrapValueSource,
 }
 
 impl Working {
@@ -141,6 +154,10 @@ impl Working {
             backup_root_source: BootstrapValueSource::CompiledDefault,
             slow_client_timeout: defaults.slow_client_timeout,
             slow_client_timeout_source: BootstrapValueSource::CompiledDefault,
+            query_threads: defaults.query_threads,
+            query_threads_source: BootstrapValueSource::CompiledDefault,
+            query_extra_threads: None,
+            query_extra_threads_source: BootstrapValueSource::CompiledDefault,
         }
     }
 
@@ -182,6 +199,14 @@ impl Working {
         if let Some(value) = file.query().max_deadline_ms() {
             self.max_deadline = Duration::from_millis(value);
             self.sources[7] = BootstrapValueSource::SelectedFile;
+        }
+        if let Some(value) = file.query().threads() {
+            self.query_threads = value;
+            self.query_threads_source = BootstrapValueSource::SelectedFile;
+        }
+        if let Some(value) = file.query().extra_threads() {
+            self.query_extra_threads = Some(value);
+            self.query_extra_threads_source = BootstrapValueSource::SelectedFile;
         }
         self.apply_shutdown(file.shutdown().ms, BootstrapValueSource::SelectedFile);
         if let Some(value) = file.storage().close_time_limit_ms() {
@@ -259,6 +284,8 @@ impl Working {
         config.close_time_limit = self.close_time_limit;
         config.backup_root = self.backup_root;
         config.slow_client_timeout = self.slow_client_timeout;
+        config.query_threads = self.query_threads;
+        config.query_extra_threads = self.query_extra_threads;
         ResolvedBootstrapCandidate {
             config,
             sources: self.sources,
@@ -267,6 +294,8 @@ impl Working {
             close_time_limit_source: self.close_time_limit_source,
             backup_root_source: self.backup_root_source,
             slow_client_timeout_source: self.slow_client_timeout_source,
+            query_threads_source: self.query_threads_source,
+            query_extra_threads_source: self.query_extra_threads_source,
         }
     }
 }

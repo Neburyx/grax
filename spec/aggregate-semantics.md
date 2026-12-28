@@ -61,8 +61,8 @@ which counts **rows** and so counts a row even when a projected value is `NULL`.
   A statement that may be folded on several threads adds the rows of fixed pieces of its input
   apart and then puts the pieces' sums together, in the order of the rows, whether or not threads
   are free at the time. Such a result can differ in the last digits from one thread's, but it is
-  the same on any number of threads from two up. Where memory is refused to the threads, the
-  statement is folded again on one, and gives one thread's result.
+  the same on any number of threads from two up. Where memory is refused to the threads, or a
+  thread cannot be started, the statement is folded again on one, and gives one thread's result.
 - **Non-numeric inputs** — a non-null, non-numeric input to `sum`/`avg` (a `String`, `Bool`, entity,
   list, …) is **skipped**, exactly like a `NULL` (§1); it does not error. This keeps aggregation
   total, consistent with the read evaluator's type-mismatch-→-`NULL` rule (a `sum` over an all-string

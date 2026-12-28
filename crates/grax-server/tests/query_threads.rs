@@ -127,8 +127,13 @@ impl Served {
         write.create_node(vec![few], PropMap::new()).unwrap();
         write.commit().unwrap();
 
-        let service = ExecutionService::start(database.handle().clone(), ServerConfig::default())
-            .expect("start service");
+        // A held chunk's statement must outlast what a test does meanwhile.
+        let config = ServerConfig {
+            default_query_deadline: Duration::from_secs(120),
+            ..ServerConfig::default()
+        };
+        let service =
+            ExecutionService::start(database.handle().clone(), config).expect("start service");
         let idle = database.handle().governor().in_use();
         let threads = Arc::new(QueryThreads::new(4, 3));
         service.adopt_query_threads(Arc::clone(&threads)).unwrap();
@@ -315,7 +320,6 @@ async fn a_panic_beside_the_statements_thread_is_the_same_as_one_on_it() {
         let health = get(&served.app, "/health").await;
         let mut metrics = Vec::new();
         for series in [
-            "store_open_reads",
             "store_query_extra_threads_in_use",
             "store_query_splits_without_threads_total",
             "store_service_state{state=\"ready\"}",

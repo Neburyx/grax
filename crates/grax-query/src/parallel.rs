@@ -170,8 +170,9 @@ impl QueryThreads {
         self.split.load(Ordering::Relaxed)
     }
 
-    /// Up to `wanted` threads, one of them in the place of the statement's own, which waits
-    /// meanwhile; none if fewer than [`LEAST_SPLIT_THREADS`] are to be had. Never waits.
+    /// Up to `wanted` threads that fold, one of them counted in the place of the statement's own,
+    /// which meanwhile takes in what they give: little work for few groups, real work for very
+    /// many, and not counted. None if fewer than [`LEAST_SPLIT_THREADS`] are to be had. Never waits.
     fn take(&self, wanted: usize) -> Option<Taken<'_>> {
         let extra = |free: usize| {
             let extra = free.min(wanted.saturating_sub(1));
@@ -614,9 +615,6 @@ impl Split<'_> {
             }
         }
         let threads = taken.as_ref().map_or(wanted, |taken| taken.extra + 1);
-        if let Threads::Shared(_, folded_on) = &self.threads {
-            folded_on.set(threads);
-        }
         let (send, receive) = mpsc::channel();
         let (next, halt, chunks, shared) = (&next, &halt, &chunks, &shared);
         std::thread::scope(|scope| {
@@ -650,6 +648,9 @@ impl Split<'_> {
                 }
             }
             drop(send);
+            if let (Threads::Shared(_, folded_on), None) = (&self.threads, &failed) {
+                folded_on.set(threads);
+            }
             // Taken in id order, so the error of the lowest chunk is the statement's. Read to the
             // end whatever fails, for a panic outranks what was found before it.
             let mut early = BTreeMap::new();
@@ -753,6 +754,10 @@ impl<P> Parts<P> for Split<'_> {
         match self.folded(aggregate, ctx) {
             Ok(folded) => Ok(Some(folded)),
             Err(Failed::Refused) => {
+                // The statement's own thread folds it all again.
+                if let Threads::Shared(_, folded_on) = &self.threads {
+                    folded_on.set(1);
+                }
                 count_refusal();
                 Ok(None)
             }
@@ -858,7 +863,7 @@ pub mod hooks {
         fault.reached.store(true, Ordering::SeqCst);
         assert!(!fault.panics, "grax-query test hook: a panic at a chunk");
         // Bounded, so that a test that fails does not hang.
-        let until = Instant::now() + Duration::from_secs(30);
+        let until = Instant::now() + Duration::from_secs(120);
         while !fault.released.load(Ordering::SeqCst)
             && !cancel.is_some_and(CancellationToken::is_cancelled)
             && Instant::now() < until

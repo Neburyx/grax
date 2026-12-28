@@ -91,25 +91,28 @@ that starts its own service reads the setting from `ValidatedBootstrapPlan::back
 to a hosted service with `ExecutionService::adopt_backup_root`. Backups are taken under it as
 described in "Operator operations".
 
-`query.threads`, the most threads one statement may use, and `query.extra_threads`, the most that all
-statements may use between them beside their own, are set in the configuration file only.
-`query.threads` is from 1 to 16, 1 by default. `query.extra_threads` is from 0 to 1024, one fewer
-than the machine's cores by default. Nothing is split below 4 threads: with `query.threads` at 2 or 3,
-or with fewer than 3 extra threads, every statement runs on one thread, and the server says so as it
-starts, in the line `event=query_threads` that gives both numbers.
+`query.threads`, the most threads that may fold one statement, and `query.extra_threads`, the most
+that all statements may use between them beside their own, are set in the configuration file only.
+`query.threads` is from 1 to 16, 1 by default. A split statement's own thread meanwhile only takes
+in what the folding threads give, which is little work for few groups and real work for very many,
+and it is not counted. `query.extra_threads` is from 0 to 1024, by default one fewer than the
+machine's cores and no more than 1024. Nothing is split below 4 threads: with `query.threads` at 2
+or 3, or with fewer than 3 extra threads, every statement runs on one thread, and the server says so
+as it starts, in the line `event=query_threads` that gives both numbers.
 
 What may be split is an aggregation in a plain read, over the scan of one label of 100,000 nodes or
 more and the expansions from it. Writes, `EXPLAIN`, `PROFILE` and reads in a write transaction are
-not split. A statement takes what is free and never waits for more: with fewer than 3 free, it runs on
-its own thread. The threads work within the same memory budget, and a statement that is refused memory
-is run again on one thread. A `Float` sum or average of a split statement can differ in its last
-digits from one thread's.
+not split. A statement takes what is free and never waits for more: with fewer than 3 free, it runs
+on its own thread. The threads work within the same memory budget, and a statement that is refused
+memory, or whose threads cannot be started, is run again on one thread. A `Float` sum or average of
+a split statement can differ in its last digits from one thread's.
 
 `EXPLAIN` of a read that may be split shows `split: id ranges` on that aggregation; whether it gets
-threads depends on what is free when it runs. `PROFILE` runs on one thread and shows
-`split: not under PROFILE` there, so its `Float` digits can differ from the plain read's. The query
-log's `threads` field gives the threads a statement folded on, 1 when it was not split, and
-`GET /metrics` gives `store_query_extra_threads_in_use` and
+threads depends on what is free when it runs, and where few rows reach the aggregation it stays on
+one. `PROFILE` runs on one thread and shows `split: not under PROFILE` there, so its `Float` digits
+can differ from the plain read's. The query log's `threads` field gives the threads a statement
+folded on, 1 when it was not split or fell back to its own thread; a statement ended by a panic logs
+no number. `GET /metrics` gives `store_query_extra_threads_in_use` and
 `store_query_splits_without_threads_total`.
 
 Code that starts its own service gives it

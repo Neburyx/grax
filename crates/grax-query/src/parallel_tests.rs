@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use grax_core::{CancellationToken, MemoryGovernor, PropMap, Value};
@@ -481,9 +481,38 @@ fn a_thread_that_does_not_start_leaves_the_answer_of_one() {
             assert_eq!(many.unwrap(), one, "thread {nth}");
             assert_eq!(REFUSALS.get(), 1);
         }
-        REFUSED_SPAWN.set(None);
+        // The log gives the threads that did fold.
+        LEAST_NODES.set(Some(0));
+        for (nth, logged) in [(Some(2), " threads=1 "), (None, " threads=4 ")] {
+            REFUSED_SPAWN.set(nth);
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&log);
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || Written(Arc::clone(&sink)))
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                run_shared(db, QUERIES[1], &Arc::new(QueryThreads::new(4, 3)), None).unwrap()
+            });
+            let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+            assert!(log.contains(logged), "{log}");
+        }
+        LEAST_NODES.set(None);
         LEADING.set(None);
     });
+}
+
+struct Written(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Written {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// A worker's panic is raised again on the statement's thread, under a message of its own; where

@@ -1,11 +1,13 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::config::REASON_INVERTED_QUERY_DEADLINE;
 use crate::{GrpcConfig, HttpConfig, ListenerError, ServerConfig};
 
+use super::parser::EXTRA_THREADS_RANGE;
 use super::path::{classify_database_path, resolve_backup_root};
 use super::{
     parse_bootstrap_file_layer, resolve_bootstrap_layers, BootstrapConfigError, BootstrapConfigKey,
@@ -164,17 +166,25 @@ impl ValidatedBootstrapPlan {
         self.candidate.config().backup_root.as_deref()
     }
 
-    /// The threads one statement may use.
+    /// The threads that may fold one statement. Its own thread takes in what they give meanwhile.
     pub fn query_threads(&self) -> usize {
         usize::try_from(self.candidate.config().query_threads).unwrap_or(usize::MAX)
     }
 
     /// The threads all statements may use between them beside their own; unless set, one fewer
-    /// than the machine's cores.
+    /// than the machine's cores, as read the first time, and no more than a file may set.
     pub fn query_extra_threads(&self) -> usize {
         match self.candidate.config().query_extra_threads {
             Some(extra) => usize::try_from(extra).unwrap_or(usize::MAX),
-            None => std::thread::available_parallelism().map_or(0, |cores| cores.get() - 1),
+            None => {
+                // Read once, so that the start line and the service give the same number.
+                static DEFAULT: OnceLock<usize> = OnceLock::new();
+                *DEFAULT.get_or_init(|| {
+                    let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+                    let most = usize::try_from(*EXTRA_THREADS_RANGE.end()).unwrap_or(usize::MAX);
+                    (cores - 1).min(most)
+                })
+            }
         }
     }
 

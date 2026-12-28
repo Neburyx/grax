@@ -175,7 +175,7 @@ const EXTRA_THREADS: Location = (
     Some(BootstrapExtendedKey::QueryExtraThreads),
 );
 const THREADS_RANGE: std::ops::RangeInclusive<i64> = 1..=16;
-const EXTRA_THREADS_RANGE: std::ops::RangeInclusive<i64> = 0..=1024;
+pub(super) const EXTRA_THREADS_RANGE: std::ops::RangeInclusive<i64> = 0..=1024;
 const BACKUP_ROOT: Location = (
     BootstrapConfigKey::Root,
     Some(BootstrapExtendedKey::StorageBackupRoot),

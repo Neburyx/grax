@@ -1,14 +1,14 @@
 //! Label tests answered from the label's index, once a statement has made many of them.
 //!
 //! A test reads the node's record. After as many tests as a tenth of the label's stored count, the
-//! label's index is read once into one bit per node id, and a node whose bit is set passes without
-//! its record. A clear bit says nothing: the record is read as before, so an absent node or a
-//! damaged record is met the same way. A node the index lists is believed, as a label scan
+//! label's index is read once, and a node it lists passes without its record. A node it does not
+//! list says nothing: the record is read as before, so an absent node or a damaged record is met
+//! the same way. A node the index lists is believed, as a label scan
 //! believes it. Where the node's properties are read row by row, the record is read in any case, so
 //! those tests are not counted and no bitmap is built for them.
 //!
 //! A label has one bitmap in a statement, shared by every check of it. Counting the tests and
-//! building are [`LabelBitmaps`]'s; [`LabelBits`], once built, is only read.
+//! building are [`LabelBitmaps`]'s; a set of ids, once built, is only read.
 
 use grax_core::{
     CancellationToken, Deadline, LabelId, MemoryGovernor, MemoryOwner, NodeId, Reservation,
@@ -22,29 +22,57 @@ const SHARE: u64 = 10;
 const LEAST_TESTS: u64 = 64;
 /// Index entries read between two looks at the cancel token and the deadline.
 const ENTRIES_A_LOOK: usize = 1024;
-/// A bitmap takes at most a word of 8 bytes for each node of the label's stored count, so that ids
-/// spread far apart cannot make it large; a small label may take this many words, 64 KiB.
+/// A bitmap, which starts at the label's first id, takes at most a word of 8 bytes for each node
+/// of the label's stored count, so that ids spread far apart cannot make it large; a small label
+/// may take this many words, 64 KiB.
 const LEAST_LIMIT_WORDS: usize = 8192;
+/// The most nodes a label counts for its ids to be kept as they are where its bitmap would be too
+/// large: no more than 64 KiB either.
+const MOST_LISTED: usize = 8192;
 
-/// One bit per node id, set where the label's index lists the node.
-struct LabelBits {
-    words: Vec<u64>,
-    /// What `words` holds, released with it.
+/// Which of the ids the label's index lists.
+enum Members {
+    /// One bit per id, from the id `64 * from` on.
+    Bits { from: u64, words: Vec<u64> },
+    /// The ids, ascending.
+    Ids(Vec<u64>),
+}
+
+struct LabelSet {
+    members: Members,
+    /// What the members take, released with them.
     _charge: Reservation,
 }
 
-impl LabelBits {
+/// Makes room in `held` for `len` words, charged, `false` where either is refused.
+fn room(held: &mut Vec<u64>, len: usize, most: usize, charge: &mut Reservation) -> bool {
+    if len <= held.capacity() {
+        return true;
+    }
+    let capacity = held.capacity().saturating_mul(2).min(most).max(len);
+    let more = (capacity - held.capacity()) * size_of::<u64>();
+    charge.try_grow(more).is_ok() && held.try_reserve_exact(capacity - held.len()).is_ok()
+}
+
+impl LabelSet {
     fn contains(&self, id: NodeId) -> bool {
-        usize::try_from(id.0 / 64)
-            .ok()
-            .and_then(|word| self.words.get(word))
-            .is_some_and(|word| word & (1 << (id.0 % 64)) != 0)
+        match &self.members {
+            Members::Bits { from, words } => (id.0 / 64)
+                .checked_sub(*from)
+                .and_then(|word| usize::try_from(word).ok())
+                .and_then(|word| words.get(word))
+                .is_some_and(|word| word & (1 << (id.0 % 64)) != 0),
+            Members::Ids(ids) => ids.binary_search(&id.0).is_ok(),
+        }
     }
 
-    /// The bits of `ids`. `None` where memory is refused or an id is past `limit` words.
+    /// The set of `ids`, which come in ascending order: a bitmap from the first of them, or, where
+    /// that would be past `limit` words and `listable` says the label is small, the ids. `None`
+    /// where neither will do or memory is refused.
     fn build(
         ids: impl Iterator<Item = Result<u64, StorageError>>,
         limit: usize,
+        listable: bool,
         governor: &MemoryGovernor,
         cancel: Option<&CancellationToken>,
         deadline: Option<Deadline>,
@@ -52,32 +80,68 @@ impl LabelBits {
         let Ok(mut charge) = governor.try_reserve(MemoryOwner::Query, 0) else {
             return Ok(None);
         };
+        let mut from = 0;
         let mut words: Vec<u64> = Vec::new();
+        // Taken over from the bitmap once that is too wide.
+        let mut listed: Option<Vec<u64>> = None;
         for (at, id) in ids.enumerate() {
             if at % ENTRIES_A_LOOK == ENTRIES_A_LOOK - 1 {
                 check_control(cancel, deadline)?;
             }
             let id = id?;
-            let word = match usize::try_from(id / 64) {
-                Ok(word) if word < limit => word,
-                _ => return Ok(None),
-            };
-            if word >= words.len() {
-                if word >= words.capacity() {
-                    let capacity = words.capacity().saturating_mul(2).min(limit).max(word + 1);
-                    let more = (capacity - words.capacity()) * size_of::<u64>();
-                    if charge.try_grow(more).is_err()
-                        || words.try_reserve_exact(capacity - words.len()).is_err()
-                    {
+            if at == 0 {
+                from = id / 64;
+            }
+            if listed.is_none() {
+                let word = (id / 64)
+                    .checked_sub(from)
+                    .and_then(|word| usize::try_from(word).ok())
+                    .filter(|word| *word < limit);
+                if let Some(word) = word {
+                    if word >= words.len() {
+                        if !room(&mut words, word + 1, limit, &mut charge) {
+                            return Ok(None);
+                        }
+                        words.resize(word + 1, 0);
+                    }
+                    words[word] |= 1 << (id % 64);
+                    continue;
+                }
+                if !listable {
+                    return Ok(None);
+                }
+                let mut held = Vec::new();
+                let set = (0..).zip(&words).flat_map(|(word, &bits)| {
+                    let first = (from + word) * 64;
+                    (0..64)
+                        .filter(move |bit| bits & (1 << bit) != 0)
+                        .map(move |bit| first + bit)
+                });
+                for id in set {
+                    let len = held.len() + 1;
+                    if len > MOST_LISTED || !room(&mut held, len, MOST_LISTED, &mut charge) {
                         return Ok(None);
                     }
+                    held.push(id);
                 }
-                words.resize(word + 1, 0);
+                charge.shrink(words.capacity() * size_of::<u64>());
+                words = Vec::new();
+                listed = Some(held);
             }
-            words[word] |= 1 << (id % 64);
+            if let Some(held) = &mut listed {
+                let len = held.len() + 1;
+                if len > MOST_LISTED || !room(held, len, MOST_LISTED, &mut charge) {
+                    return Ok(None);
+                }
+                held.push(id);
+            }
         }
+        let members = match listed {
+            Some(ids) => Members::Ids(ids),
+            None => Members::Bits { from, words },
+        };
         Ok(Some(Self {
-            words,
+            members,
             _charge: charge,
         }))
     }
@@ -89,7 +153,7 @@ enum State {
         /// The label's stored count, once asked for.
         count: Option<u64>,
     },
-    Built(LabelBits),
+    Built(LabelSet),
     Off,
 }
 
@@ -164,13 +228,13 @@ impl<'t, R: QueryReadProduct> LabelBitmaps<'t, R> {
             self.labels[at].1 = self.build(label, count)?;
         }
         Ok(match &self.labels[at].1 {
-            State::Built(bits) => bits.contains(id),
+            State::Built(set) => set.contains(id),
             _ => false,
         })
     }
 
-    /// The bitmap of `label`, or `Off` where the label counts no node, where the memory for the
-    /// bitmap or for its cursor is refused, or where its ids are too far apart.
+    /// The set of `label`, or `Off` where the label counts no node, where the memory for the set
+    /// or for its cursor is refused, or where many ids are too far apart.
     fn build(&self, label: LabelId, count: u64) -> Result<State, TraverseError> {
         if count == 0 {
             return Ok(State::Off);
@@ -183,12 +247,12 @@ impl<'t, R: QueryReadProduct> LabelBitmaps<'t, R> {
             Err(StorageError::Resource(_)) => return Ok(State::Off),
             Err(error) => return Err(error.into()),
         };
-        let limit = usize::try_from(count)
-            .unwrap_or(usize::MAX)
-            .max(LEAST_LIMIT_WORDS);
-        let cancel = self.cancel.as_ref();
-        let bits = LabelBits::build(cursor, limit, self.governor, cancel, self.deadline)?;
-        Ok(bits.map_or(State::Off, State::Built))
+        let count = usize::try_from(count).unwrap_or(usize::MAX);
+        let limit = count.max(LEAST_LIMIT_WORDS);
+        let listable = count <= MOST_LISTED;
+        let (cancel, deadline) = (self.cancel.as_ref(), self.deadline);
+        let set = LabelSet::build(cursor, limit, listable, self.governor, cancel, deadline)?;
+        Ok(set.map_or(State::Off, State::Built))
     }
 }
 
@@ -207,7 +271,7 @@ mod tests {
 
     use crate::{execute, parse_statement, prepare_statement, Caps};
 
-    use super::{LabelBitmaps, LabelBits, State, LEAST_TESTS, SHARE};
+    use super::{LabelBitmaps, LabelSet, Members, State, LEAST_TESTS, MOST_LISTED, SHARE};
 
     thread_local! {
         /// The label cursors this thread's bitmaps have asked for.
@@ -270,13 +334,33 @@ mod tests {
         body(&db.snapshot_read().unwrap(), label, &ids);
     }
 
-    fn bits_of(
+    fn set_of(
         ids: &[u64],
-        limit: usize,
+        listable: bool,
         governor: &MemoryGovernor,
         cancel: Option<&CancellationToken>,
-    ) -> Result<Option<LabelBits>, TraverseError> {
-        LabelBits::build(ids.iter().map(|&id| Ok(id)), limit, governor, cancel, None)
+    ) -> Result<Option<LabelSet>, TraverseError> {
+        let ids = ids.iter().map(|&id| Ok(id));
+        LabelSet::build(ids, 8192, listable, governor, cancel, None)
+    }
+
+    /// The set of `ids`, which holds each of them and nothing near them, and is charged.
+    fn holds(ids: &[u64], listable: bool) -> LabelSet {
+        let governor = MemoryGovernor::new(1 << 30);
+        let set = set_of(ids, listable, &governor, None).unwrap().unwrap();
+        for &id in ids {
+            assert!(set.contains(NodeId(id)), "{id}");
+            for near in [id.saturating_sub(1), id.saturating_add(1)] {
+                assert_eq!(set.contains(NodeId(near)), ids.contains(&near), "{near}");
+            }
+        }
+        assert!(!set.contains(NodeId(0)) || ids.contains(&0));
+        let held = match &set.members {
+            Members::Bits { words, .. } => words.capacity(),
+            Members::Ids(ids) => ids.capacity(),
+        };
+        assert_eq!(governor.in_use(), held * 8);
+        set
     }
 
     #[test]
@@ -289,11 +373,14 @@ mod tests {
             }
             assert_eq!(governor.in_use(), 0);
             assert!(bitmaps.lists(label, ids[2999], false).unwrap());
-            let Some((_, State::Built(bits))) = bitmaps.labels.first() else {
+            let Some((_, State::Built(set))) = bitmaps.labels.first() else {
                 panic!("built");
             };
-            assert_eq!(governor.in_use(), bits.words.capacity() * 8);
-            assert_eq!(bits._charge.bytes(), bits.words.capacity() * 8);
+            let Members::Bits { words, .. } = &set.members else {
+                panic!("a bitmap");
+            };
+            assert_eq!(governor.in_use(), words.capacity() * 8);
+            assert_eq!(set._charge.bytes(), words.capacity() * 8);
             drop(bitmaps);
             assert_eq!(governor.in_use(), 0);
         });
@@ -320,7 +407,7 @@ mod tests {
     fn memory_refused_while_it_grows_leaves_the_record_to_be_read() {
         let ids: Vec<u64> = (0..10_000).collect();
         let governor = MemoryGovernor::new(256);
-        assert!(bits_of(&ids, 8192, &governor, None).unwrap().is_none());
+        assert!(set_of(&ids, true, &governor, None).unwrap().is_none());
         assert_eq!(governor.in_use(), 0);
         over_label(100, |read, label, ids| {
             // Too little even for the cursor.
@@ -334,20 +421,40 @@ mod tests {
     }
 
     #[test]
-    fn ids_far_apart_build_no_bitmap() {
+    fn the_bitmap_starts_at_the_first_id() {
+        let ids = [524_300, 524_301, 524_363, 524_364, 600_000];
+        let set = holds(&ids, false);
+        assert!(matches!(set.members, Members::Bits { from: 8192, .. }));
+        // Below the first word, and past the last.
+        for id in [0, 524_200, 600_100, u64::MAX] {
+            assert!(!set.contains(NodeId(id)), "{id}");
+        }
+        let edge = 1_000_000 + 8191 * 64;
+        let set = holds(&[1_000_000, edge], false);
+        assert!(matches!(set.members, Members::Bits { .. }));
+        holds(&[u64::MAX - 70, u64::MAX], false);
+    }
+
+    #[test]
+    fn a_small_label_spread_far_apart_is_listed() {
+        for ids in [
+            vec![0, 1 << 39, u64::MAX],
+            vec![3, 4, 100, 9_000_000],
+            (0..MOST_LISTED as u64).map(|i| i * 1000).collect(),
+        ] {
+            assert!(matches!(holds(&ids, true).members, Members::Ids(_)));
+        }
+    }
+
+    #[test]
+    fn a_large_label_spread_far_apart_builds_nothing() {
         let governor = MemoryGovernor::new(1 << 30);
-        assert!(bits_of(&[1, 1 << 39], 8192, &governor, None)
-            .unwrap()
-            .is_none());
+        let apart = [1, 1 << 39];
+        assert!(set_of(&apart, false, &governor, None).unwrap().is_none());
+        // More ids than a list takes, whatever the stored count said.
+        let many: Vec<u64> = (0..=MOST_LISTED as u64).map(|i| i * 1000).collect();
+        assert!(set_of(&many, true, &governor, None).unwrap().is_none());
         assert_eq!(governor.in_use(), 0);
-        let edge = 8192 * 64;
-        let bits = bits_of(&[0, edge - 1], 8192, &governor, None)
-            .unwrap()
-            .unwrap();
-        assert!(bits.contains(NodeId(edge - 1)) && !bits.contains(NodeId(1)));
-        assert!(!bits.contains(NodeId(edge)));
-        assert_eq!(governor.in_use(), bits.words.capacity() * 8);
-        assert!(bits_of(&[edge], 8192, &governor, None).unwrap().is_none());
     }
 
     #[test]
@@ -356,7 +463,7 @@ mod tests {
         cancel.cancel();
         let ids: Vec<u64> = (0..2000).collect();
         let governor = MemoryGovernor::new(1 << 20);
-        let built = bits_of(&ids, 8192, &governor, Some(&cancel));
+        let built = set_of(&ids, true, &governor, Some(&cancel));
         assert!(matches!(built, Err(TraverseError::Cancelled)));
         assert_eq!(governor.in_use(), 0);
         over_label(100, |read, label, ids| {

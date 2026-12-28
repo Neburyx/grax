@@ -194,7 +194,7 @@ test('draws a hostile name as text, and a long one cut but written whole', async
   const no = 'cannot be written in a statement';
   await expect(items).toHaveText([
     `<img src=x onerror=alert(1)>\\u202E ${no}`,
-    `${'L'.repeat(200)}… 800 more characters`,
+    `${'L'.repeat(24)}…${'L'.repeat(24)}`,
     `blank name    ${no}`,
     `two words ${no}`,
     `1st ${no}`,
@@ -207,6 +207,10 @@ test('draws a hostile name as text, and a long one cut but written whole', async
   await expect(drawer(page).locator('img')).toHaveCount(0);
   // The long one alone can be written.
   await expect(named(page, 'Labels')).toHaveCount(1);
+  // Spoken and hovered, more of it than is drawn.
+  const says = `Write a query for ${'L'.repeat(100)}…${'L'.repeat(99)}`;
+  await expect(named(page, 'Labels')).toHaveAttribute('title', says);
+  await expect(named(page, 'Labels')).toHaveAttribute('aria-label', says);
   await named(page, 'Labels').click();
   await expect.poll(() => lines(page)).toBe(`MATCH (n:${long}) RETURN n LIMIT 25`);
 });

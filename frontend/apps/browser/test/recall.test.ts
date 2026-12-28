@@ -6,6 +6,9 @@ import { describe, expect, it } from 'vitest';
 import { recall } from '../src/recall.ts';
 import type { History } from '../src/state/history.ts';
 
+/** As many statements as the page lists. */
+const many = Array.from({ length: 200 }, (_, at) => `RETURN ${at}`);
+
 /** The editor on a text with the cursor at its end, and what has been run, oldest first. */
 function editor(text: string, ...run: string[]) {
   let ran = run;
@@ -136,18 +139,33 @@ describe('the walk', () => {
     expect(page.text()).toBe('RETURN 3');
   });
 
-  it('can be taken back a step at a time by undo, which also ends it', () => {
-    const page = editor('', 'RETURN 1', 'RETURN 2');
-    // Typed just before: the step is not undone together with it.
-    page.type('draft');
-    page.up();
-    page.up();
+  it('is one step of undo, however far, also under an edit, and undo ends it', () => {
+    const page = editor('', ...many);
+    // Typed just before: the walk is not undone together with it.
+    page.type('a draft');
+    for (let n = 0; n < 150; n++) page.up();
+    page.view.dispatch({ changes: { from: 0, insert: 'x' }, userEvent: 'input' });
+    expect(page.text()).toBe('xRETURN 50');
     page.undo();
-    expect(page.text()).toBe('RETURN 2');
+    expect(page.text()).toBe('RETURN 50');
     page.undo();
-    expect(page.text()).toBe('draft');
+    expect(page.text()).toBe('a draft');
     expect(page.down()).toBe(false);
-    expect(page.text()).toBe('draft');
+    // What was typed before the walk is still there to be undone.
+    page.undo();
+    expect(page.text()).toBe('');
+  });
+
+  it('gives the draft back by Down from the far end of all that the page lists', () => {
+    const page = editor('a draft', ...many);
+    page.select(2);
+    for (let n = 0; n < many.length; n++) page.up();
+    expect(page.text()).toBe('RETURN 0');
+    page.up();
+    expect(page.text()).toBe('RETURN 0');
+    for (let n = 0; n < many.length; n++) page.down();
+    expect(page.text()).toBe('a draft');
+    expect(page.cursor()).toBe(2);
   });
 
   it('is not begun while text is being composed, or with a second selection', () => {

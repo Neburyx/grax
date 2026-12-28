@@ -170,7 +170,9 @@ test('the arrows go through what was run, give the draft back and send nothing',
 
   await up(page);
   await expect.poll(() => lines(page)).toBe('RETURN 2\nAS two');
-  // One undo gives back the text before the step, and ends the walk.
+  await up(page);
+  await expect.poll(() => lines(page)).toBe('RETURN 1');
+  // One undo gives back the draft, however far the walk went, and ends it.
   await page.keyboard.press('ControlOrMeta+z');
   await expect.poll(() => lines(page)).toBe('draft!');
   await down(page);
@@ -218,11 +220,11 @@ test('the arrows are the list of completions’ while it is open', async ({ page
   await page.keyboard.type('MATCH (n:');
   const options = page.getByRole('listbox', { name: 'Completions' }).getByRole('option');
   await expect(options).toHaveText(['City', 'Person']);
-  // The list takes no key for a moment after it opens: pressed until it has moved.
-  await expect(async () => {
-    await down(page);
-    await expect(options.nth(1)).toHaveAttribute('aria-selected', 'true', { timeout: 1_000 });
-  }).toPass();
+  // The library takes no key for a moment after the list opens, and an arrow pressed in it moves
+  // the cursor and shuts the list. Only a time passed ends that, as in the completion's own spec.
+  await page.waitForTimeout(150);
+  await down(page);
+  await expect(options.nth(1)).toHaveAttribute('aria-selected', 'true');
   await up(page);
   await expect(options.first()).toHaveAttribute('aria-selected', 'true');
   expect(await lines(page)).toBe('MATCH (n:');

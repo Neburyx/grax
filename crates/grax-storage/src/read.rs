@@ -122,9 +122,10 @@ impl SnapshotRead {
         self.records.holds(CfId::Nodes, id)
     }
 
-    /// Keeps the record of a node a scan has read, for the property reads that follow.
-    pub(crate) fn keep_node(&self, id: u64, bytes: &[u8]) {
-        self.records.put(CfId::Nodes, id, bytes);
+    /// Keeps the record of a node a scan has read, for the property reads that follow; false if
+    /// it is too long to keep.
+    pub(crate) fn keep_node(&self, id: u64, bytes: &[u8]) -> bool {
+        self.records.put(CfId::Nodes, id, bytes)
     }
 
     /// The node scan that was being read has ended.

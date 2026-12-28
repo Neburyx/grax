@@ -6,7 +6,7 @@ import { type Metrics, readSeries } from '@grax/client';
 import type { Health } from '@grax/wire';
 import { type ReactNode, useSyncExternalStore } from 'react';
 import { get, read, type Source, subscribe, type Why } from '../state/overview.ts';
-import { useRead } from './fresh.tsx';
+import { timeOf, useRead } from './fresh.tsx';
 import { Icon } from './icon.tsx';
 
 type Reason = Health['reasons'][number];
@@ -114,11 +114,16 @@ function Size({ bytes }: { bytes: bigint }) {
   );
 }
 
-function age(seconds: number): string {
+/** How old a sample was when the answer that gave it came: the page's words do not move on. */
+function age(seconds: number, at: number): string {
   const whole = Math.floor(seconds);
-  if (whole < 120) return `Read ${whole} s ago`;
-  if (whole < 7200) return `Read ${Math.floor(whole / 60)} min ago`;
-  return `Read ${Math.floor(whole / 3600)} h ago`;
+  const old =
+    whole < 120
+      ? `${whole} s`
+      : whole < 7200
+        ? `${Math.floor(whole / 60)} min`
+        : `${Math.floor(whole / 3600)} h`;
+  return `Read ${old} before ${timeOf(at)}`;
 }
 
 interface Row {
@@ -170,7 +175,7 @@ function figure(of: Figure, source: Source<Metrics>): Row | undefined {
   const marks = [
     found.partial && 'Partial: something is left uncounted',
     note,
-    seconds !== undefined && seconds >= OLD_SECONDS && age(seconds),
+    seconds !== undefined && seconds >= OLD_SECONDS && age(seconds, source.at),
   ].filter(Boolean);
   return {
     name,
@@ -225,11 +230,11 @@ const NOW = [
 ];
 const SERVER = ['Version', 'Storage engine', 'Storage format'];
 
-function now(health: Health): Row[] {
+function now(health: Health, at: number): Row[] {
   const { state, observedAgeMs, backgroundErrors } = health.storageHealth;
   const old =
     observedAgeMs !== undefined && observedAgeMs >= BigInt(OLD_SECONDS * 1000)
-      ? age(Number(observedAgeMs / 1000n))
+      ? age(Number(observedAgeMs / 1000n), at)
       : undefined;
   return [
     { name: 'Reads open', value: count(health.activeReads) },
@@ -263,12 +268,12 @@ const server = (health: Health): Row[] => [
   { name: 'Storage format', value: `${health.schemaVersion}` },
 ];
 
-/** What a held reason still waits for. */
-function held({ conditionObserved, remainingMs }: Health['holds'][number]): string {
+/** What a held reason still waited for when health was read. */
+function held({ conditionObserved, remainingMs }: Health['holds'][number], at: number): string {
   const seconds = count((remainingMs + 999n) / 1000n);
   return conditionObserved === 'absent'
-    ? `It has recovered. The server waits ${seconds} more seconds before it counts this as over, so that it does not switch back and forth.`
-    : `The server cannot tell now whether it is over. It counts it for at least ${seconds} more seconds.`;
+    ? `At ${timeOf(at)} it had recovered. The server was then to wait ${seconds} more seconds before counting this as over, so that it does not switch back and forth.`
+    : `At ${timeOf(at)} the server could not tell whether it was over. It was then to count it for at least ${seconds} more seconds.`;
 }
 
 interface Verdict {
@@ -315,6 +320,7 @@ function verdict(source: Source<Health>): Verdict {
 function Band({ source }: { source: Source<Health> }) {
   const { tone, title, text } = verdict(source);
   const health = source.state === 'read' ? source.value : undefined;
+  const at = source.state === 'read' ? source.at : 0;
   return (
     <section className={`verdict ${tone}`} aria-labelledby="verdict-title">
       <h2 id="verdict-title">
@@ -330,7 +336,7 @@ function Band({ source }: { source: Source<Health> }) {
             return (
               <li key={reason}>
                 <b>{name}</b> <code>{hold ? `${reason} · held` : reason}</code>
-                <p>{hold ? held(hold) : detail}</p>
+                <p>{hold ? held(hold, at) : detail}</p>
               </li>
             );
           })}
@@ -369,7 +375,10 @@ export function AdminOverview() {
     <div className="overview">
       <Band source={health} />
       <div className="cols">
-        <Group title="Now" rows={answered ? now(answered) : fromHealth(NOW, health)} />
+        <Group
+          title="Now"
+          rows={health.state === 'read' ? now(health.value, health.at) : fromHealth(NOW, health)}
+        />
         <Group title="Space" rows={SPACE.map((each) => figure(each, metrics))} />
         <Group title="Index work" rows={INDEX_WORK.map((each) => figure(each, metrics))} />
         <Group title="Server" rows={answered ? server(answered) : fromHealth(SERVER, health)} />

@@ -4,6 +4,27 @@
   overflow-wrap: anywhere;
 }
 
+/* The whole of names too long for the question: its own scroll, so that the buttons stay in sight. */
+.indexes .drop-names {
+  max-height: min(30vh, 200px);
+  overflow: auto;
+  margin: 10px 0;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  white-space: pre-wrap;
+}
+
+.indexes .drop-names:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.indexes .schema-pages {
+  justify-content: flex-start;
+  padding: 0 0 8px;
+}
+
 .indexes h2:focus-visible {
   width: fit-content;
   outline: 2px solid var(--focus);

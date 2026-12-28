@@ -14,6 +14,7 @@ thread_local! {
     /// Stands in for [`super::LEADING_ROWS`].
     pub(super) static LEADING: Cell<Option<u64>> = const { Cell::new(None) };
     pub(super) static FAILING: Cell<&'static [usize]> = const { Cell::new(&[]) };
+    pub(super) static CANCEL_AT: Cell<Option<usize>> = const { Cell::new(None) };
     /// The parts this thread has taken in.
     pub(super) static PARTS: Cell<u64> = const { Cell::new(0) };
     /// The split folds this thread has gone back to folding itself.
@@ -30,6 +31,13 @@ pub(super) fn failed(
         Some(0) => Err(Failed::Error(TraverseError::Dangling("lower chunk"))),
         Some(_) => Err(Failed::Error(TraverseError::Dangling("higher chunk"))),
         None => part,
+    }
+}
+
+/// Cancels the statement as a worker comes to the chunk `at`.
+pub(super) fn cancel(at: Option<usize>, chunk: usize, token: &Option<CancellationToken>) {
+    if let Some(token) = token.as_ref().filter(|_| at == Some(chunk)) {
+        token.cancel();
     }
 }
 
@@ -54,7 +62,6 @@ fn films(body: impl FnOnce(&Database)) {
         })
         .collect();
     for i in 0..PEOPLE {
-        // One name is not a number, for the error of a `sum` that must not be one.
         let props = PropMap::from([(name, Value::Int(i % 29))]);
         let from = write.create_node(vec![person], props).unwrap();
         for k in 0..2 + i % 3 {
@@ -121,9 +128,11 @@ fn any_number_of_threads_gives_the_rows_of_one() {
             let (one, parts) = run(db, src, 1, 1 << 26, None);
             assert_eq!(parts, 0);
             for threads in [2, 4, 8] {
+                REFUSALS.set(0);
                 let (many, parts) = run(db, src, threads, 1 << 26, None);
                 assert_eq!(many.as_ref().unwrap(), one.as_ref().unwrap(), "{src}");
                 assert!(parts > 1, "{src}: {parts} parts");
+                assert_eq!(REFUSALS.get(), 0, "{src}");
             }
         }
         LEADING.set(None);
@@ -182,9 +191,12 @@ fn the_error_of_the_lowest_chunk_and_a_cancel_end_a_split_fold() {
         }
         FAILING.set(&[]);
 
+        // Cancelled by a worker, so after the workers have started.
         let token = CancellationToken::new();
-        token.cancel();
+        CANCEL_AT.set(Some(20));
         let (result, _) = run(db, QUERIES[1], 4, 1 << 26, Some(&token));
+        CANCEL_AT.set(None);
+        assert!(token.is_cancelled());
         assert!(matches!(
             result,
             Err(ExecError::Traverse(TraverseError::Cancelled))

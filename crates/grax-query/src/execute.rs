@@ -3436,7 +3436,11 @@ where
                 let (op, slots) = match total {
                     Some(total) => self.compile_stored_count(group, total, items)?,
                     None => {
-                        let sorted = self.sorted_items.clone();
+                        // Only the parts of a split fold use this copy.
+                        let sorted = match self.split {
+                            Some(_) => self.sorted_items.clone(),
+                            None => Vec::new(),
+                        };
                         let child = self.compile_plan(input)?;
                         let parts = self.parts_of(input, items, *by_node, sorted);
                         let (mut aggregate, id, slots) =

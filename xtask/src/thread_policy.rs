@@ -331,8 +331,9 @@ impl<'ast> Visit<'ast> for Inspector<'_> {
             .map(|pair| (pair[0].as_str(), pair[1].as_str()))
             .collect();
         let scoped = SCOPED_THREADS.contains(&self.path);
-        // Code that names the scope can start threads in one opened elsewhere.
-        if pairs.contains(&("thread", "Scope")) && !scoped {
+        // Code that names the scope can start threads in one opened elsewhere, or call its
+        // `spawn` as a function, which the check of method calls does not see.
+        if pairs.contains(&("thread", "Scope")) {
             self.fail("a scoped thread");
         }
         match pairs.last() {
@@ -752,6 +753,10 @@ mod tests {
             ("b.spawn_scoped(s, run)".to_owned(), "a scoped thread"),
             ("std::thread::spawn(run)".to_owned(), "an unnamed thread"),
             (
+                "std::thread::Scope::spawn(s, run)".to_owned(),
+                "a scoped thread",
+            ),
+            (
                 "std::thread::Builder::new().spawn_scoped(s, run)".to_owned(),
                 "a scoped thread",
             ),
@@ -759,7 +764,7 @@ mod tests {
             let found = rules(listed, &body);
             assert!(found.contains(&rule), "{body}: {found:?}");
         }
-        // The scope's type is named nowhere else, so no other file takes one in.
+        // The scope's type is named nowhere, so no file takes one in.
         let source = "fn f(s: &std::thread::Scope<'_, '_>) { s.spawn(run); }";
         assert_eq!(check(source)[0].rule, "a scoped thread");
         let import = "use std::thread::Scope;";

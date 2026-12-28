@@ -33,7 +33,8 @@ use crate::statement_catalog::StatementCatalog;
 use crate::Slot;
 
 /// The chunks a label is cut into. It does not depend on the threads, so that the rows are added
-/// up in the same order on any number of them.
+/// up in the same order on any number of them, unless memory is refused: then one thread folds
+/// them all, in its own order.
 const CHUNKS: usize = 64;
 /// The rows the statement's own thread folds before others start.
 const LEADING_ROWS: u64 = 16_384;
@@ -110,6 +111,9 @@ struct Worker<'a> {
     /// Chunks whose fold a test has fail.
     #[cfg(test)]
     failing: &'static [usize],
+    /// The chunk at which a test has the statement cancelled.
+    #[cfg(test)]
+    cancel_at: Option<usize>,
 }
 
 /// Why a part did not give a fold.
@@ -170,6 +174,8 @@ impl Worker<'_> {
             let Some(ids) = chunks.get(chunk) else {
                 break;
             };
+            #[cfg(test)]
+            tests::cancel(self.cancel_at, chunk, &self.cancel);
             let part = self.chunk(
                 ids.clone(),
                 None,
@@ -261,6 +267,8 @@ impl Split<'_> {
             deadline: self.deadline,
             #[cfg(test)]
             failing: tests::FAILING.get(),
+            #[cfg(test)]
+            cancel_at: tests::CANCEL_AT.get(),
         }
     }
 

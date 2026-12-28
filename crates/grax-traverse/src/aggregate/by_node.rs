@@ -134,6 +134,10 @@ impl Partials {
                     mine.since[i] = partial.since[i];
                 }
             }
+            // As `fold`, whose longer values count against the limit like new nodes.
+            if self.charge.bytes() > self.limit {
+                return Ok(false);
+            }
         }
         self.rows += other.rows;
         Ok(true)
@@ -908,5 +912,24 @@ mod tests {
             both > 300 && only_key == 0,
             "both {both} only_key {only_key} only_node {only_node} worst {worst}"
         );
+    }
+
+    #[test]
+    fn a_longer_extreme_of_a_known_node_counts_against_the_limit() {
+        let governor = MemoryGovernor::new(1 << 20);
+        let ctx = ExecCtx::new(&NoProfile, &governor, Caps::default());
+        let db = DatabaseId(0);
+        let part = |name: &str, limit| {
+            let mut part = super::Partials::part(&governor, limit).unwrap();
+            let mut cells = vec![EvalCell::Value(Value::Str(name.into()))];
+            let kinds = [AggKind::Max].into_iter();
+            let fitted = part.fold(Some(NodeId(1)), &mut cells, kinds, db);
+            assert!(fitted.unwrap());
+            part
+        };
+        let mut mine = part("a", 4_000);
+        assert!(mine.absorb(part("b", 4_000), db, &ctx).unwrap());
+        let long = part(&"c".repeat(3_900), 8_000);
+        assert!(!mine.absorb(long, db, &ctx).unwrap());
     }
 }

@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use grax_core::{CancellationToken, MemoryGovernor, PropMap, Value};
@@ -28,6 +28,8 @@ thread_local! {
     pub(super) static RECORD_READS: Cell<u64> = const { Cell::new(0) };
     /// The workers, the sets they built and the halted folds of that fold.
     static SEEN: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
+    /// The workers that panicked by a fault and the rows they answered from a set, of that fold.
+    static BY_WORKERS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
     pub(super) static FAULTS: Cell<Faults> = Cell::new(Faults::default());
     pub(super) static REFUSED_SPAWN: Cell<Option<usize>> = const { Cell::new(None) };
 }
@@ -43,6 +45,8 @@ pub(super) struct Faults {
     hold_at: Option<usize>,
     /// This chunk waits until that one is held.
     after_held: Option<usize>,
+    /// Set once a fold is held.
+    held: Option<&'static AtomicBool>,
 }
 
 fn wait_for(done: impl Fn() -> bool) {
@@ -61,14 +65,31 @@ impl Faults {
     pub(super) fn come_to(self, chunk: usize, halt: &Halt, scanned: &Scanned) {
         if self.hold_at == Some(chunk) {
             scanned.holding.store(true, Ordering::SeqCst);
+            if let Some(held) = self.held {
+                held.store(true, Ordering::SeqCst);
+            }
             wait_for(|| halt.tokens[chunk].is_cancelled());
             scanned.halted.fetch_add(1, Ordering::Relaxed);
         }
         if self.after_held == Some(chunk) {
             wait_for(|| scanned.holding.load(Ordering::SeqCst));
         }
-        assert!(!self.panic_at.contains(&chunk), "secret {chunk}");
+        if self.panic_at.contains(&chunk) {
+            // None panics before all have come to theirs, so that all of them do.
+            scanned.panics.fetch_add(1, Ordering::SeqCst);
+            let all = self.panic_at.len() as u64;
+            wait_for(|| scanned.panics.load(Ordering::SeqCst) == all);
+            panic!("secret {chunk}");
+        }
     }
+}
+
+/// What a worker's sets came to, since it had built `built` and answered `hits` rows.
+pub(super) fn used(scanned: &Scanned, built: u32, hits: u32) {
+    let (now_built, now_hits) = crate::eval::SET_USE.get();
+    let add = |to: &AtomicU64, of: u32| to.fetch_add(u64::from(of), Ordering::Relaxed);
+    add(&scanned.sets_built, now_built - built);
+    add(&scanned.set_hits, now_hits - hits);
 }
 
 /// Keeps what the last split fold of this thread counted.
@@ -80,6 +101,7 @@ pub(super) fn seen(scanned: &Scanned) {
         read(&scanned.sets_built),
         read(&scanned.halted),
     ));
+    BY_WORKERS.set((read(&scanned.panics), read(&scanned.set_hits)));
 }
 
 /// The part's fold, or for a chunk that is to fail an error that says which it is.
@@ -259,11 +281,15 @@ fn a_list_parameter_is_hashed_once_and_read_by_the_threads() {
         LEADING.set(Some(16));
         let src = "MATCH (p:Person)-[:MADE]->(f:Film) WHERE f.year IN $years RETURN count(*)";
         let (one, _) = run(db, src, 1, 1 << 26, None);
+        let before = crate::eval::SET_USE.get().0;
         let (many, parts) = run(db, src, 4, 1 << 26, None);
         assert_eq!(many.unwrap(), one.unwrap());
         assert!(parts > 1, "{parts} parts");
         let (workers, built, _) = SEEN.get();
         assert_eq!((workers, built), (4, 0));
+        // The lead built the one set, on this thread, and the workers answered from it.
+        assert_eq!(crate::eval::SET_USE.get().0 - before, 1);
+        assert!(BY_WORKERS.get().1 > 0);
         LEADING.set(None);
     });
 }
@@ -297,8 +323,8 @@ fn a_thread_that_does_not_start_leaves_the_answer_of_one() {
     });
 }
 
-/// Neither the panic nor what it says is lost on the way to the statement's thread, which the
-/// hook of a server sees to; see `grax-server`'s.
+/// A worker's panic is raised again on the statement's thread, under a message of its own; where
+/// it was is what the hook of a server sees to, see `grax-server`'s.
 #[test]
 fn a_panic_in_any_thread_ends_the_statement_as_one_of_its_own_thread() {
     films(|db| {
@@ -330,7 +356,23 @@ fn a_panic_in_any_thread_ends_the_statement_as_one_of_its_own_thread() {
             let governor = MemoryGovernor::new(1 << 26);
             let run = || run_charging(db, QUERIES[1], 8, &governor, None);
             let ended = catch_unwind(AssertUnwindSafe(run));
-            assert!(ended.is_err(), "case {at}: {ended:?}");
+            let payload = ended.expect_err("a panic");
+            let said = payload
+                .downcast_ref::<&str>()
+                .map(ToString::to_string)
+                .or_else(|| payload.downcast_ref::<String>().cloned());
+            let by_worker = faults.lead_panic_at.is_none();
+            let relayed = if by_worker {
+                "a query thread panicked"
+            } else {
+                "secret 0"
+            };
+            assert_eq!(said.as_deref(), Some(relayed), "case {at}");
+            if by_worker {
+                let fired = (BY_WORKERS.get().0, SEEN.get().2 == 1);
+                let meant = (faults.panic_at.len() as u64, faults.hold_at.is_some());
+                assert_eq!(fired, meant, "case {at}");
+            }
             assert_eq!(governor.in_use(), 0, "case {at}");
         }
         FAULTS.set(faults);
@@ -399,6 +441,39 @@ fn memory_refused_to_the_parts_gives_the_answer_of_one_thread() {
             fell_back > 0 && answered > fell_back,
             "{answered} {fell_back}"
         );
+    });
+}
+
+/// The workers look at the statement's cancel themselves: a callback that was there first, and
+/// does not return, holds up no fold.
+#[test]
+fn a_cancel_ends_a_split_fold_whatever_its_callbacks_do() {
+    static HELD: AtomicBool = AtomicBool::new(false);
+    static ENDED: AtomicBool = AtomicBool::new(false);
+    films(|db| {
+        LEADING.set(Some(16));
+        // The first chunk a worker takes: the statement's thread has nothing to take in before it.
+        FAULTS.set(Faults {
+            hold_at: Some(1),
+            held: Some(&HELD),
+            ..Faults::default()
+        });
+        let token = CancellationToken::new();
+        let _blocking = token.register(|| wait_for(|| ENDED.load(Ordering::SeqCst)));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                wait_for(|| HELD.load(Ordering::SeqCst));
+                token.cancel();
+            });
+            let (result, _) = run(db, QUERIES[1], 8, 1 << 26, Some(&token));
+            ENDED.store(true, Ordering::SeqCst);
+            assert!(matches!(
+                result,
+                Err(ExecError::Traverse(TraverseError::Cancelled))
+            ));
+        });
+        FAULTS.set(Faults::default());
+        LEADING.set(None);
     });
 }
 

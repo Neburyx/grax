@@ -66,9 +66,18 @@ enum Source {
 pub struct RangeTally {
     yielded: Cell<u64>,
     passed: Cell<bool>,
+    /// Whether a range has been read from the records, so that the next starts on them.
+    turned: Cell<bool>,
 }
 
 impl RangeTally {
+    /// The tally of ranges that follow one already read from the records.
+    pub fn after_a_pass() -> Self {
+        let tally = Self::default();
+        tally.turned.set(true);
+        tally
+    }
+
     /// The nodes given since the last call, and whether one of the scans took the pass; then
     /// starts again.
     pub fn take(&self) -> (u64, bool) {
@@ -246,26 +255,50 @@ fn step(cursor: &mut NodeRecords, read: &SnapshotRead, label: u32) -> Result<Ste
 }
 
 impl ScannedNodes<'_> {
-    /// Turns to the records if the label is dense enough. Asked once.
-    fn turn_to_records(&mut self) -> Result<(), StorageError> {
+    /// Starts on the records, without watching the reads anew, as an earlier range did. A node
+    /// that one scan would meet without its label is then not taken from the label index.
+    fn start_on_records(&mut self) -> Result<(), StorageError> {
+        // One cursor at a time under the statement's budget.
+        self.source = Source::Done;
+        let from = *self.ids.start();
+        let next = self
+            .read
+            .next_of(self.label, from, self.governor.as_ref())?;
+        match next.filter(|id| self.ids.contains(id)) {
+            Some(first) => {
+                self.first = first;
+                self.turn_to_records(first)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Turns to the records, from `from` on, if the label is dense enough. Asked once.
+    fn turn_to_records(&mut self, from: u64) -> Result<(), StorageError> {
         self.watching = false;
         let count = self.read.label_cardinality(LabelId(self.label))?;
         if count < MIN_NODES {
-            return Ok(());
+            return match self.source {
+                Source::Done => self.open_index_from(from),
+                _ => Ok(()),
+            };
         }
         // The widest span of ids this many nodes may be spread over.
         let span = count.saturating_mul(100) / MIN_PERCENT;
         // One cursor at a time under the statement's budget.
         self.source = Source::Done;
         match self.pass_end(span)? {
-            Some(end) if end > self.last => {
+            Some(end) if end >= from => {
                 match self.tally {
-                    Some(tally) => tally.passed.set(true),
+                    Some(tally) => {
+                        tally.passed.set(true);
+                        tally.turned.set(true);
+                    }
                     None => self.expected = Some(count),
                 }
-                self.open_records(self.last + 1, end)
+                self.open_records(from, end)
             }
-            _ => self.open_index_after(self.last),
+            _ => self.open_index_from(from),
         }
     }
 
@@ -303,8 +336,16 @@ impl ScannedNodes<'_> {
 
     fn open_index_after(&mut self, after: u64) -> Result<(), StorageError> {
         self.source = Source::Done;
+        match after.checked_add(1) {
+            Some(from) => self.open_index_from(from),
+            None => Ok(()),
+        }
+    }
+
+    fn open_index_from(&mut self, from: u64) -> Result<(), StorageError> {
+        self.source = Source::Done;
         let to = *self.ids.end();
-        if let Some(from) = after.checked_add(1).filter(|from| *from <= to) {
+        if from <= to {
             let governor = self.governor.as_ref();
             let cursor = snapshot_label_cursor(self.read.lease(), self.label, from..=to, governor)?;
             self.source = Source::Index(cursor);
@@ -331,7 +372,9 @@ impl ScannedNodes<'_> {
             self.reads += 1;
         }
         if self.reads >= READS {
-            self.turn_to_records()?;
+            if let Some(from) = self.last.checked_add(1) {
+                self.turn_to_records(from)?;
+            }
         } else if self.yielded >= WATCHED {
             self.watching = false;
         }
@@ -339,6 +382,10 @@ impl ScannedNodes<'_> {
     }
 
     fn advance(&mut self) -> Result<Option<u64>, StorageError> {
+        let turned = self.tally.is_some_and(|tally| tally.turned.get());
+        if self.watching && self.yielded == 0 && turned {
+            self.start_on_records()?;
+        }
         if self.watching && self.yielded > 0 {
             self.watch()?;
         }
@@ -724,7 +771,8 @@ mod tests {
         let expected = label_index(db.handle());
         let (ids, reads, yielded, passed) = scan_ranges(db.handle());
         assert_eq!(ids, expected);
-        assert_eq!((reads, yielded, passed), (4 * u64::from(READS), 1350, true));
+        // Only the first range watches the reads; the others start on the records.
+        assert_eq!((reads, yielded, passed), (u64::from(READS), 1350, true));
 
         // Dense at its start and sparse as a whole, so one scan of it stays on the index.
         let db = store(20_000, |at| at < 1100 || at % 1000 == 0, |_, _| {});
@@ -765,6 +813,22 @@ mod tests {
             assert_eq!(ids, expected[..limit]);
             let reads = read.node_reads_for_test() - before;
             assert_eq!(reads, limit.min(READS as usize) as u64);
+        }
+    }
+
+    #[test]
+    fn a_range_after_a_pass_starts_on_the_records() {
+        // Dense, then sparse, which stays on the label index.
+        for (every, passes) in [(1, true), (8, false)] {
+            let db = store(9000, |at| at % every == 0, |_, _| {});
+            let read = db.handle().snapshot_read().unwrap();
+            let all = label_index(db.handle());
+            let tally = RangeTally::after_a_pass();
+            let ids = all[500]..=all[900];
+            let cursor = read.scan_cursor_between(LABEL.get(), ids, &tally, None);
+            let ids: Vec<u64> = cursor.unwrap().map(Result::unwrap).collect();
+            assert_eq!(ids, all[500..=900]);
+            assert_eq!(tally.take(), (401, passes), "one in {every}");
         }
     }
 }

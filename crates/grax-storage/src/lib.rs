@@ -632,7 +632,8 @@ pub trait TopologyReadProduct: topology_read_private::Sealed + Sized {
     /// iterator; a write transaction reads each as usual.
     ///
     /// A snapshot's cursor is charged to `share`, not to itself: one cursor at a time per share,
-    /// and `share` outlives it.
+    /// and `share` outlives it. A share belongs to one governor, that of its first cursor, which
+    /// keeps what it charged: every call is to pass it.
     fn shared_cursor(
         &self,
         share: &mut AdjShare,

@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::mpsc;
 
 use grax_core::panic_relay::{self, Caught};
 use grax_core::{
@@ -79,6 +79,11 @@ struct Scanned {
     sets_built: AtomicU64,
     #[cfg(test)]
     halted: AtomicU64,
+    /// The faults that had a worker panic, and the rows the workers answered from a set.
+    #[cfg(test)]
+    panics: AtomicU64,
+    #[cfg(test)]
+    set_hits: AtomicU64,
     /// A fold has come to where it is held.
     #[cfg(test)]
     holding: AtomicBool,
@@ -117,14 +122,17 @@ struct Halt {
     /// No further chunk is taken up.
     stop: AtomicBool,
     /// Each chunk's fold looks at its own, as it looks at a statement's cancel.
-    tokens: Arc<Vec<CancellationToken>>,
+    tokens: Vec<CancellationToken>,
 }
 
 impl Halt {
-    fn new(chunks: usize) -> Self {
+    /// The chunks' tokens are children of the statement's: its cancel is seen by every fold as it
+    /// is by the statement's own thread.
+    fn new(chunks: usize, statement: Option<&CancellationToken>) -> Self {
+        let token = |_| statement.map_or_else(CancellationToken::new, CancellationToken::child);
         Self {
             stop: AtomicBool::new(false),
-            tokens: Arc::new((0..chunks).map(|_| CancellationToken::new()).collect()),
+            tokens: (0..chunks).map(token).collect(),
         }
     }
 
@@ -231,7 +239,11 @@ impl Worker<'_> {
         let catalog = StatementCatalog::new(&lookups, false);
         let param_cache = RefCell::default();
         let parameter_sets = ParameterSets::holding(&shared.sets);
-        let tally = RangeTally::default();
+        let tally = if self.scanned.passed.load(Ordering::Relaxed) {
+            RangeTally::after_a_pass()
+        } else {
+            RangeTally::default()
+        };
         let bitmaps = Rc::new(RefCell::new(LabelBitmaps::frozen(
             view,
             self.governor,
@@ -240,7 +252,7 @@ impl Worker<'_> {
         #[cfg(test)]
         self.scanned.workers.fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
-        let built = crate::eval::SET_USE.get().0;
+        let (built, hits) = crate::eval::SET_USE.get();
         while !halt.stop.load(Ordering::Relaxed) {
             let chunk = next.fetch_add(1, Ordering::Relaxed);
             let Some(ids) = chunks.get(chunk) else {
@@ -272,10 +284,7 @@ impl Worker<'_> {
             }
         }
         #[cfg(test)]
-        self.scanned.sets_built.fetch_add(
-            u64::from(crate::eval::SET_USE.get().0 - built),
-            Ordering::Relaxed,
-        );
+        tests::used(self.scanned, built, hits);
     }
 
     /// Folds the chunk `ids` into `into`, or into a new part that folds by node as `by_node` says.
@@ -419,12 +428,7 @@ impl Split<'_> {
         let threads = self.threads.min(chunks.len() - done).min(MOST_THREADS);
         let by_node = folded.by_node().then(|| folded.limit() / threads);
         let next = AtomicUsize::new(done);
-        let halt = Halt::new(chunks.len());
-        // A statement cancelled stops every chunk's fold, as it stops the statement's own thread.
-        let _cancelled = self.cancel.as_ref().map(|cancel| {
-            let tokens = Arc::clone(&halt.tokens);
-            cancel.register(move || tokens.iter().for_each(CancellationToken::cancel))
-        });
+        let halt = Halt::new(chunks.len(), self.cancel.as_ref());
         let (send, receive) = mpsc::channel();
         let (next, halt, chunks, shared) = (&next, &halt, &chunks, &shared);
         let (mut failed, mut panicked) = (None, None);

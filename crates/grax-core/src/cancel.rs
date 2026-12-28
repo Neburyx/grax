@@ -203,6 +203,8 @@ struct CancelInner {
     /// an already-cancelled token fires immediately and is not retained, so this never grows unbounded.
     reg: Mutex<Registry>,
     next_id: AtomicU64,
+    /// The token this one is a child of.
+    parent: Option<CancellationToken>,
 }
 
 /// A runtime-neutral cooperative cancellation signal. Cloning shares one underlying state (an
@@ -235,13 +237,26 @@ impl CancellationToken {
                 cancelled: AtomicBool::new(false),
                 reg: Mutex::new(Registry::default()),
                 next_id: AtomicU64::new(0),
+                parent: None,
             }),
         }
+    }
+
+    /// A token that reads as cancelled once it or `self` is. For work that looks at its token as it
+    /// goes: the new token's callbacks and wakers fire only when it is cancelled itself.
+    pub fn child(&self) -> Self {
+        let mut child = Self::new();
+        // Not shared with anything yet.
+        if let Some(inner) = Arc::get_mut(&mut child.inner) {
+            inner.parent = Some(self.clone());
+        }
+        child
     }
 
     /// Whether cancellation has been requested (monotonic: once true, always true).
     pub fn is_cancelled(&self) -> bool {
         self.inner.cancelled.load(Ordering::Acquire)
+            || self.inner.parent.as_ref().is_some_and(Self::is_cancelled)
     }
 
     /// Request cancellation. Idempotent: the first call flips the flag, wakes every subscribed engine

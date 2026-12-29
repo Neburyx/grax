@@ -233,6 +233,7 @@ fn a_host_run_with_a_blocked_sample_exits_as_not_released() {
             plant_sample_hook(hook, LIMIT);
             let listen = ["server.listen", "server.grpc_listen"]
                 .map(|key| ["--set".into(), format!("{key}=127.0.0.1:0").into()]);
+            grax_storage::raise_open_file_limit();
             let input = HostInput::new(
                 listen.concat(),
                 Vec::new(),
@@ -317,6 +318,7 @@ fn watched_run(root: std::path::PathBuf, join: Duration) {
         "shutdown.runtime_teardown_ms=100",
     ];
     let settings = settings.map(|setting| ["--set".into(), setting.into()]);
+    grax_storage::raise_open_file_limit();
     let input = HostInput::new(
         settings.concat(),
         Vec::new(),

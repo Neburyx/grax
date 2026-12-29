@@ -191,6 +191,7 @@ pub(super) mod tests {
     }
 
     fn input(directory: Option<PathBuf>, arguments: &[&str], error: &Captured) -> HostInput {
+        grax_storage::raise_open_file_limit();
         HostInput::new(
             arguments.iter().map(OsString::from).collect(),
             Vec::new(),

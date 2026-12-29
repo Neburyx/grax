@@ -170,6 +170,7 @@ fn counted() -> (LogFlush, Arc<AtomicUsize>) {
 fn run(fixture: &Fixture, arguments: &[&str], output: Box<Stream>, error: Box<Stream>) -> HostRun {
     let stop = grax_server::HostStop::new();
     let listen = stop::ANY_PORTS;
+    grax_storage::raise_open_file_limit();
     let input = HostInput::new(
         arguments.iter().chain(&listen).map(Into::into).collect(),
         Vec::new(),

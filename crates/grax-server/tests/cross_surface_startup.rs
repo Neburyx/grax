@@ -35,6 +35,7 @@ impl Write for Captured {
 fn refused(path: &Path) -> (ExitClass, String) {
     let error = Captured::default();
     let set = format!("database.path={}", path.display());
+    grax_storage::raise_open_file_limit();
     let run = run_host(HostInput::new(
         vec!["--set".into(), set.into()],
         Vec::new(),

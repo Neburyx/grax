@@ -36,6 +36,7 @@ fn panicking_run() -> (ExitClass, String) {
 
 fn run_with(probe: fn()) -> (ExitClass, String) {
     let error = Captured::default();
+    grax_storage::raise_open_file_limit();
     let mut input = HostInput::new(
         Vec::new(),
         Vec::new(),
@@ -125,6 +126,7 @@ fn unguarded_run() {
     use crate::panic_hook::tests::{earlier_calls, install_over_counter, MARKER};
 
     install_over_counter();
+    grax_storage::raise_open_file_limit();
     let mut input = HostInput::new(
         Vec::new(),
         Vec::new(),

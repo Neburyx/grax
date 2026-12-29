@@ -31,6 +31,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        grax_storage::raise_open_file_limit();
         static ID: AtomicUsize = AtomicUsize::new(0);
         let cleanup = TemporaryCleanupAuthority::new(
             TemporaryDatabaseTarget::reserve(&format!(

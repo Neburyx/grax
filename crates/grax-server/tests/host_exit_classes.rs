@@ -266,6 +266,7 @@ fn host_as_given(
     let output = Captured::default();
     let error = Captured::default();
     let stop = grax_server::HostStop::new();
+    grax_storage::raise_open_file_limit();
     let input = HostInput::new(
         arguments,
         environment,

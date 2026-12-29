@@ -375,6 +375,7 @@ fn host_taking(
     // The runs count the calls on a stream, and the readiness events arrive when the service's
     // threads say.
     let quiet = ["--set", "logging.filter=info,grax_server::readiness=off"];
+    grax_storage::raise_open_file_limit();
     let input = HostInput::new(
         arguments
             .iter()

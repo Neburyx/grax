@@ -61,6 +61,8 @@ pub(super) struct Fixture {
 
 impl Fixture {
     pub(super) fn new(label: &str) -> Self {
+        // As a program does before it starts the host.
+        grax_storage::raise_open_file_limit();
         let cleanup = TemporaryCleanupAuthority::new(
             TemporaryDatabaseTarget::reserve(&format!("host-release-{label}")).unwrap(),
         );

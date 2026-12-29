@@ -155,6 +155,7 @@ impl Write for Captured {
 fn run(directory: &Path) -> (HostRun, String) {
     let error = Captured::default();
     let stop = grax_server::HostStop::new();
+    grax_storage::raise_open_file_limit();
     let input = HostInput::new(
         stop::ANY_PORTS.map(Into::into).to_vec(),
         Vec::new(),

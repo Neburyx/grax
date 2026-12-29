@@ -71,6 +71,7 @@ impl Fixture {
     }
 
     fn input(&self, error: impl Write + Send + 'static) -> HostInput {
+        grax_storage::raise_open_file_limit();
         HostInput::new(
             [
                 "--set",
@@ -252,6 +253,7 @@ fn run_without_signals() {
         seen: Arc::default(),
         text: Arc::default(),
     };
+    grax_storage::raise_open_file_limit();
     let input = HostInput::new(
         Vec::new(),
         Vec::new(),

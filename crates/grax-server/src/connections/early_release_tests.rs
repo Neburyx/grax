@@ -141,7 +141,7 @@ async fn a_statement_still_queued_when_its_client_leaves_is_not_run() {
 
 fn http1(method: &str, path: &str, body: &str, length: usize) -> String {
     format!(
-        "{method} {path} HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\n\
+        "{method} {path} HTTP/1.1\r\nhost: localhost\r\nContent-Type: application/json\r\n\
          content-length: {length}\r\n\r\n{body}"
     )
 }

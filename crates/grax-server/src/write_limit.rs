@@ -135,6 +135,11 @@ impl ConnectionHandle {
         self.0.gate.closed_at().is_some()
     }
 
+    /// Start closing the connection if it has no call, without waking it: for its driver.
+    pub(crate) fn close_if_without_call(&self) -> bool {
+        self.0.gate.close(None)
+    }
+
     /// The connection carries many calls, so one whose every call waits for its client is failed
     /// when none of them is taken from, whether or not the listener is stopping.
     pub(crate) fn multiplexed(&self) {
@@ -396,7 +401,6 @@ fn limited(
     WriteLimited::new(stream, limit)
         .admitted(connections, admitted)
         .closing_on(stop(listeners), stopping_limit)
-        .cut_on(Box::pin(listeners.cut_off()))
         .counting_calls()
 }
 
@@ -428,6 +432,7 @@ impl WriteLimitedListener {
                         return None;
                     };
                     let waits = admitted.1.waits();
+                    // Nothing outside the gRPC server drops a connection: a cut fails its socket.
                     let limited = limited(
                         stream,
                         limit,
@@ -435,7 +440,8 @@ impl WriteLimitedListener {
                         stopping_limit,
                         connections,
                         admitted,
-                    );
+                    )
+                    .cut_on(Box::pin(listeners.cut_off()));
                     if waits {
                         // Lets the connection closed for it end before the next one is taken.
                         tokio::task::yield_now().await;
@@ -652,9 +658,10 @@ impl WriteLimited {
         let Some(closed) = self.connection.0.gate.closed_at() else {
             return Ok(None);
         };
-        // A stop leaves no step longer than the stopping limit.
-        let stop_due = self.stopped_at.map(|at| at + self.stopping_limit);
-        let end = |step| stop_due.map_or(closed + step, |stop| stop.min(closed + step));
+        // A stop leaves no step longer than the stopping limit. A connection closed long after the
+        // stop, when its last call ended, still has its steps.
+        let longest = self.stopped_at.map(|_| self.stopping_limit);
+        let end = |step: Duration| closed + longest.map_or(step, |longest| step.min(longest));
         let (pause_end, grace_end) = (end(CLOSE_PAUSE), end(CLOSE_GRACE));
         loop {
             let now = Instant::now();
@@ -991,6 +998,26 @@ mod tests {
             .multiplexed
             .store(true, Ordering::SeqCst);
         (server, client)
+    }
+
+    #[tokio::test]
+    async fn a_connection_closed_long_after_the_stop_still_has_its_grace() {
+        const LIMIT: Duration = Duration::from_millis(100);
+        let (server, _client) = connection(LIMIT).await;
+        let control = StopListeners::new();
+        let mut server = server.closing_on(stop(&control), LIMIT);
+        let handle = server.connection.clone();
+        control.signal_stop().expect("watched");
+        let mut send =
+            async || std::future::poll_fn(|cx| Pin::new(&mut server).poll_write(cx, b"tail")).await;
+        assert_eq!(send().await.expect("stopping"), 4);
+        tokio::time::sleep(2 * LIMIT).await;
+
+        assert!(handle.close_if_without_call());
+        assert_eq!(send().await.expect("within its grace"), 4);
+        tokio::time::sleep(2 * LIMIT).await;
+        let error = send().await.expect_err("the grace is over");
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
     }
 
     /// Sends with `write` until `Pending`, lets the client take all of it, and asks for one more

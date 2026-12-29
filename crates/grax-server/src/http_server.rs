@@ -85,11 +85,17 @@ async fn connection(
     let mut stop = pin!(async move {
         let _ = stopping.wait_for(|stop| *stop).await;
     });
-    let mut asked = false;
+    let (mut asked, mut stopped) = (false, false);
     poll_fn(|cx| loop {
+        stopped = stopped || stop.as_mut().poll(cx).is_ready();
+        // At a stop a connection is closed once it has no call, and gets the grace of a closing one:
+        // HTTP/2 would otherwise wait for a client that may never answer.
+        if stopped && !closing.closing() {
+            closing.close_if_without_call();
+        }
         // Closed to make room, or for a limit of its own, or the listener is stopping: HTTP/2 is
         // told which of its requests are still taken.
-        if !asked && (closing.closing() || stop.as_mut().poll(cx).is_ready()) {
+        if !asked && (closing.closing() || stopped) {
             asked = true;
             served.as_mut().graceful_shutdown();
         }
@@ -97,8 +103,10 @@ async fn connection(
         if served.as_mut().poll(cx).is_ready() {
             return Poll::Ready(());
         }
-        // A limit may have closed it during that poll, with nothing to wake it again.
-        if asked || !closing.closing() {
+        // A limit may have closed it, or its last call ended, during that poll, with nothing to
+        // wake it again.
+        let last_call_ended = stopped && !closing.closing() && closing.close_if_without_call();
+        if !last_call_ended && (asked || !closing.closing()) {
             return Poll::Pending;
         }
     })

@@ -270,6 +270,29 @@ async fn an_idle_http2_connection_closed_to_make_room_is_told_to_go_away() {
     assert!(whole_answer(&mut newcomer).await.ends_with("now"));
 }
 
+#[tokio::test]
+async fn a_stop_does_not_wait_for_an_http2_client_that_answers_nothing() {
+    let (routes, _events) = routes(&Arc::default());
+    let connections = Connections::new(4);
+    let (stop, stopped) = oneshot::channel::<()>();
+    let stopped = async {
+        let _ = stopped.await;
+    };
+    let (addr, served) = serve_until(&connections, routes, stopped).await;
+    let socket = TcpStream::connect(addr).await.expect("connect");
+    let (sender, mut connection) = bounded(h2::client::handshake(socket)).await.expect("h2");
+    tokio::select! {
+        answer = h2_status(&sender, "/now", &[]) => assert_eq!(answer.expect("answered").0, 200),
+        _ = &mut connection => panic!("closed early"),
+    }
+    // From here on nothing drives the client: it keeps its socket, and reads and writes nothing.
+    stop.send(()).expect("serving");
+    // Sooner than the stopping limit of this listener, 30 s.
+    bounded(served).await.expect("served");
+    assert_eq!(connections.open(), 0);
+    drop(connection);
+}
+
 /// The type and the flags of the next HTTP/2 frame, or `None` at the end.
 async fn frame(socket: &mut TcpStream) -> Option<(u8, u8)> {
     let mut head = [0; 9];

@@ -4,12 +4,12 @@ use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use grax::log::DroppedEvents;
 use grax_query::QueryThreads;
 
 use super::catalogue::{Group, Kind, Metric, Signal, ENGINE, METRICS, UNIMPLEMENTED};
 use super::memory::HighWater;
 use super::readiness;
+use crate::host_log::LogCounts;
 use crate::readiness::ReadinessSnapshot;
 
 /// How long a read may be out before its group is shown as timed out.
@@ -71,7 +71,7 @@ pub(super) struct Registry {
     /// Kept here to outlast each read.
     pub(super) high_water: HighWater,
     /// Read at each render.
-    pub(super) log_dropped: OnceLock<DroppedEvents>,
+    pub(super) log: OnceLock<LogCounts>,
     /// Read at each render.
     pub(super) query_threads: OnceLock<Arc<QueryThreads>>,
 }
@@ -101,7 +101,7 @@ impl Registry {
     pub(super) fn new() -> Self {
         Self {
             high_water: HighWater::default(),
-            log_dropped: OnceLock::new(),
+            log: OnceLock::new(),
             query_threads: OnceLock::new(),
             samples: Mutex::new(Group::ALL.map(|group| {
                 Sample {
@@ -217,9 +217,13 @@ impl Registry {
             }
         }
 
-        if let Some(dropped) = self.log_dropped.get() {
+        if let Some(log) = self.log.get() {
             ages[index(Group::Log)] = Some(Duration::ZERO);
-            readings[index(Group::Log)] = vec![Reading::Value(dropped.count())].into_iter();
+            readings[index(Group::Log)] = vec![
+                Reading::Value(log.dropped.count()),
+                Reading::Value(log.lost.count()),
+            ]
+            .into_iter();
         }
         if let Some(threads) = self.query_threads.get() {
             ages[index(Group::QueryThreads)] = Some(Duration::ZERO);

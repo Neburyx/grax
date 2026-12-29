@@ -14,7 +14,7 @@ use grax_core::MemoryGovernor;
 
 use super::{ride_out, ExitClass, Failure};
 use crate::bootstrap::ValidatedBootstrapPlan;
-use crate::host_log::{HostLog, HostLogWriter, LogCloser, LogOutcome};
+use crate::host_log::{HostLog, HostLogWriter, LogCloser, LogOutcome, LostLines};
 use crate::panic_hook::ExecutionUnitPanicGuard;
 use crate::ExecutionService;
 
@@ -131,6 +131,11 @@ pub(super) struct Logging {
 }
 
 impl Logging {
+    /// Count the lines a log file loses with what the log itself drops.
+    pub(super) fn watch_file(&mut self, lost: LostLines) {
+        self.log.watch_file(lost);
+    }
+
     /// Give the log to `service`, whose shutdown then closes it. It comes back if the service
     /// does not take it, which one started hosted and not yet shut down always does.
     pub(super) fn hand_over(self, service: &ExecutionService) -> Option<Self> {

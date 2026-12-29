@@ -568,8 +568,15 @@ pub fn run_host(input: HostInput) -> HostRun {
             .governor()
             .expect("an acquired database has its facade");
         let stream = &diagnostics.stream;
-        let (writer, required) = log_file.map(|file| (file.writer, file.required)).unzip();
-        log = Some(logging::install(&plan, &governor, &output, stream, writer)?);
+        let (writer, required, lost) = match log_file {
+            Some(file) => (Some(file.writer), Some(file.required), Some(file.lost)),
+            None => (None, None, None),
+        };
+        let mut installed = logging::install(&plan, &governor, &output, stream, writer)?;
+        if let Some(lost) = lost {
+            installed.watch_file(lost);
+        }
+        log = Some(installed);
         diagnostics.required = Some(logging::RequiredLines::new(&plan, &output, required)?);
         diagnostics.startup_required_line("event=identity")?;
         diagnostics.startup_line(format_args!("database={state}"))?;

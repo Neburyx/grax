@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::Request;
-use grax::log::{DroppedEvents, LogConfig, LogSink};
+use grax::log::{LogConfig, LogSink};
 use grax::{Database, StorageHealthState};
 use grax_core::MemoryGovernor;
 use grax_query::QueryThreads;
@@ -22,6 +22,7 @@ use tower::ServiceExt;
 use super::catalogue::{Group, UNIMPLEMENTED};
 use super::registry::{Reading, Reason, Registry};
 use super::sampler::{publish_engine, publish_recovery, sample, snapshot_age};
+use crate::host_log::LogCounts;
 use crate::readiness::{plant_poll_hook, ReadinessSnapshot};
 use crate::{router, ExecutionService, ServerConfig};
 
@@ -393,8 +394,17 @@ fn the_log_s_dropped_records_are_read_at_each_render() {
     let gap = unavailable(series, "", "not_sampled");
     assert!(rendered(&registry, Instant::now()).contains_key(&gap));
 
-    let _ = registry.log_dropped.set(sink.dropped_events());
+    let counts = LogCounts {
+        dropped: sink.dropped_events(),
+        ..Default::default()
+    };
+    let lost = counts.lost.clone();
+    let _ = registry.log.set(counts);
     assert_eq!(rendered(&registry, Instant::now())[series], "0");
+    let failures = "store_log_write_failures_total";
+    assert_eq!(rendered(&registry, Instant::now())[failures], "0");
+    lost.add();
+    assert_eq!(rendered(&registry, Instant::now())[failures], "1");
     let mut writer = sink.writer();
     for _ in 0..10 {
         std::io::Write::write_all(&mut writer, b"event").unwrap();
@@ -524,6 +534,7 @@ const WANTED: &[(&str, &[&str])] = &[
         ],
     ),
     ("log records dropped", &["store_log_records_dropped_total"]),
+    ("log file lines lost", &["store_log_write_failures_total"]),
     (
         "statement threads",
         &[
@@ -597,7 +608,7 @@ const WANTED: &[(&str, &[&str])] = &[
 #[tokio::test]
 async fn every_signal_wanted_of_the_store_has_a_value_or_is_a_listed_gap() {
     let (_database, service) = service("completeness").await;
-    service.sampler().watch_log(DroppedEvents::default());
+    service.sampler().watch_log(LogCounts::default());
     service
         .adopt_query_threads(Arc::new(QueryThreads::new(4, 3)))
         .unwrap();

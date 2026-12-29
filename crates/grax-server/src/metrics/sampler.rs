@@ -12,7 +12,6 @@ use std::sync::{
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use grax::log::DroppedEvents;
 use grax_query::QueryThreads;
 use grax_storage::{
     resident_size, Availability, ConformanceSample, Database, Figure, IndexState, IndexSummary,
@@ -23,6 +22,7 @@ use grax_storage::{
 use super::catalogue::{Group, Signal};
 use super::memory::memory_reading;
 use super::registry::{Reading, Reason, Registry};
+use crate::host_log::LogCounts;
 use crate::read_executor::{ActiveServiceGuardCell, DatabaseCell};
 use crate::readiness::ReadinessSnapshot;
 use crate::stop_join::StopJoin;
@@ -200,9 +200,9 @@ impl Sampler {
         publish_recovery(&self.registry, elapsed, log_bytes);
     }
 
-    /// Has each render read the count of records the server's log dropped.
-    pub(crate) fn watch_log(&self, dropped: DroppedEvents) {
-        let _ = self.registry.log_dropped.set(dropped);
+    /// Has each render read what the server's log has lost.
+    pub(crate) fn watch_log(&self, counts: LogCounts) {
+        let _ = self.registry.log.set(counts);
     }
 
     /// Has each render read what the service's statements hold of `threads`.
@@ -444,6 +444,7 @@ fn engine_reading(signals: &StoreSignals, signal: Signal) -> Reading {
         | Signal::HoldRemaining(_)
         | Signal::ResidentOverCeiling
         | Signal::DroppedLogRecords
+        | Signal::LostLogLines
         | Signal::QueryThreadsInUse
         | Signal::QueryThreadsUnserved => Reading::Unavailable(Reason::NotSampled),
         // Read by `memory_reading`.
@@ -529,6 +530,7 @@ fn file_reading(signals: &StoreFileSignals, signal: Signal) -> Reading {
         | Signal::ResidentOverCeiling
         | Signal::PressureRaised(_)
         | Signal::DroppedLogRecords
+        | Signal::LostLogLines
         | Signal::QueryThreadsInUse
         | Signal::QueryThreadsUnserved => Reading::Unavailable(Reason::NotSampled),
     }

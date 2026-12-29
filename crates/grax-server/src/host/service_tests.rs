@@ -633,6 +633,10 @@ fn recovery_figures() {
         shown.contains("\nstore_log_records_dropped_total 0\n"),
         "{shown}"
     );
+    assert!(
+        shown.contains("\nstore_log_write_failures_total 0\n"),
+        "{shown}"
+    );
     let bytes = reported(&lines, "log_bytes_before_open");
     let volume = format!("\nstore_recovery_log_bytes_before_open {bytes}\n");
     assert!(shown.contains(&volume), "{volume}{shown}");

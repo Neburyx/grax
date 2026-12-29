@@ -23,7 +23,6 @@ use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{self, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -31,6 +30,7 @@ use std::time::{Duration, Instant};
 use rustix::fs::OFlags;
 
 use crate::bootstrap::may_be_within;
+use crate::host_log::LostLines;
 
 /// How often, at most, a failure is said again.
 const REPORT_EVERY: Duration = Duration::from_secs(60);
@@ -191,7 +191,7 @@ struct State {
     /// When the folder and the lock were last looked at.
     looked: Option<Instant>,
     look_every: Duration,
-    lost: Arc<AtomicU64>,
+    lost: LostLines,
     /// The bytes a full disk still takes.
     #[cfg(test)]
     room: Option<usize>,
@@ -224,18 +224,7 @@ pub(crate) struct LogFileWriter {
 pub(crate) struct RequiredFileWriter {
     state: Arc<Mutex<State>>,
     report: Reports,
-    lost: Arc<AtomicU64>,
-}
-
-/// The lines that could not be written, so far.
-#[derive(Clone)]
-pub(crate) struct LostLines(Arc<AtomicU64>);
-
-impl LostLines {
-    #[cfg_attr(not(test), expect(dead_code, reason = "no metric reads it yet"))]
-    pub(crate) fn count(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
-    }
+    lost: LostLines,
 }
 
 /// Open the log, locking it against a second writer. Its directory must exist.
@@ -251,7 +240,7 @@ pub(crate) fn open(
         database: path::absolute(&config.database)?,
         ..config
     };
-    let lost = Arc::new(AtomicU64::new(0));
+    let lost = LostLines::default();
     let mut state = State {
         place: Some(Place::take(&config)?),
         config,
@@ -265,7 +254,7 @@ pub(crate) fn open(
         report_every: REPORT_EVERY,
         looked: None,
         look_every: LOOK_EVERY,
-        lost: Arc::clone(&lost),
+        lost: lost.clone(),
         #[cfg(test)]
         room: None,
         #[cfg(test)]
@@ -283,9 +272,9 @@ pub(crate) fn open(
     let required = RequiredFileWriter {
         state,
         report,
-        lost: Arc::clone(&lost),
+        lost: lost.clone(),
     };
-    Ok((writer, required, LostLines(lost)))
+    Ok((writer, required, lost))
 }
 
 /// Whether a log at `log` would be inside the database directory, or take a name that directory or
@@ -521,7 +510,7 @@ impl State {
         self.failing = result.is_err();
         if let Err(failed) = result {
             self.unreported += 1;
-            self.lost.fetch_add(1, Ordering::Relaxed);
+            self.lost.add();
             self.owed = Some(failed);
         }
         let said = if !sayable {
@@ -608,7 +597,7 @@ impl Write for LogFileWriter {
 impl Write for RequiredFileWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let Some(mut state) = lock_within(&self.state, REQUIRED_WAIT) else {
-            self.lost.fetch_add(1, Ordering::Relaxed);
+            self.lost.add();
             return Ok(bytes.len());
         };
         // The other writer may be inside a report that blocks: this one's is then left owed.

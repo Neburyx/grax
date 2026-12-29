@@ -151,6 +151,7 @@ pub(super) enum Signal {
     /// One while this bound of the memory pressure classification is raised.
     PressureRaised(PressureKind),
     DroppedLogRecords,
+    LostLogLines,
     QueryThreadsInUse,
     QueryThreadsUnserved,
 }
@@ -1025,6 +1026,15 @@ pub(super) const METRICS: &[Metric] = &[
                installed. Only a server that installed the log reports it.",
         group: Group::Log,
         series: single!(DroppedLogRecords),
+    },
+    Metric {
+        name: "store_log_write_failures_total",
+        unit: Unit::Count,
+        kind: Kind::Counter,
+        help: "Lines lost by the server's log file since the log was installed; 0 where the log \
+               goes to a stream. Only a server that installed the log reports it.",
+        group: Group::Log,
+        series: single!(LostLogLines),
     },
     Metric {
         name: "store_query_extra_threads_in_use",

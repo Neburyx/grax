@@ -56,6 +56,7 @@ const METRICS: &str = "
     store_sst_count store_stored_bytes store_wal_bytes store_write_delay_rate_bytes_per_second
     store_write_stopped
     counter: store_keyspace_flushes_total store_log_records_dropped_total
+    store_log_write_failures_total
     store_query_splits_without_threads_total
     store_operator_requests_total store_operator_started_total
     store_scheduler_idle_waits_total store_scheduler_segments_started_total

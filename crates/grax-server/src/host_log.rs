@@ -2,7 +2,7 @@
 //! sink once it is attached to such a thread, which a hosted service also does at shutdown.
 
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -207,7 +207,10 @@ impl LogCloser {
         match self.closer.hand(sink) {
             Ok(closing) => Ok(HostLog {
                 closing,
-                dropped,
+                counts: LogCounts {
+                    dropped,
+                    lost: LostLines::default(),
+                },
                 monitor,
                 outcome: None,
             }),
@@ -220,20 +223,48 @@ impl LogCloser {
     }
 }
 
+/// The lines the log's file could not take, so far.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LostLines(Arc<AtomicU64>);
+
+impl LostLines {
+    pub(crate) fn add(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn count(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// What a host's log has lost: the one place the metrics read it from.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LogCounts {
+    /// Records the queue did not take.
+    pub(crate) dropped: DroppedEvents,
+    /// Stays zero for a log that does not go to a file.
+    pub(crate) lost: LostLines,
+}
+
 /// A host's log sink and the thread that will close it. Dropping it starts the close and waits for
 /// nothing.
 #[derive(Debug)]
 #[must_use = "dropping a host log closes it"]
 pub struct HostLog {
     closing: Closing<()>,
-    dropped: DroppedEvents,
+    counts: LogCounts,
     monitor: HostLogMonitor,
     outcome: Option<LogOutcome>,
 }
 
 impl HostLog {
-    pub(crate) fn dropped_events(&self) -> DroppedEvents {
-        self.dropped.clone()
+    pub(crate) fn counts(&self) -> LogCounts {
+        self.counts.clone()
+    }
+
+    /// Count the lines a log file loses, which its writers keep.
+    pub(crate) fn watch_file(&mut self, lost: LostLines) {
+        self.counts.lost = lost;
     }
 
     /// Stop the sink, write what it has queued, and wait at most `limit` for that.

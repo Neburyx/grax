@@ -1635,9 +1635,9 @@ impl ExecutionService {
     pub fn adopt_host_log(&self, log: HostLog) -> Result<(), HostLog> {
         match &self.hosted_logs {
             Some(logs) => {
-                let dropped = log.dropped_events();
+                let counts = log.counts();
                 logs.adopt(log, || self.shutdown_coordinator.has_begun())?;
-                self.sampler.watch_log(dropped);
+                self.sampler.watch_log(counts);
                 Ok(())
             }
             None => Err(log),

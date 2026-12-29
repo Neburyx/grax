@@ -4,6 +4,7 @@ use std::io::Write;
 
 use super::{Diagnostics, ExitClass, Failure};
 use crate::bootstrap::ValidatedBootstrapPlan;
+use crate::host_log::LostLines;
 #[cfg(unix)]
 use crate::log_file::{LogFileConfig, LogFileError};
 
@@ -13,6 +14,8 @@ pub(super) struct LogFile {
     pub(super) writer: Box<dyn Write + Send>,
     /// For the lines the host writes itself.
     pub(super) required: Box<dyn Write + Send>,
+    /// The lines the two could not write.
+    pub(super) lost: LostLines,
 }
 
 #[cfg(unix)]
@@ -73,10 +76,11 @@ pub(super) fn open(
             // A report that cannot be written is left.
             let _ = super::write_line(&stream, false, &text);
         });
-        let (writer, required, _lost) = crate::log_file::open(config, report).map_err(unusable)?;
+        let (writer, required, lost) = crate::log_file::open(config, report).map_err(unusable)?;
         Ok(Some(LogFile {
             writer: Box::new(writer),
             required: Box::new(required),
+            lost,
         }))
     }
 }

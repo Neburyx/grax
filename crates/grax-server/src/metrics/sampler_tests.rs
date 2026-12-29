@@ -432,6 +432,7 @@ fn a_held_write_and_a_held_read_stop_neither_the_samples_nor_a_scrape() {
         "\"store_memory_pressure\"",
         "store_observed_storage_health",
         "store_log_records_dropped_total",
+        "store_log_write_failures_total",
         "store_query_",
     ];
     assert!(!shown.keys().any(|series| {

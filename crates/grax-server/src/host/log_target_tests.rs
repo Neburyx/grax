@@ -256,6 +256,9 @@ fn stuck() {
         .and_then(|count| count.parse::<u64>().ok())
         .unwrap_or_else(|| panic!("{metrics}"));
     assert!(dropped > 0, "{metrics}");
+    // The file's own count is there beside it: nothing was tried and lost.
+    let none = |line: &str| line == "store_log_write_failures_total 0";
+    assert!(metrics.lines().any(none), "{metrics}");
 
     let asked = Instant::now();
     stop.request();

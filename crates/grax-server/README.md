@@ -745,7 +745,7 @@ shutdown has closed admission.
 - `store_metric_partial` lists a series whose value leaves something uncounted.
 - `store_signal_unimplemented` names the signals that are not published at all.
 - Counters start again from zero when the database is opened again, except the `store_operator_`
-  ones, which count since the process started, and `store_log_records_dropped_total`, which counts since
+  ones, which count since the process started, and the two `store_log_` counters, which count since
   the log was installed.
 - From the start of a shutdown on, the scheduler figures are the last ones seen. Read
   `store_service_state` first.
@@ -774,6 +774,7 @@ shutdown has closed admission.
 | `store_recovery_open_seconds`, `store_recovery_log_bytes_before_open` | how long the open took, and the log bytes there before it (not what was replayed) |
 | `store_memory_pressure_raised` | 1 for each bound of memory pressure whose usage is at (governed) or above (the others) the database's configured share of it: governed, write buffers, cache, pinned |
 | `store_log_records_dropped_total` | log records dropped because the log's queue was full or closed |
+| `store_log_write_failures_total` | lines the log file did not take; 0 where the log goes to a stream |
 | `store_query_extra_threads_in_use`, `store_query_splits_without_threads_total` | the extra threads statements hold now, and the statements since the start that could have been split and found too few free; only with `query.threads` above 1 |
 | `store_health_state`, `store_background_errors` | 1 for the current health state, and the engine's count of background errors since open |
 | `store_readiness`, `store_readiness_reason`, `store_readiness_generation` | the answer `GET /health` gives, its reasons and its generation, taken at the scrape |

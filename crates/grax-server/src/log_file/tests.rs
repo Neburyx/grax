@@ -1,6 +1,6 @@
 use std::fs::Permissions;
 use std::os::unix::fs::{symlink, PermissionsExt};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 

@@ -207,6 +207,7 @@ fn distinct(signal: Signal) -> u64 {
         Signal::ResidentOverCeiling => 690,
         Signal::PressureRaised(kind) => 520 + kind as u64,
         Signal::DroppedLogRecords => 509,
+        Signal::LostLogLines => 542,
         Signal::QueryThreadsInUse => 540,
         Signal::QueryThreadsUnserved => 541,
     }
@@ -428,6 +429,7 @@ fn every_series_shows_the_value_published_for_it() {
         "store_memory_pressure_raised{bound=\"cache\"} 522",
         "store_memory_pressure_raised{bound=\"pinned\"} 523",
         "store_log_records_dropped_total 509",
+        "store_log_write_failures_total 542",
         "store_query_extra_threads_in_use 540",
         "store_query_splits_without_threads_total 541",
     ]

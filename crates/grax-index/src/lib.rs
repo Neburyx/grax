@@ -111,6 +111,12 @@ pub trait Index {
         None
     }
 
+    /// The most rows a seek for `value` under `key` returns, or for any one value when `value` is
+    /// not known. `None` when the stored counts do not tell.
+    fn rows_at_most(&self, _key: IndexKey, _value: Option<&Value>) -> Option<u64> {
+        None
+    }
+
     /// The statement's parameter values, when the caller planning it holds them.
     fn values(&self) -> Option<&HashMap<String, Value>> {
         None

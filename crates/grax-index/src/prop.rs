@@ -441,6 +441,14 @@ pub fn prop_seek<'read, R: IndexReadProduct>(
 /// The index entries one `PropIndex` reads in all to count ranges and prefixes: some milliseconds.
 const COUNT_BUDGET: u64 = 100_000;
 
+/// Every other value has at least one entry. `None` when the two counts contradict each other.
+fn most_rows_of_one_value(entries: u64, distinct: u64) -> Option<u64> {
+    if distinct == 0 {
+        return None;
+    }
+    entries.checked_sub(distinct)?.checked_add(1)
+}
+
 /// The [`Index`](crate::Index) implementor backed by an explicit snapshot/local index-read product.
 /// `is_online` and `cardinality` are object-safe
 /// (`Option`/`bool`, no `impl Iterator`), unlike [`prop_seek`] — the same `dyn`-avoidance split
@@ -501,6 +509,25 @@ impl<R: IndexReadProduct> crate::Index for PropIndex<'_, R> {
         (found < limit).then_some(found)
     }
 
+    fn rows_at_most(&self, key: IndexKey, value: Option<&Value>) -> Option<u64> {
+        let selected = selected_online_index(self.view, key).ok().flatten()?;
+        let (id, generation) = (selected.index_id.get(), selected.generation.get());
+        let entries = self.view.index_entry_count(id, generation).ok()?;
+        let distinct = self.view.index_distinct_count(id, generation).ok()?;
+        if entries == 0 && distinct == 0 {
+            return Some(0);
+        }
+        match value {
+            // A missing count can be a lost one, so it is not read as "no row".
+            Some(value) => {
+                let encoded = order_key::encode(value).ok()?;
+                let count = self.view.index_value_count(id, generation, &encoded);
+                count.ok()?
+            }
+            None => most_rows_of_one_value(entries, distinct),
+        }
+    }
+
     fn values(&self) -> Option<&HashMap<String, Value>> {
         self.values
     }
@@ -528,5 +555,19 @@ impl<R: IndexReadProduct> crate::Index for PropIndex<'_, R> {
             | crate::EstimateBasis::Concrete(Predicate::Prefix(_))
             | crate::EstimateBasis::Prefix => Some(total),
         }
+    }
+}
+
+#[cfg(test)]
+mod one_value_tests {
+    use super::most_rows_of_one_value;
+
+    #[test]
+    fn one_value_has_what_the_others_leave_and_contradictory_counts_tell_nothing() {
+        assert_eq!(most_rows_of_one_value(5, 5), Some(1));
+        assert_eq!(most_rows_of_one_value(20, 5), Some(16));
+        assert_eq!(most_rows_of_one_value(5, 0), None);
+        assert_eq!(most_rows_of_one_value(4, 5), None);
+        assert_eq!(most_rows_of_one_value(u64::MAX, 1), Some(u64::MAX));
     }
 }

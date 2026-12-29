@@ -7,7 +7,7 @@ use grax_core::Value;
 use grax_traverse::IdCondition;
 
 use crate::ast::{BinaryOp, Expr, ExprKind};
-use crate::bind::BoundPropKey;
+use crate::bind::{BoundPropKey, Slot};
 use crate::logical::PatternGraphPlan;
 use crate::optimize::{
     collect_variable_names, known, list_source, value_source_candidate, ListSource, ValueSource,
@@ -87,6 +87,21 @@ pub(crate) fn id_source(condition: &Expr) -> Option<IdSource> {
         }
         Compared::Among(list) => list_source(list).map(IdSource::In),
     }
+}
+
+/// The node a walk of `graph` can start from by its id: one compared for equality before one with
+/// only `IN`, then the first written.
+pub(crate) fn id_start(graph: &PatternGraphPlan) -> Option<Slot> {
+    // A lookup takes no rows from below, so it cannot follow an opening `UNWIND`. A pattern with
+    // an unknown name matches nothing.
+    if graph.driving.is_some() || graph.has_unknown_name() || !walk_may_start_by_id(graph) {
+        return None;
+    }
+    let found = graph.scans.iter().flat_map(|scan| {
+        let sources = scan.pushed_where.iter().filter_map(id_source);
+        sources.map(move |source| (matches!(source, IdSource::In(_)), scan.slot))
+    });
+    found.min().map(|(_, slot)| slot)
 }
 
 /// Whether the walk of a pattern may start at a node found by its id instead of where it starts

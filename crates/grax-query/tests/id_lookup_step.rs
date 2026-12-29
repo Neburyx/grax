@@ -1,5 +1,5 @@
-//! The lookup of nodes by id as a plan step. The optimizer does not choose it, so each test puts
-//! the walk order in by hand and then lowers, explains, executes and profiles the plan.
+//! The lookup of nodes by id as a plan step. Each test puts the walk order in by hand, whatever
+//! the optimizer would choose, and then lowers, explains, executes and profiles the plan.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

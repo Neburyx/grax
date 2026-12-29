@@ -995,7 +995,15 @@ fn lower_close(
     // `BuildSet` target since a `Build` slot never gets its own scan node; harmless-redundant for
     // a plain `Slot` target, whose filters/labels were already checked wherever it was originally
     // bound).
-    let (to_prop_filters, to_pushed_where, _) = collect_scan_filters(graph, to);
+    let (to_prop_filters, mut to_pushed_where, _) = collect_scan_filters(graph, to);
+    // A lookup of `to` by id has applied its id conditions: a cycle back to it need not again.
+    let looked_up = graph
+        .order
+        .iter()
+        .any(|step| matches!(step, PlanStep::Seed { slot, kind: SeedKind::ById } if *slot == to));
+    if looked_up {
+        to_pushed_where.retain(|condition| id_source(condition).is_none());
+    }
     let to_labels = slot_known_labels(graph, to);
     if let Some(var_length) = &rel.var_length {
         let var_target = match &target {

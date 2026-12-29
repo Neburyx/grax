@@ -37,6 +37,7 @@ use crate::bind::{
     BoundLabel, BoundPropKey, BoundRelType, BoundValueAnchor, BoundValueAnchorSource, Slot,
 };
 use crate::execute::{planned_seek, PlannedSeek};
+use crate::idlookup::id_start;
 use crate::logical::{
     LogicalParsedStatement, LogicalPlan, LogicalQuery, LogicalStatement, PatternGraphPlan,
     PlanStep, SeedKind, SelectionState, Winner,
@@ -645,48 +646,63 @@ fn compute_order(
                 }
                 ranked.push((rank, s));
             }
-            match select_multi_anchor_pair(&ranked).filter(|_| !after_write) {
-                Some((build, probe)) => {
-                    steps.push(PlanStep::Seed {
-                        slot: build,
-                        kind: SeedKind::Build,
-                    });
-                    steps.push(PlanStep::Seed {
-                        slot: probe,
-                        kind: SeedKind::Probe,
-                    });
-                    bound.insert(build);
-                    bound.insert(probe);
-                    driveable.insert(probe);
-                    if let Some(w) = winners.remove(&build) {
-                        selection.insert(build, w);
-                    }
-                    if let Some(w) = winners.remove(&probe) {
-                        selection.insert(probe, w);
+            let pair = select_multi_anchor_pair(&ranked).filter(|_| !after_write);
+            // A lookup by id beats every other start of a connected pattern, but for an index
+            // seek known to return few rows.
+            let by_id = id_start(graph)
+                .filter(|_| component.len() == distinct_slots.len())
+                .filter(|_| {
+                    let best = || ranked.iter().min().map(|&(_, slot)| slot);
+                    let start = pair.map(|(_, probe)| probe).or_else(best);
+                    let seek = start.and_then(|slot| winners.get(&slot));
+                    !seek.is_some_and(|seek| returns_few_rows(seek, index))
+                });
+            if let Some(slot) = by_id {
+                steps.push(PlanStep::Seed {
+                    slot,
+                    kind: SeedKind::ById,
+                });
+                bound.insert(slot);
+                driveable.insert(slot);
+            } else if let Some((build, probe)) = pair {
+                steps.push(PlanStep::Seed {
+                    slot: build,
+                    kind: SeedKind::Build,
+                });
+                steps.push(PlanStep::Seed {
+                    slot: probe,
+                    kind: SeedKind::Probe,
+                });
+                bound.insert(build);
+                bound.insert(probe);
+                driveable.insert(probe);
+                if let Some(w) = winners.remove(&build) {
+                    selection.insert(build, w);
+                }
+                if let Some(w) = winners.remove(&probe) {
+                    selection.insert(probe, w);
+                }
+            } else {
+                let (rank, mut seed) = ranked
+                    .into_iter()
+                    .min()
+                    .expect("component is non-empty by construction");
+                // Only one relationship between two nodes, both found by scanning.
+                if let (2, [rel_index]) = (component.len(), single.as_slice()) {
+                    if rank.0 > 0 && !after_write && !stops_early {
+                        let grouping = grouping.filter(|g| g.key == seed);
+                        seed =
+                            other_start(graph, seed, *rel_index, grouping, stats)?.unwrap_or(seed);
                     }
                 }
-                None => {
-                    let (rank, mut seed) = ranked
-                        .into_iter()
-                        .min()
-                        .expect("component is non-empty by construction");
-                    // Only one relationship between two nodes, both found by scanning.
-                    if let (2, [rel_index]) = (component.len(), single.as_slice()) {
-                        if rank.0 > 0 && !after_write && !stops_early {
-                            let grouping = grouping.filter(|g| g.key == seed);
-                            seed = other_start(graph, seed, *rel_index, grouping, stats)?
-                                .unwrap_or(seed);
-                        }
-                    }
-                    steps.push(PlanStep::Seed {
-                        slot: seed,
-                        kind: SeedKind::Ranked,
-                    });
-                    bound.insert(seed);
-                    driveable.insert(seed);
-                    if let Some(w) = winners.remove(&seed) {
-                        selection.insert(seed, w);
-                    }
+                steps.push(PlanStep::Seed {
+                    slot: seed,
+                    kind: SeedKind::Ranked,
+                });
+                bound.insert(seed);
+                driveable.insert(seed);
+                if let Some(w) = winners.remove(&seed) {
+                    selection.insert(seed, w);
                 }
             }
         } else {
@@ -714,6 +730,45 @@ fn compute_order(
     graph.order = steps;
     graph.selection = SelectionState::Ran(selection);
     Ok(())
+}
+
+/// An index seek known to return at most this many rows keeps its start from a lookup by id.
+const ID_LOOKUP_KEPT_SEEK_MAX_ROWS: u64 = 16;
+
+/// Whether the seek is for an equality or a short list, and is known to return few rows. A range
+/// or a prefix is never known to.
+fn returns_few_rows(seek: &Winner, index: &impl Index) -> bool {
+    let SeekSource::Conjuncts(atoms) = &seek.seek;
+    let no_values = HashMap::new();
+    let values = index.values().unwrap_or(&no_values);
+    let few = |rows: &u64| *rows <= ID_LOOKUP_KEPT_SEEK_MAX_ROWS;
+    let at_most = |value: Option<&Value>| match value {
+        Some(value) if !can_equal(value) => Some(0),
+        value => index.rows_at_most(seek.key, value).filter(few),
+    };
+    let mut equalities = atoms.iter().filter_map(|atom| match atom {
+        SeekAtom::Eq(source) => Some(source),
+        _ => None,
+    });
+    // With an equality the seek is for it, whatever else is said of the property.
+    if let Some(first) = equalities.next() {
+        return std::iter::once(first)
+            .chain(equalities)
+            .any(|source| at_most(known(source, values)).is_some());
+    }
+    atoms.iter().any(|atom| {
+        let SeekAtom::In(list) = atom else {
+            return false;
+        };
+        let short = list
+            .values(values)
+            .filter(|items| items.len() as u64 <= ID_LOOKUP_KEPT_SEEK_MAX_ROWS);
+        short.is_some_and(|items| {
+            let mut rows = items.iter().map(|item| at_most(Some(item)));
+            rows.try_fold(0, |sum: u64, rows| Some(sum + rows?).filter(few))
+                .is_some()
+        })
+    })
 }
 
 /// An aggregation that can group by the node `key`, and how much it reads of each node.
@@ -2454,6 +2509,10 @@ impl<I: Index> Index for NoCounting<'_, I> {
         matches!(predicate, Predicate::Eq(_))
             .then(|| self.0.hits(key, predicate, limit))
             .flatten()
+    }
+
+    fn rows_at_most(&self, key: IndexKey, value: Option<&Value>) -> Option<u64> {
+        self.0.rows_at_most(key, value)
     }
 
     fn values(&self) -> Option<&HashMap<String, Value>> {

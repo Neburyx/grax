@@ -485,7 +485,7 @@ pub(crate) fn parse_level(text: &str) -> Result<RawJson<'_>, WireError> {
     serde_json::from_str(text).map_err(wire_error)
 }
 
-fn decode_cell(text: &str, depth: usize) -> Result<WireCell, WireError> {
+pub(crate) fn decode_cell(text: &str, depth: usize) -> Result<WireCell, WireError> {
     // Only a list or an object may be longer, and an envelope's own check follows its tag. This
     // comes before `parse_level`, which copies a text.
     if text.len() > MAX_VALUE_BYTES && !text.starts_with(['[', '{']) {
@@ -673,7 +673,7 @@ fn entity_members<'a, const N: usize>(
     <[&RawValue; N]>::try_from(spans).map_err(|_| WireError::InvalidEntity)
 }
 
-fn decode_string(span: &RawValue) -> Result<String, WireError> {
+pub(crate) fn decode_string(span: &RawValue) -> Result<String, WireError> {
     match parse_level(span.get())? {
         RawJson::Str(s) => Ok(s),
         _ => Err(WireError::InvalidEntity),
@@ -691,7 +691,7 @@ pub(crate) fn decode_uuid(span: &RawValue) -> Result<DatabaseId, WireError> {
 }
 
 /// `0|[1-9][0-9]*` within `u64`.
-fn decode_id(span: &RawValue) -> Result<u64, WireError> {
+pub(crate) fn decode_id(span: &RawValue) -> Result<u64, WireError> {
     let s = decode_string(span)?;
     match s.parse::<u64>() {
         // The round-trip comparison rejects `+` and leading zeros, which `parse` accepts.
@@ -700,7 +700,7 @@ fn decode_id(span: &RawValue) -> Result<u64, WireError> {
     }
 }
 
-fn decode_array<T>(
+pub(crate) fn decode_array<T>(
     span: &RawValue,
     decode: impl Fn(&RawValue) -> Result<T, WireError>,
 ) -> Result<Vec<T>, WireError> {

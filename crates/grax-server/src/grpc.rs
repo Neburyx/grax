@@ -62,10 +62,9 @@ use tonic::{Code, Request, Response, Status};
 use grax_core::{CancellationToken, Deadline, ErrorCode, Reservation};
 use grax_wire::proto;
 use grax_wire::{
-    convert_outcome, convert_value, convert_wire_params, EntityNameResolver, WireCancelResponse,
-    WireEffectiveDeadline, WireError, WireErrorCode, WireExecutionMode, WireHealthResponse,
-    WirePlanDocument, WireQueryHandle, WireResponseBody, WireSchemaResponse, WireTerminalEnvelope,
-    WIRE_VERSION,
+    convert_outcome, convert_value, EntityNameResolver, WireCancelResponse, WireEffectiveDeadline,
+    WireError, WireErrorCode, WireExecutionMode, WireHealthResponse, WirePlanDocument,
+    WireQueryHandle, WireResponseBody, WireSchemaResponse, WireTerminalEnvelope, WIRE_VERSION,
 };
 
 use crate::capabilities::MAX_HEALTH_RESPONSE_ENCODED_BYTES;
@@ -1454,18 +1453,18 @@ impl GrpcAdapter {
 impl Grax for GrpcAdapter {
     type RunStream = RunStream;
 
-    /// Execute one statement (decisions D6/D7/D9/D12). Parses `grpc-timeout`, then validates format
+    /// Execute one statement. Parses `grpc-timeout`, then validates format
     /// version → mandatory canonical query handle → requested deadline → mode/parameters → shared
     /// deadline policy BEFORE any execution, converts
-    /// `proto::Value → WireCell → grax_core::Value`, then DEFERS the controlled engine dispatch to the
-    /// returned [`RunStream`]'s first poll (finding-1 fix). `run` itself NEVER suspends past validation,
+    /// `proto::Value → grax_core::Value`, then DEFERS the controlled engine dispatch to the
+    /// returned [`RunStream`]'s first poll. `run` itself NEVER suspends past validation,
     /// so the response future resolves in one poll and tonic's transport `GrpcTimeout` never races the
     /// dispatch — the write's uninterruptible commit/fsync runs during BODY streaming, so a committed
-    /// write can never be falsely reported as `DeadlineExceeded` (D7; the writer lane is the sole
+    /// write can never be falsely reported as `DeadlineExceeded` (the writer lane is the sole
     /// pre-commit deadline enforcer). A read streams Header → bounded Rows* → Terminal; a completed
     /// non-read yields one terminal batch (with the ADR-037 `Committed` fallback for a committed
     /// mutation whose detail can't convert/fit). DDL flows only through this same writer-lane dispatch.
-    /// The single access event is deferred to the stream's drop (decision D12); a pre-dispatch failure
+    /// The single access event is deferred to the stream's drop; a pre-dispatch failure
     /// (validation or an already-expired deadline) emits it inline here.
     async fn run(
         &self,
@@ -1482,7 +1481,7 @@ impl Grax for GrpcAdapter {
             .get::<Arc<Progress>>()
             .cloned()
             .unwrap_or_default();
-        let req = request.into_inner();
+        let mut req = request.into_inner();
 
         // Validation order: grpc-timeout grammar → format version → mandatory canonical handle →
         // explicit-zero deadline check → mode/parameters → shared normalization, all before
@@ -1506,8 +1505,8 @@ impl Grax for GrpcAdapter {
                 return Err(ErrorCode::InvalidArgument);
             }
             let mode = query_mode_for(req.mode).map_err(|e| e.code())?;
-            let cells = proto::run_request_params(&req).map_err(|e| e.code())?;
-            let params = convert_wire_params(&cells).map_err(|e| e.code())?;
+            let params = proto::run_request_values(std::mem::take(&mut req.parameters))
+                .map_err(|e| e.code())?;
             let normalized_deadline =
                 normalize_run_deadline(&self.service, timeout, req.requested_deadline.as_ref())?;
             Ok((mode, params, normalized_deadline, query_handle))

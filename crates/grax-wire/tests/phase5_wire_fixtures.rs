@@ -666,12 +666,7 @@ const SITES: [(&str, &str, usize, Check); 30] = [
         0,
         Check::Json("operation_refusal"),
     ),
-    (
-        "codec.rs",
-        "decode_request_with_limit",
-        0,
-        Check::Json("request"),
-    ),
+    ("codec.rs", "request_head", 0, Check::Json("request")),
     (
         "codec.rs",
         "decode_cancel_request",

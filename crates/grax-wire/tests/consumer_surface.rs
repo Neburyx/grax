@@ -25,16 +25,17 @@ use grax_wire::proto::{
     proto_execution_mode, proto_health_to_wire, proto_job_state_to_wire,
     proto_query_handle_to_wire, proto_to_cancel_request, proto_to_cancel_response,
     proto_to_capability_advertisement, proto_to_terminal_envelope, row_batch,
-    row_batch_encoded_len, row_to_wire_cells, run_request_params, terminal_envelope, value,
-    value_to_wire_cell, wire_body_to_terminal_row_batch, wire_body_to_terminal_row_batch_checked,
-    wire_cancel_request_to_proto, wire_cancel_response_to_proto,
-    wire_capability_advertisement_to_proto, wire_cell_to_checked_value, wire_cell_to_value,
-    wire_effective_deadline_to_proto, wire_error_code_to_proto, wire_health_to_proto,
-    wire_plan_document_to_proto_checked, wire_query_handle_to_proto, wire_schema_to_proto,
-    wire_terminal_envelope_to_proto, AdminRequest, CancelRequest, CancelResponse, ErrorCode,
-    ErrorDetail, ExecutionMode, HealthResponse, IndexJobState, ListValue, Parameter, QueryHandle,
-    RequestedDeadline, Row, RowBatch, Rows, RunHeader, RunRequest, SchemaResponse, ServiceState,
-    TerminalEnvelope, TerminalStats, Value,
+    row_batch_encoded_len, row_to_wire_cells, run_request_params, run_request_values,
+    terminal_envelope, value, value_to_wire_cell, wire_body_to_terminal_row_batch,
+    wire_body_to_terminal_row_batch_checked, wire_cancel_request_to_proto,
+    wire_cancel_response_to_proto, wire_capability_advertisement_to_proto,
+    wire_cell_to_checked_value, wire_cell_to_value, wire_effective_deadline_to_proto,
+    wire_error_code_to_proto, wire_health_to_proto, wire_plan_document_to_proto_checked,
+    wire_query_handle_to_proto, wire_schema_to_proto, wire_terminal_envelope_to_proto,
+    AdminRequest, CancelRequest, CancelResponse, ErrorCode, ErrorDetail, ExecutionMode,
+    HealthResponse, IndexJobState, ListValue, Parameter, QueryHandle, RequestedDeadline, Row,
+    RowBatch, Rows, RunHeader, RunRequest, SchemaResponse, ServiceState, TerminalEnvelope,
+    TerminalStats, Value,
 };
 use grax_wire::{
     all_cases, consume_json_failure, consume_json_ndjson_read, consume_json_response,
@@ -42,8 +43,8 @@ use grax_wire::{
     convert_wire_params, decode_backup_report, decode_backup_request, decode_cancel_request,
     decode_compaction_report, decode_compaction_request, decode_error_response,
     decode_health_response, decode_index_ddl_request, decode_index_job, decode_index_list,
-    decode_operation_refusal, decode_readiness_response, decode_request, decode_response,
-    decode_schema_response, decode_terminal_envelope, encode_buffered_json,
+    decode_operation_refusal, decode_query_request, decode_readiness_response, decode_request,
+    decode_response, decode_schema_response, decode_terminal_envelope, encode_buffered_json,
     encode_buffered_json_value, encode_ndjson_record, encode_ndjson_record_capped,
     fold_terminal_envelope, from_json, proto, to_json, BufferedRowsWriter, ConsumerError,
     ConsumerFailure, ConsumerOutcome, ConsumerTerminal, EntityNameResolver, ReadOutcome,
@@ -107,6 +108,7 @@ const _: () = {
         PhantomData::<WireReadinessResponse>,
     );
     let _ = (decode_index_job, decode_index_list, decode_request);
+    let _ = (decode_query_request, run_request_values);
     let _ = (decode_response, decode_schema_response);
     let _ = (decode_terminal_envelope, from_json::<WireCell>);
     let _ = (to_json::<WireCell>, consume_json_failure);

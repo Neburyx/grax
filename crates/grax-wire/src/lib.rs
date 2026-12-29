@@ -12,8 +12,10 @@ pub mod fixtures;
 mod http;
 mod members;
 mod operator;
+mod params;
 mod plan;
 pub mod proto;
+mod proto_params;
 mod value;
 pub mod version;
 
@@ -64,6 +66,7 @@ pub use operator::{
     WireBusyAges, WireCompactionEnd, WireCompactionReport, WireCompactionRequest,
     WireCompactionWork, WireFigure, WireFilesChanged, WireObservedAge, WireOperationRefusal,
 };
+pub use params::{decode_query_request, decode_query_request_with_limit, DecodedRequest};
 pub use plan::{WirePlanArg, WirePlanDocument, WirePlanNode, WirePlanProfile};
 pub use value::WireValue;
 pub use version::{WireVersion, WIRE_VERSION};

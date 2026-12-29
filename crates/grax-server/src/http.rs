@@ -61,10 +61,10 @@ use grax_core::{
     StatementOutcome,
 };
 use grax_wire::{
-    convert_failure, convert_outcome, convert_value, convert_wire_params, decode_cancel_request,
-    decode_request, encode_buffered_json, encode_buffered_json_value, encode_ndjson_record_capped,
-    to_json, BufferedRowsWriter, WireCancelResponse, WireEffectiveDeadline, WireError,
-    WireErrorCode, WireExecutionMode, WireFramingPreference, WireHealthResponse, WireNdjsonHeader,
+    convert_failure, convert_outcome, convert_value, decode_cancel_request, decode_query_request,
+    encode_buffered_json, encode_buffered_json_value, encode_ndjson_record_capped, to_json,
+    BufferedRowsWriter, WireCancelResponse, WireEffectiveDeadline, WireError, WireErrorCode,
+    WireExecutionMode, WireFramingPreference, WireHealthResponse, WireNdjsonHeader,
     WireNdjsonRecord, WireNdjsonRow, WireQueryHandle, WireReadiness, WireResponse,
     WireResponseBody, WireTerminalBody, WireTerminalEnvelope, WireTerminalReason,
     WireTerminalStats, MIN_RESPONSE_BYTES, WIRE_VERSION,
@@ -924,7 +924,7 @@ pub(crate) enum HttpAdapterError {
     BodyRead,
     /// The request body exceeded `HttpConfig::max_request_bytes` before any decode began.
     RequestTooLarge,
-    /// A request body failed to decode: `grax_wire::decode_request`/`convert_wire_params` for
+    /// A request body failed to decode: `grax_wire::decode_query_request` for
     /// `POST /query`, `decode_cancel_request` for `POST /query/cancel`, or the
     /// `WireIndexDdlRequest` decode for `POST`/`DELETE /indexes`.
     Decode(WireError),
@@ -1120,7 +1120,7 @@ async fn handle_query_inner(
     let bytes = collect_request_body(body, state.max_request_bytes).await?;
 
     // 2. Version probe, then structural decode (including Slice 17a's cell depth/raw-span caps).
-    let mut req = decode_request(&bytes).map_err(HttpAdapterError::Decode)?;
+    let req = decode_query_request(&bytes).map_err(HttpAdapterError::Decode)?;
     // A queued write can wait a long time, so nothing keeps a second copy of its parameters.
     drop(bytes);
     let normalized_deadline = state
@@ -1129,16 +1129,15 @@ async fn handle_query_inner(
         .map_err(HttpAdapterError::Control)?;
     let response_deadline = normalized_deadline.deadline;
 
-    // 3. Map WireExecutionMode -> the grax-server-native QueryMode (Decision D2 — a trivial 3-arm
-    //    match; ExecutionService itself takes on no grax-wire dependency) and convert params.
+    // 3. Map WireExecutionMode -> the grax-server-native QueryMode (a trivial 3-arm match;
+    //    ExecutionService itself takes on no grax-wire dependency) and take the converted params.
     let mode = match req.mode {
         WireExecutionMode::Auto => QueryMode::Auto,
         WireExecutionMode::Read => QueryMode::Read,
         WireExecutionMode::Write => QueryMode::Write,
     };
     *mode_out = Some(mode);
-    let params =
-        convert_wire_params(&std::mem::take(&mut req.params)).map_err(HttpAdapterError::Decode)?;
+    let params = req.params.map_err(HttpAdapterError::Decode)?;
     let framing = req.framing;
     let query_handle = req.query_handle.clone();
     *framing_out = Some(framing);

@@ -24,6 +24,8 @@ use crate::{
     MAX_PARAMETER_BYTES, MAX_VALUE_BYTES,
 };
 
+pub use crate::proto_params::{run_request_values, run_request_values_with_limit};
+
 /// A statement-execution request (server-streaming `Run`).
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct RunRequest {
@@ -853,15 +855,15 @@ pub fn value_to_wire_cell(value: &Value) -> Result<WireCell, WireError> {
     value_to_cell(value)
 }
 
-/// A request parameter: depth, then size, then structure. A list or map may take `max_bytes`, never
-/// less than `MAX_VALUE_BYTES`; everything else, at the top or inside, stays within that.
-fn parameter_to_wire_cell(value: &Value, max_bytes: usize) -> Result<WireCell, WireError> {
+/// The limits of a request parameter, checked before its structure: depth, then size. A list or map
+/// may take `max_bytes`, never less than `MAX_VALUE_BYTES`; everything else, at the top or inside,
+/// stays within that.
+pub(crate) fn check_parameter(value: &Value, max_bytes: usize) -> Result<(), WireError> {
     check_depth(value, 0)?;
     if prost::Message::encoded_len(value) > max_bytes.max(MAX_VALUE_BYTES) {
         return Err(WireError::ValueTooLarge);
     }
-    check_parameter_parts(value)?;
-    value_to_cell(value)
+    check_parameter_parts(value)
 }
 
 /// Measures only what is not a list or a map, and each map key as a text, so no level is measured
@@ -941,7 +943,8 @@ pub fn run_request_params_with_limit(
     let mut params = BTreeMap::new();
     for parameter in &request.parameters {
         let value = parameter.value.as_ref().ok_or(WireError::InvalidEnvelope)?;
-        let cell = parameter_to_wire_cell(value, max_parameter_bytes)?;
+        check_parameter(value, max_parameter_bytes)?;
+        let cell = value_to_cell(value)?;
         if params.insert(parameter.name.clone(), cell).is_some() {
             return Err(WireError::DuplicateKey);
         }
@@ -1052,7 +1055,7 @@ fn map_to_entries(map: &BTreeMap<String, WireCell>) -> Vec<MapEntry> {
         .collect()
 }
 
-fn database_id(bytes: &[u8]) -> Result<DatabaseId, WireError> {
+pub(crate) fn database_id(bytes: &[u8]) -> Result<DatabaseId, WireError> {
     <[u8; 16]>::try_from(bytes)
         .map(|bytes| DatabaseId(u128::from_be_bytes(bytes)))
         .map_err(|_| WireError::InvalidEntity)

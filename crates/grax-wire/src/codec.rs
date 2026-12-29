@@ -11,12 +11,13 @@ use crate::dto::{decode_capability_id, decode_capability_metadata};
 use crate::plan::decode_document;
 use crate::{
     WireCancelRequest, WireCapabilityAdvertisement, WireCapabilityEntry, WireControlMetadata,
-    WireEffectiveDeadline, WireError, WireErrorResponse, WireHealthResponse, WireIndexDdlRequest,
-    WireIndexDescriptor, WireIndexJob, WireIndexList, WireNdjsonHeader, WireNdjsonRecord,
-    WireNdjsonRow, WireQueryHandle, WireReadiness, WireReadinessHold, WireReadinessReason,
-    WireReadinessResponse, WireRequest, WireRequestedDeadline, WireResponse, WireResponseBody,
-    WireSchemaResponse, WireStats, WireStorageHealth, WireTerminalEnvelope, WireVersion,
-    MAX_CAPABILITY_ENTRIES, MAX_PARAMETER_BYTES,
+    WireEffectiveDeadline, WireError, WireErrorResponse, WireExecutionMode, WireFramingPreference,
+    WireHealthResponse, WireIndexDdlRequest, WireIndexDescriptor, WireIndexJob, WireIndexList,
+    WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow, WireQueryHandle, WireReadiness,
+    WireReadinessHold, WireReadinessReason, WireReadinessResponse, WireRequest,
+    WireRequestedDeadline, WireResponse, WireResponseBody, WireSchemaResponse, WireStats,
+    WireStorageHealth, WireTerminalEnvelope, WireVersion, MAX_CAPABILITY_ENTRIES,
+    MAX_PARAMETER_BYTES,
 };
 
 /// The marker for a value outside the native value model.
@@ -252,6 +253,37 @@ pub fn decode_request_with_limit(
     bytes: &[u8],
     max_parameter_bytes: usize,
 ) -> Result<WireRequest, WireError> {
+    let head = request_head(bytes)?;
+    let RawJson::Object(params) = parse_level(head.params)? else {
+        return Err(WireError::Codec("params must be an object".to_owned()));
+    };
+    let params = params
+        .into_iter()
+        .map(|(name, span)| Ok((name, decode_parameter(span.get(), max_parameter_bytes)?)))
+        .collect::<Result<_, WireError>>()?;
+    Ok(WireRequest {
+        query_handle: head.query_handle,
+        requested_deadline: head.requested_deadline,
+        statement: head.statement,
+        params,
+        mode: head.mode,
+        framing: head.framing,
+        format_version: WireVersion::CURRENT,
+    })
+}
+
+/// A request's members, with `params` still the text it came as.
+pub(crate) struct RequestHead<'a> {
+    pub(crate) query_handle: WireQueryHandle,
+    pub(crate) requested_deadline: Option<WireRequestedDeadline>,
+    pub(crate) statement: String,
+    pub(crate) mode: WireExecutionMode,
+    pub(crate) framing: WireFramingPreference,
+    pub(crate) params: &'a str,
+}
+
+/// Everything of a query request that comes before its parameters.
+pub(crate) fn request_head(bytes: &[u8]) -> Result<RequestHead<'_>, WireError> {
     let text = utf8(bytes)?;
     check_version(text)?;
     let members = object_level(text, "expected a JSON object")?;
@@ -274,21 +306,14 @@ pub fn decode_request_with_limit(
     let mode = enum_member(&members, "mode")?;
     let framing = enum_member(&members, "framing")?;
     only_members(&members, &REQUEST_MEMBERS, "unknown request member")?;
-    let RawJson::Object(params) = parse_level(member(&members, "params")?.get())? else {
-        return Err(WireError::Codec("params must be an object".to_owned()));
-    };
-    let params = params
-        .into_iter()
-        .map(|(name, span)| Ok((name, decode_parameter(span.get(), max_parameter_bytes)?)))
-        .collect::<Result<_, WireError>>()?;
-    Ok(WireRequest {
+    let params = member(&members, "params")?.get();
+    Ok(RequestHead {
         query_handle,
         requested_deadline,
         statement,
-        params,
         mode,
         framing,
-        format_version: WireVersion::CURRENT,
+        params,
     })
 }
 

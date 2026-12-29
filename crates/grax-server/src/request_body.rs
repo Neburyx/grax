@@ -27,6 +27,8 @@ impl std::fmt::Display for BodyTimedOut {
 
 impl std::error::Error for BodyTimedOut {}
 
+/// A body whose last bytes arrive just before the time runs out may still be refused, when it is next
+/// looked at after it; nothing of the request has run then, and it can be sent again.
 pub(crate) struct TimedBody<B> {
     body: B,
     /// `None` for a request with no limit.

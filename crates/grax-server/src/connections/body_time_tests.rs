@@ -33,6 +33,7 @@ fn assert_timed_out(response: &Response<RecvStream>, grpc: bool) {
         assert_eq!(response.headers()["grpc-status"], "4");
     } else {
         assert_eq!(response.status(), 408);
+        assert!(!response.headers().contains_key("connection"));
     }
 }
 
@@ -61,6 +62,7 @@ async fn a_body_that_stops_ends_its_request_and_not_the_others_of_the_connection
     // The answer, then the end of the connection: the rest of the body was never read.
     let answer = read_to_the_end(&mut socket).await;
     assert!(answer.starts_with("HTTP/1.1 408"), "{answer}");
+    assert!(answer.contains("connection: close\r\n"), "{answer}");
     until("the slot is given back", || connections.open() == 0).await;
 
     let run = run_of("CREATE (:Dropped)", proto::ExecutionMode::Write);

@@ -30,6 +30,7 @@ use std::time::Duration;
 
 use axum::extract::connect_info::{ConnectInfo, Connected};
 use axum::extract::Request;
+use axum::http::header::{HeaderValue, CONNECTION};
 use axum::http::Version;
 use axum::middleware::Next;
 use axum::response::Response;
@@ -238,8 +239,18 @@ pub(crate) async fn count_call(mut request: Request, next: Next) -> Response {
         request.extensions_mut().insert(call.turn());
     }
     let limit = connection.body_limit();
-    let request = request.map(|body| axum::body::Body::new(TimedBody::new(body, limit)));
+    let mut expired = None;
+    let request = request.map(|body| {
+        let body = TimedBody::new(body, limit);
+        expired = Some(body.expired());
+        axum::body::Body::new(body)
+    });
     let mut response = next.run(request).await;
+    // Over HTTP/1 the connection ends with a body that took too long, even if the rest has arrived.
+    if !multiplexed && expired.is_some_and(|expired| expired.load(Ordering::SeqCst)) {
+        let close = HeaderValue::from_static("close");
+        response.headers_mut().insert(CONNECTION, close);
+    }
     // The head holds the call until the transport takes it: a body with nothing to send, or one the
     // router drops, may be gone before that.
     response.extensions_mut().insert(Arc::clone(&call));

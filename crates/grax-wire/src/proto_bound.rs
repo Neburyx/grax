@@ -116,7 +116,8 @@ fn varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
 
 /// A bound on what decoding `message` and converting its parameters holds beside the message.
 ///
-/// The scan stops where the message can no longer be read, as the decoder does.
+/// The scan reads as the decoder does: a length or a number is held to the end of the whole message,
+/// so a field may reach past the message around it, which the decoder reads before it refuses that.
 pub fn proto_request_memory_bound(request: ProtoRequest, message: &[u8]) -> usize {
     let root = match request {
         ProtoRequest::Run => Shape::Run,
@@ -137,18 +138,17 @@ pub fn proto_request_memory_bound(request: ProtoRequest, message: &[u8]) -> usiz
             depth -= 1;
             (end, shape) = around[depth];
         }
-        let inner = &message[..end];
-        let Some(tag) = varint(inner, &mut at) else {
+        let Some(tag) = varint(message, &mut at) else {
             return bound;
         };
         let (number, wire_type) = (tag >> 3, tag & 7);
         let length = match wire_type {
-            0 => match varint(inner, &mut at) {
+            0 => match varint(message, &mut at) {
                 Some(_) => 0,
                 None => return bound,
             },
             1 => 8,
-            2 => match varint(inner, &mut at) {
+            2 => match varint(message, &mut at) {
                 Some(length) => length,
                 None => return bound,
             },
@@ -157,7 +157,10 @@ pub fn proto_request_memory_bound(request: ProtoRequest, message: &[u8]) -> usiz
             3 | 4 => 0,
             _ => return bound,
         };
-        let Some(length) = usize::try_from(length).ok().filter(|&n| n <= end - at) else {
+        let Some(length) = usize::try_from(length)
+            .ok()
+            .filter(|&n| n <= message.len() - at)
+        else {
             return bound;
         };
         let cost = match field(shape, number, wire_type) {

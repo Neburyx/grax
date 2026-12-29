@@ -4,6 +4,8 @@ use axum::http::{Request, Response};
 use h2::client::SendRequest;
 use h2::RecvStream;
 
+use grax_core::MemoryOwner;
+
 use super::*;
 
 /// Sends `body` on a connection shared with other calls, and ends it only if `whole`.
@@ -122,5 +124,45 @@ async fn a_body_that_stops_ends_its_request_and_not_the_others_of_the_connection
     assert_eq!(service.reserved_bytes(), reserved);
     assert_eq!(database.storage().node_count().expect("count"), 0);
     drop(database);
+    stop(service, (http, grpc)).await;
+}
+
+#[tokio::test]
+async fn a_grpc_message_that_stops_is_logged_once_and_gives_its_room_back() {
+    use crate::querylog_capture::{begin_session, TARGET_ACCESS, TARGET_KEY};
+
+    let capture = begin_session();
+    let db = TemporaryDatabase::create("body-time-room");
+    let (service, _held) = holding_service(&db);
+    let limits = Limits {
+        body: Duration::from_secs(2),
+        ..Limits::default()
+    };
+    let connections = Connections::with_limits(4, limits);
+    let (http, grpc) = both(&service, &connections).await;
+    let charged = || service.governor().in_use_by(MemoryOwner::Query);
+    let before = charged();
+
+    let (sender, connection) = bounded(h2::client::handshake(connect(&grpc).await))
+        .await
+        .expect("h2");
+    let connection = tokio::spawn(connection);
+    let run = run_of("CREATE (:Dropped)", proto::ExecutionMode::Write);
+    let path = "/grax.v1.Grax/Run";
+    let half = &run[..run.len() / 2];
+    let (response, _stalled) = call(&sender, path, "application/grpc", half, false).await;
+    until("what has arrived is charged", || charged() > before).await;
+    assert_timed_out(&bounded(response).await.expect("answered"), true);
+    until("the room is given back", || charged() == before).await;
+    let access: Vec<_> = capture
+        .events()
+        .into_iter()
+        .filter(|event| event.get(TARGET_KEY).map(String::as_str) == Some(TARGET_ACCESS))
+        .collect();
+    assert_eq!(access.len(), 1, "one access line: {access:?}");
+    assert_eq!(access[0]["status"], "4");
+    assert_eq!(access[0]["code"], "Some(DeadlineExceeded)");
+
+    connection.abort();
     stop(service, (http, grpc)).await;
 }

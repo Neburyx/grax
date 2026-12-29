@@ -549,9 +549,9 @@ already past its commit point, so a committed write can never be falsely reporte
 
 The single writer lane is one dedicated `grax-writer` thread draining a bounded FIFO submission
 queue (`max_write_queue_depth`) — never `spawn_blocking`, since a durable commit's fsync must
-never run on an async runtime worker. The estimated size of a queued write's parameters,
-and of a read's while it waits and runs, is charged to the memory ceiling; a request whose parameters
-do not fit is refused with `ResourceLimit`. Parameters are charged at the memory they take, which for
+never run on an async runtime worker. The estimated size of a queued write's parameters and
+statement text, and of a read's while it waits and runs, is charged to the memory ceiling; a request
+that does not fit is refused with `ResourceLimit`. Parameters are charged at the memory they take, which for
 lists of small maps is many times their size on the wire, so several such requests at once can get
 `ResourceLimit`. Every read runs against its own MVCC snapshot.
 

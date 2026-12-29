@@ -1192,9 +1192,15 @@ pub(crate) struct Parameters {
 }
 
 impl Parameters {
-    /// `room` is what decoding `params` was given. All of it but what they hold goes back.
-    pub(crate) fn decoded(params: HashMap<String, Value>, mut room: Reservation) -> Self {
-        room.shrink(room.bytes().saturating_sub(param_bytes(&params)));
+    /// `room` is what decoding `params` was given. All of it goes back but what they hold and the
+    /// `beside` bytes that wait with them.
+    pub(crate) fn decoded(
+        params: HashMap<String, Value>,
+        mut room: Reservation,
+        beside: usize,
+    ) -> Self {
+        let held = param_bytes(&params).saturating_add(beside);
+        room.shrink(room.bytes().saturating_sub(held));
         Parameters {
             params,
             room: Some(room),

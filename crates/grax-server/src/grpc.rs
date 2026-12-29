@@ -1521,7 +1521,7 @@ impl Grax for GrpcAdapter {
             }
         };
         let params = match room {
-            Some(room) => Parameters::decoded(params, room),
+            Some(room) => Parameters::decoded(params, room, req.statement.capacity()),
             None => Parameters::from(params),
         };
 
@@ -1894,15 +1894,6 @@ where
 /// Map a gRPC method path (`/grax.v1.Grax/{Method}`) onto a stable RPC name for the access log; an
 /// unrecognized path is `"unknown"` (a codec-level failure on a bad route still logs one sanitized
 /// event).
-fn proto_request(rpc: &str) -> Option<ProtoRequest> {
-    match rpc {
-        "Run" => Some(ProtoRequest::Run),
-        "Cancel" => Some(ProtoRequest::Cancel),
-        "Schema" | "Health" => Some(ProtoRequest::Admin),
-        _ => None,
-    }
-}
-
 fn rpc_name_from_path(path: &str) -> &'static str {
     match path {
         "/grax.v1.Grax/Run" => "Run",
@@ -1910,6 +1901,16 @@ fn rpc_name_from_path(path: &str) -> &'static str {
         "/grax.v1.Grax/Health" => "Health",
         "/grax.v1.Grax/Cancel" => "Cancel",
         _ => "unknown",
+    }
+}
+
+/// The request message of a method, by the name [`rpc_name_from_path`] gives it.
+fn proto_request(rpc: &str) -> Option<ProtoRequest> {
+    match rpc {
+        "Run" => Some(ProtoRequest::Run),
+        "Cancel" => Some(ProtoRequest::Cancel),
+        "Schema" | "Health" => Some(ProtoRequest::Admin),
+        _ => None,
     }
 }
 
@@ -2140,12 +2141,16 @@ where
                             );
                             return Ok(status.into_http());
                         }
+                        // What tonic refuses from the headers alone goes to it unread.
+                        let encoding = parts.headers.get("grpc-encoding");
+                        let unread = prefix.iter().find_map(|chunk| chunk.first()) != Some(&0)
+                            || encoding.is_some_and(|name| name != "identity");
                         let body = PrefixedBody {
                             prefix,
                             inner: body,
                         };
-                        match proto_request(rpc) {
-                            // Nothing reads the body of a call to no method.
+                        match proto_request(rpc).filter(|_| !unread) {
+                            // Nor does anything read the body of a call to no method.
                             None => tonic::body::Body::new(body),
                             Some(request) => {
                                 let free = if rpc == "Cancel" {

@@ -275,11 +275,8 @@ async fn a_waiting_write_is_charged_for_its_parameters_once() {
     let fixture = Fixture::new("handover");
     let list = vec!["1"; 50_000].join(",");
     let body = query("CREATE (n:N {v: $p})", &format!("{{\"p\":[{list}]}}"));
-    let params = decode_query_request(body.as_bytes())
-        .unwrap()
-        .params
-        .unwrap();
-    let expected = param_bytes(&params);
+    let request = decode_query_request(body.as_bytes()).unwrap();
+    let expected = request.statement.capacity() + param_bytes(&request.params.unwrap());
     assert!(expected > 50_000 * size_of::<Value>());
 
     let gate = fixture.database.handle().storage().begin_write().unwrap();
@@ -312,7 +309,7 @@ async fn the_room_of_decoding_becomes_the_parameters_charge() {
     let room = governor
         .try_reserve(MemoryOwner::Query, 100 * expected)
         .unwrap();
-    let decoded = Parameters::decoded(params, room);
+    let decoded = Parameters::decoded(params, room, 0);
     assert_eq!(fixture.charged(), expected);
     // Nothing more is asked for, so a full ceiling does not refuse it.
     let filler = fixture.leave(0);
@@ -377,10 +374,12 @@ async fn call(fixture: &Fixture, path: &str, body: Body) -> (Code, String) {
 async fn a_grpc_write_holds_its_parameters_charge_and_nothing_of_decoding_them() {
     let fixture = Arc::new(Fixture::new("grpc-handover"));
     let request = run("CREATE (n:N {v: $p})", 20_000);
+    let statement = request.statement.len();
     let message = envelope(&request);
     let length = message.len() - 5;
     let bound = proto::proto_request_memory_bound(proto::ProtoRequest::Run, &message[5..]);
-    let expected = param_bytes(&proto::run_request_values(request.parameters).unwrap());
+    let params = proto::run_request_values(request.parameters).unwrap();
+    let expected = statement + param_bytes(&params);
     let gate = fixture.database.handle().storage().begin_write().unwrap();
     let calling = Arc::clone(&fixture);
     let answer = tokio::spawn(async move { call(&calling, RUN, Body::from(message)).await });
@@ -405,9 +404,12 @@ async fn a_grpc_write_holds_its_parameters_charge_and_nothing_of_decoding_them()
 #[tokio::test]
 async fn a_grpc_runs_parameters_stay_charged_until_it_is_dispatched() {
     let fixture = Fixture::new("grpc-deferred");
-    let request = run("RETURN 1", 1_000);
+    // The waiting text is counted like the parameters.
+    let request = run(&format!("RETURN '{}'", "x".repeat(100_000)), 1_000);
     let body = Body::from(envelope(&request));
-    let expected = param_bytes(&proto::run_request_values(request.parameters).unwrap());
+    let statement = request.statement.len();
+    let params = proto::run_request_values(request.parameters).unwrap();
+    let expected = statement + param_bytes(&params);
     let answer = send(&fixture, RUN, body).await;
     assert_eq!(fixture.charged(), expected);
     drop(answer);
@@ -472,4 +474,33 @@ async fn a_grpc_call_with_no_room_is_refused_and_a_short_cancel_is_not() {
     }
     assert_eq!(call(&fixture, path, Body::from(cancel)).await, unknown);
     drop(filler);
+}
+
+// Only the header has come, and the sender goes on waiting.
+#[tokio::test]
+async fn a_compressed_grpc_call_is_answered_by_its_headers_alone() {
+    let fixture = Fixture::new("grpc-compressed");
+    for (flag, encoding, code) in [
+        (1, None, Code::Internal),
+        (0, Some("gzip"), Code::Unimplemented),
+    ] {
+        let (feed, body) = unbounded_channel();
+        feed.send(Ok(Bytes::from(vec![flag, 0, 0, 0, 1]))).unwrap();
+        let mut request = Request::post(RUN).header(header::CONTENT_TYPE, "application/grpc");
+        if let Some(encoding) = encoding {
+            request = request.header("grpc-encoding", encoding);
+        }
+        let request = request.body(Body::new(Fed(body))).unwrap();
+        let adapter = GrpcAdapter::new(Arc::clone(&fixture.service), GrpcConfig::default());
+        let answer = adapter.into_service().oneshot(request);
+        let answer = tokio::time::timeout(Duration::from_secs(20), answer)
+            .await
+            .expect("answered without the message")
+            .unwrap();
+        let status = tonic::Status::from_header_map(answer.headers()).unwrap();
+        assert_eq!(status.code(), code);
+        let accepted = answer.headers().get("grpc-accept-encoding");
+        assert_eq!(accepted.is_some(), encoding.is_some());
+        assert_eq!(fixture.charged(), 0);
+    }
 }

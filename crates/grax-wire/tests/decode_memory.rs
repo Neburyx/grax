@@ -487,6 +487,26 @@ fn every_protobuf_shape_is_held_within_its_bound() {
     println!("the closest a bound comes to its peak: {worst:.2} times");
 }
 
+// The decoder reads a field to its end before it refuses one that reaches past the message around it.
+#[test]
+fn a_field_past_the_end_of_the_message_around_it_is_bounded() {
+    let text = nested(5, &[b'x'; 100_000]);
+    let list = nested(7, &nested(1, b"").repeat(10_000));
+    // Each is a parameter whose declared length ends at the value's tag, and the last a path that
+    // ends at its numbers' tag.
+    let mut short = vec![0x1a, 0x01, 0x12];
+    for (name, value) in [("a list", list), ("a text", text)] {
+        prost::encoding::encode_varint(value.len() as u64, &mut short);
+        short.extend(value);
+        proto_margin(name, &short);
+        short.truncate(3);
+    }
+    let mut path = vec![0x5a, 0x01, 0x12];
+    prost::encoding::encode_varint(100_000, &mut path);
+    path.extend([1; 100_000]);
+    proto_margin("packed numbers", &run_with(&path));
+}
+
 #[test]
 fn the_protobuf_scan_passes_what_it_does_not_know_and_stops_where_it_cannot_read() {
     let bound = |message: &[u8]| proto_request_memory_bound(ProtoRequest::Run, message);

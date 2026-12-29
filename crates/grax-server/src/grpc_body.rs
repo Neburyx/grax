@@ -72,7 +72,7 @@ where
     B::Error: Into<BoxError>,
 {
     let no_room = |_| Refused::NoRoom;
-    let whole = GRPC_HEADER_LEN + length;
+    let whole = length.saturating_add(GRPC_HEADER_LEN);
     let mut room = governor
         .try_reserve(MemoryOwner::Query, 0)
         .map_err(no_room)?;
@@ -123,7 +123,8 @@ where
     let charged = length > free;
     if charged {
         let decoded = proto_request_memory_bound(request, &held[GRPC_HEADER_LEN..]);
-        room.try_grow(length + TONIC_BUFFER + decoded)
+        let buffered = length.saturating_add(TONIC_BUFFER);
+        room.try_grow(buffered.saturating_add(decoded))
             .map_err(no_room)?;
     }
     // Apart, so that tonic sizes its buffer from the header before the message is in it.

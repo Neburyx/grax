@@ -1159,8 +1159,9 @@ async fn handle_query_inner(
         WireExecutionMode::Write => QueryMode::Write,
     };
     *mode_out = Some(mode);
-    // What the parameters hold stays charged, and goes with them.
-    let params = Parameters::decoded(req.params.map_err(HttpAdapterError::Decode)?, room);
+    // What the parameters and the statement text hold stays charged, and goes with them.
+    let params = req.params.map_err(HttpAdapterError::Decode)?;
+    let params = Parameters::decoded(params, room, req.statement.capacity());
     let framing = req.framing;
     let query_handle = req.query_handle.clone();
     *framing_out = Some(framing);

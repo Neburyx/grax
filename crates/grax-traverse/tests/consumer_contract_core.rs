@@ -123,6 +123,9 @@ const SIZE_ITEMS: [&str; 2] = ["cell_size", "value_limit"];
 /// A value read where it is held, and what admits an item of a written list.
 const VIEW_ITEMS: [&str; 5] = ["CellRef", "View", "ListItem", "Admit", "Admitted"];
 
+/// The lookup of nodes by id.
+const ID_SEEK_ITEMS: [&str; 3] = ["NodeByIdSeek", "IdCondition", "node_id_equal_to"];
+
 /// The root's test-only names, each under `CONTROL_GATE`.
 const GATED_ITEMS: [&str; 2] = ["control_test", "cursor_liveness"];
 
@@ -1090,16 +1093,17 @@ fn every_root_export_is_mirrored() {
         .chain(PART_ITEMS.iter())
         .chain(SIZE_ITEMS.iter())
         .chain(VIEW_ITEMS.iter())
+        .chain(ID_SEEK_ITEMS.iter())
         .map(|s| s.to_string())
         .collect();
     assert_eq!(
         exports, expected,
-        "the crate root is exactly the §1a surface plus the V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7, V8, V9, stored-count, control, part, size and view names"
+        "the crate root is exactly the §1a surface plus the V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7, V8, V9, stored-count, control, part, size, view and id-seek names"
     );
     assert_eq!(
         exports.len(),
-        77,
-        "V1, V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7, V8, V9, stored-count, control, part, size and view names do not overlap"
+        80,
+        "V1, V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7, V8, V9, stored-count, control, part, size, view and id-seek names do not overlap"
     );
 }
 

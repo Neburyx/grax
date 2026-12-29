@@ -3,11 +3,14 @@
 
 #![cfg(feature = "control-test")]
 
-use grax_core::{LabelId, MemoryGovernor, NodeId, PropMap};
+use grax_core::{LabelId, MemoryGovernor, NodeId, PropMap, Value};
 use grax_storage::Database;
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_traverse::cursor_liveness::live_cursors;
-use grax_traverse::{AllNodesScan, Caps, ExecCtx, Frame, LabelScan, NoProfile, OpId, Operator};
+use grax_traverse::{
+    AllNodesScan, Caps, ExecCtx, Frame, IdCondition, LabelScan, NoProfile, NodeByIdSeek, OpId,
+    Operator,
+};
 
 #[test]
 fn all_nodes_scan_over_a_local_read_sees_pending_changes() {
@@ -86,4 +89,38 @@ fn label_scan_over_a_local_read_sees_pending_label_changes() {
     }
     assert_eq!(seen, [b, c, d]);
     assert_eq!(live_cursors(), 0, "released at the end");
+}
+
+#[test]
+fn a_lookup_by_id_over_a_local_read_sees_pending_changes() {
+    let target = TemporaryDatabaseTarget::reserve("by-id-local").expect("reserve");
+    let authority = TemporaryCleanupAuthority::new(target);
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path))
+        .expect("create the database");
+    let db = owned.handle();
+    let kept = db.create_node(Vec::new(), PropMap::new()).expect("create");
+    let gone = db.create_node(Vec::new(), PropMap::new()).expect("create");
+
+    let w = db.begin_write().expect("begin write");
+    let added = w
+        .create_node(Vec::new(), PropMap::new())
+        .expect("pending create");
+    w.delete_node(gone).expect("pending delete");
+
+    let gov = MemoryGovernor::new(1 << 20);
+    let ctx = ExecCtx::new(&NoProfile, &gov, Caps::default());
+    let local = w.local_read();
+    let ids = Value::List(
+        [kept, gone, added]
+            .map(|id| Value::Int(id.get() as i64))
+            .into(),
+    );
+    let conditions = vec![IdCondition::In(&ids)];
+    let mut seek = NodeByIdSeek::new(OpId(0), &local, db.database_id(), conditions, 0);
+    let mut frame = Frame::new(1, 0);
+    let mut seen = Vec::new();
+    while seek.next(&mut frame, &ctx).expect("pull") {
+        seen.push(frame.node_at(0).expect("a node row"));
+    }
+    assert_eq!(seen, [kept, added]);
 }

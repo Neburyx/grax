@@ -81,7 +81,8 @@ pub use preflight::{hydrate_reserved_rows_product, preflight_rows_extra_bytes_pr
 pub use profile::{CollectProfile, NoProfile, ProfileSink};
 pub use remove::{Remove, RemoveItemSpec};
 pub use scan::{
-    AllNodesScan, IndexSeek, LabelRangeScan, LabelScan, NodesByIds, SeekCandidates, SeekOpenFn,
+    node_id_equal_to, AllNodesScan, IdCondition, IndexSeek, LabelRangeScan, LabelScan,
+    NodeByIdSeek, NodesByIds, SeekCandidates, SeekOpenFn,
 };
 pub use setprop::{SetItemSpec, SetProp};
 pub use shortestpath::ShortestPath;

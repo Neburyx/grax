@@ -14,10 +14,11 @@ use grax_core::{
 use grax_storage::{Database, QueryReadProduct};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_traverse::{
-    hydrate_reserved_rows_product, preflight_rows_extra_bytes_product, AllNodesScan, Caps,
-    CollectProfile, Distinct, Eager, EvalCell, ExecCtx, Filter, Frame, IndexSeek, LabelScan, Limit,
-    MaterializeResults, NoProfile, NodesByIds, OpId, Operator, Predicate, ProfileSink, Project,
-    ProjectFn, SeekCandidates, SeekOpenFn, Skip, Timed, TraverseError,
+    hydrate_reserved_rows_product, node_id_equal_to, preflight_rows_extra_bytes_product,
+    AllNodesScan, Caps, CollectProfile, Distinct, Eager, EvalCell, ExecCtx, Filter, Frame,
+    IdCondition, IndexSeek, LabelScan, Limit, MaterializeResults, NoProfile, NodeByIdSeek,
+    NodesByIds, OpId, Operator, Predicate, ProfileSink, Project, ProjectFn, SeekCandidates,
+    SeekOpenFn, Skip, Timed, TraverseError,
 };
 
 /// `execute.rs:2657`.
@@ -39,6 +40,23 @@ fn index_seek<'t, P: ProfileSink + 't>(id: OpId, ids: Vec<NodeId>, slot: usize) 
         Ok(Box::new(ids.into_iter().map(Ok)) as SeekCandidates<'t>)
     });
     Box::new(IndexSeek::new(id, slot, open))
+}
+
+/// The lookup by id as the engine builds it, each condition borrowing its values.
+fn node_by_id_seek<'t, P: ProfileSink + 't, R: QueryReadProduct>(
+    view: &'t R,
+    db: DatabaseId,
+    id: OpId,
+    value: &'t Value,
+    items: &'t [Value],
+    slot: usize,
+) -> BoxedOp<'t, P> {
+    let conditions = vec![
+        IdCondition::Equals(value),
+        IdCondition::In(value),
+        IdCondition::AnyOf(Box::new(items.iter())),
+    ];
+    Box::new(NodeByIdSeek::new(id, view, db, conditions, slot))
 }
 
 /// `NodesByIds::new(id, ids, slot)` over given ids.
@@ -156,6 +174,16 @@ fn read_scan_shapes_compile_and_run() {
     assert_eq!(
         drain(index_seek(OpId(0), vec![b, a], 0), &NoProfile),
         [b, a]
+    );
+
+    let value = Value::Int(a.get() as i64);
+    let named: Option<NodeId> = node_id_equal_to(&value);
+    assert_eq!(named, Some(a));
+    let items = std::slice::from_ref(&value);
+    let seek = node_by_id_seek(&view, db.database_id(), OpId(0), &value, items, 0);
+    assert!(
+        drain(seek, &NoProfile).is_empty(),
+        "`IN` of a value that is no list allows no node"
     );
 
     // `phase5_sink.rs:673`: `NodesByIds::new(OpId(0), vec![n], 0)`, used unboxed.

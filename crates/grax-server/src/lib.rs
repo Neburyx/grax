@@ -23,6 +23,12 @@ mod http;
 mod lifecycle;
 mod listener;
 mod listener_control;
+#[cfg(unix)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no setting names a log file yet")
+)]
+mod log_file;
 mod metrics;
 mod operator;
 mod operator_routes;

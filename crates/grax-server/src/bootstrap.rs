@@ -33,6 +33,8 @@ pub use parser::{
     parse_bootstrap_file_layer, BootstrapConfigError, BootstrapConfigErrorKind, BootstrapConfigKey,
     BootstrapConfigSource, BootstrapExtendedKey,
 };
+#[cfg(unix)]
+pub(crate) use path::may_be_within;
 pub use path::{
     validate_database_path, DatabasePathContext, DatabasePathError, ValidatedDatabasePath,
 };

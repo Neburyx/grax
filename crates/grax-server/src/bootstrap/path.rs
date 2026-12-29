@@ -221,7 +221,7 @@ pub(super) fn resolve_backup_root(
 /// directory that does not exist holds nothing; any other failure to examine either side counts as
 /// inside, so that the root is refused.
 #[cfg(unix)]
-fn may_be_within(path: &Path, directory: &Path) -> bool {
+pub(crate) fn may_be_within(path: &Path, directory: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
 
     // Compared as files and not by name: a file system may take two spellings for one directory,

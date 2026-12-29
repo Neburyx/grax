@@ -9,8 +9,9 @@
 //! - **Identifiers are ASCII-only** (`[A-Za-z_][A-Za-z0-9_]*`); string-literal *contents* are
 //!   unrestricted UTF-8. No backtick-quoted identifiers (`` `weird name` ``) — not in the v1 scope
 //!   of the query language.
-//! - **Comment markers follow ordinary tokenization** in v1: `//` produces two `Slash` tokens and
-//!   reaches the parser's error path.
+//! - **Comments** count as blank: `//` up to the next CR or LF, and `/* ... */`, which does not
+//!   nest. Neither is a comment inside a string. They make no token; [`lex_with_comments`] gives
+//!   their spans.
 //!
 //! `MERGE`/`UNWIND`/`CALL`/`OPTIONAL` tokenize as dedicated keywords rather than plain identifiers,
 //! allowing the parser to return a located typed error. `MERGE`/`CALL`/`OPTIONAL` take the
@@ -135,10 +136,13 @@ pub enum LexError {
     /// `$` not followed by a valid identifier start.
     #[error("expected a parameter name after '$' at {span}")]
     UnterminatedParam { span: Span },
+    /// The span runs from the `/*` to the end of the source.
+    #[error("unterminated comment starting at {span}")]
+    UnterminatedComment { span: Span },
 }
 
 impl LexError {
-    /// Every variant is a failure to tokenize a valid statement, so all five collapse to the same
+    /// Every variant is a failure to tokenize a valid statement, so all six collapse to the same
     /// stable, payload-independent classification.
     pub const fn code(&self) -> grax_core::ErrorCode {
         match self {
@@ -147,6 +151,7 @@ impl LexError {
             LexError::InvalidEscape { .. } => grax_core::ErrorCode::SyntaxError,
             LexError::InvalidNumber { .. } => grax_core::ErrorCode::SyntaxError,
             LexError::UnterminatedParam { .. } => grax_core::ErrorCode::SyntaxError,
+            LexError::UnterminatedComment { .. } => grax_core::ErrorCode::SyntaxError,
         }
     }
 }
@@ -154,11 +159,17 @@ impl LexError {
 /// Lex `src` into a flat token stream ending in [`TokenKind::Eof`]. Never panics: any input either
 /// lexes fully or returns a span-tracked [`LexError`] at the first problem encountered.
 pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
+    Ok(lex_with_comments(src)?.0)
+}
+
+/// [`lex`], with the spans of the comments, in the order they are written.
+pub(crate) fn lex_with_comments(src: &str) -> Result<(Vec<Token>, Vec<Span>), LexError> {
     let mut cur = Cursor::new(src);
     let mut tokens = Vec::new();
+    let mut comments = Vec::new();
 
     loop {
-        skip_whitespace(&mut cur);
+        skip_blank(&mut cur, &mut comments)?;
         let start = cur.byte_offset();
         let Some(c) = cur.peek() else {
             tokens.push(Token {
@@ -284,7 +295,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
         });
     }
 
-    Ok(tokens)
+    Ok((tokens, comments))
 }
 
 /// A `(byte_offset, char)`-indexed cursor over the source. Byte offsets (not char indices) are what
@@ -333,9 +344,35 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn skip_whitespace(cur: &mut Cursor) {
-    while matches!(cur.peek(), Some(c) if c.is_whitespace()) {
-        cur.advance();
+/// Passes white space and comments, keeping the span of each comment.
+fn skip_blank(cur: &mut Cursor, comments: &mut Vec<Span>) -> Result<(), LexError> {
+    loop {
+        let start = cur.byte_offset();
+        match (cur.peek(), cur.peek_at(1)) {
+            (Some(c), _) if c.is_whitespace() => cur.advance(),
+            (Some('/'), Some('/')) => {
+                while !matches!(cur.peek(), None | Some('\r' | '\n')) {
+                    cur.advance();
+                }
+                comments.push(Span::new(start, cur.byte_offset()));
+            }
+            (Some('/'), Some('*')) => {
+                cur.advance();
+                cur.advance();
+                while (cur.peek(), cur.peek_at(1)) != (Some('*'), Some('/')) {
+                    if cur.peek().is_none() {
+                        return Err(LexError::UnterminatedComment {
+                            span: Span::new(start, cur.byte_offset()),
+                        });
+                    }
+                    cur.advance();
+                }
+                cur.advance();
+                cur.advance();
+                comments.push(Span::new(start, cur.byte_offset()));
+            }
+            _ => return Ok(()),
+        }
     }
 }
 

@@ -221,6 +221,37 @@ fn execute_logged_matches_plain_execute() {
 // ============================================================================================
 
 #[test]
+fn query_log_shows_each_comment_as_one_space() {
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("comment-leak").unwrap());
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    let logged = |secret: &str| {
+        let src =
+            format!("MATCH (n)/* {secret} 7 '{secret}' */RETURN 41 // {secret}\r\n, n/*{secret}*/");
+        let (result, events) = run_logged(db, &src, &HashMap::new(), QueryLogOpts::default());
+        result.unwrap();
+        let event = the_querylog_event(&events);
+        assert_no_field_contains(event, secret);
+        (
+            event.get("normalized_statement").unwrap().to_string(),
+            event.get("plan_hash").unwrap().to_string(),
+        )
+    };
+    let first = logged("first-secret");
+    assert_eq!(first.0, "MATCH (n) RETURN ?  \r\n, n ");
+    assert_eq!(first, logged("another, longer secret"));
+    assert_eq!(
+        grax_query::normalize("RETURN 1 /* open secret"),
+        "<unparseable statement>"
+    );
+
+    drop(borrowed);
+    owned.close().unwrap();
+}
+
+#[test]
 fn query_log_no_literal_leak() {
     let authority =
         TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("literal-leak").unwrap());

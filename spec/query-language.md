@@ -33,9 +33,11 @@ behaviour of the query language, including every decision recorded in section 9.
 
 ### 2.1 Comments
 
-openCypher accepts `//` line comments and `/* ... */` block comments. Grax v1 does **not** recognise
-comments: `//` is two `/` tokens and `/*` is a `/` token followed by a `*` token, and the structural
-grammar then rejects them. [Grax decision (§9.6)]
+`//` starts a comment that ends before the next CR or LF, or at the end of the source. `/*` starts a comment
+that ends with the first `*/`; block comments do not nest. A comment counts as white space: it separates
+tokens and makes none. Neither marker starts a comment inside a string literal. A `/*` with no `*/` is an
+`unterminated comment` lexical error. Positions remain byte positions of the source as written. In the query
+log each comment is shown as one space. [oC; the log rule is a Grax decision (§9.6)]
 
 ### 2.2 Keywords
 
@@ -267,7 +269,7 @@ path         := node_pattern ( rel_pattern node_pattern )*
 - A node pattern has an optional variable, zero or more labels and an optional property map. [oC]
 - A relationship pattern has an optional variable, at most one type, an optional variable-length range and
   an optional property map, all inside brackets. [oC, subset Grax decision (§9.4)]
-- `-->`, `<--` and `--` mean the same as `-[]->`, `<-[]-` and `-[]-`. White space may stand between the signs.
+- `-->`, `<--` and `--` mean the same as `-[]->`, `<-[]-` and `-[]-`. White space and comments may stand between the signs.
   [oC]
 - Direction comes from the arrowheads: `-[..]->` outgoing, `<-[..]-` incoming, `-[..]-` either (no
   arrowhead). [oC] Both heads (`<-[..]->`) are rejected in Grax v1. [Grax decision (§9.3)]
@@ -521,6 +523,7 @@ Every error is one of the following kinds, each with a position (6.2). Only the 
 | *invalid escape* | a backslash followed by a character that is not a recognised escape | syntax error |
 | *invalid number* | an integer outside the i64 range, or a float that is not finite | syntax error |
 | *unterminated parameter* | `$` not followed by an identifier start | syntax error |
+| *unterminated comment* | a `/*` with no `*/` | syntax error |
 | *unexpected token* | the parser met a token that cannot continue the construct being parsed (this includes end of input) | syntax error |
 | *nesting too deep* | a statement past one of the limits of 6.3 | request too large |
 | *unsupported clause* | `MERGE`, `CALL` or `OPTIONAL` where a clause may start (6.1.1) | unsupported statement |
@@ -547,6 +550,7 @@ The reported position is a span `[start, end)`.
 | invalid escape | from the backslash through the character after it (that character's full UTF-8 length) | [Grax decision (§9.15)] |
 | invalid number | the whole numeric literal | [Grax decision (§9.15)] |
 | unterminated parameter | the `$` only | [Grax decision (§9.15)] |
+| unterminated comment | from the `/*` to the end of the source | [Grax decision (§9.6)] |
 | unexpected token | the offending token; at end of input the empty span at the source length | [Grax decision (§9.15)] |
 | nesting too deep | the token at which the limit of 6.3 is found to be exceeded | [Grax decision (§9.15)] |
 | unsupported clause | the keyword token | [Grax decision (§9.15)] |
@@ -660,8 +664,8 @@ schema name. Code: ASCII only, no backticks, and a keyword cannot be a label, ke
 (`lexer.rs:9-11`, `lexer.rs:500`, `lexer.rs:514`, `parser.rs:280`). No accepted decision record covering this was located. Decision: keep (v1 subset), and state that
 `n.order`, `:Index` and the like are rejected.
 
-**9.6. Comments.** openCypher has `//` and `/* */`. Code lexes `//` as two slashes and rejects them
-later (`lexer.rs:12-13`). Decision: keep; state it.
+**9.6. Comments.** `//` and `/* */` are comments, as in openCypher (section 2.1). The query log replaces
+each with one space, since a comment may hold a value that the literal rule would not see.
 
 **9.7. String escapes.** openCypher also has `\b`, `\f`, `\uXXXX`, `\UXXXXXXXX`; code has only
 `\\ \' \" \n \t \r` and reports every other escape as invalid (`lexer.rs:409-460`). Decision: keep.

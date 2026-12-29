@@ -35,7 +35,11 @@ pub fn frame_statement(accumulated: &str) -> FramedStatement {
         },
         Err(error) => match find_earlier_terminator(accumulated) {
             Some(span) => complete_at(accumulated, span),
-            None if matches!(error, LexError::UnterminatedString { .. }) => {
+            None if matches!(
+                error,
+                LexError::UnterminatedString { .. } | LexError::UnterminatedComment { .. }
+            ) =>
+            {
                 FramedStatement::Pending
             }
             None => FramedStatement::Fault(error),
@@ -61,10 +65,9 @@ fn complete_at(accumulated: &str, terminator: Span) -> FramedStatement {
 /// appeared earlier in `accumulated`, before whatever later content caused the failure. Probe every
 /// raw `;` byte in increasing position, re-lexing only the prefix ending immediately after it. If
 /// that prefix lexes successfully, its final byte can only have been tokenized as
-/// `TokenKind::Semicolon`: a string literal spanning past that byte would instead make the
-/// truncated prefix fail with `UnterminatedString`, and no other token both ends in a literal `;`
-/// character and lexes successfully. The first such prefix therefore pins the leftmost genuine
-/// terminator. Interactive statement buffers are short, so the worst-case
+/// `TokenKind::Semicolon`: inside a string or a `/*` comment the truncated prefix fails instead,
+/// and inside a `//` comment the `;` is no token. The first prefix whose last token is a semicolon
+/// therefore pins the leftmost genuine terminator. Interactive statement buffers are short, so the worst-case
 /// O(candidate count x buffer length) cost of this probe is not a practical concern, and it needs
 /// no incremental-lexing API that `grax-query` does not already expose.
 fn find_earlier_terminator(accumulated: &str) -> Option<Span> {
@@ -84,9 +87,14 @@ fn find_earlier_terminator(accumulated: &str) -> Option<Span> {
     None
 }
 
+/// Whether `text` holds nothing but white space and whole comments.
+fn is_blank(text: &str) -> bool {
+    lex(text).is_ok_and(|tokens| tokens.iter().all(|token| token.kind == TokenKind::Eof))
+}
+
 /// Whether a colon-prefixed line may be treated as a shell meta-command. `Fresh` means no
-/// non-whitespace content is pending, so the next physical line may start a new statement or a
-/// meta-command; `Active` means non-whitespace content is pending from an earlier incomplete line,
+/// content but white space and comments is pending, so the next physical line may start a new statement or a
+/// meta-command; `Active` means such content is pending from an earlier incomplete line,
 /// so the next physical line is always more query source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccumulatorState {
@@ -140,9 +148,9 @@ impl StatementAccumulator {
         Self::default()
     }
 
-    /// [`AccumulatorState::Fresh`] iff no non-whitespace content is pending.
+    /// [`AccumulatorState::Fresh`] iff no content but white space and comments is pending.
     pub fn state(&self) -> AccumulatorState {
-        if self.buffer.trim().is_empty() {
+        if is_blank(&self.buffer) {
             AccumulatorState::Fresh
         } else {
             AccumulatorState::Active
@@ -163,7 +171,7 @@ impl StatementAccumulator {
     /// Drain the next complete statement from the current accumulation, if any is already present,
     /// without requiring new input.
     ///
-    /// A whitespace-only residual is reset to a truly empty buffer rather than kept verbatim: kept
+    /// A residual of white space and comments only is reset to a truly empty buffer rather than kept verbatim: kept
     /// verbatim, it would make the next `push_line` prepend a spurious `\n` before the next real
     /// statement (since the buffer would look non-empty), leaking a blank physical line into a
     /// statement the user experiences as fresh and corrupting later line-numbered diagnostics.
@@ -173,7 +181,7 @@ impl StatementAccumulator {
                 executable,
                 residual,
             } => {
-                self.buffer = if residual.trim().is_empty() {
+                self.buffer = if is_blank(&residual) {
                     String::new()
                 } else {
                     residual
@@ -187,7 +195,7 @@ impl StatementAccumulator {
                 // statement, permanently shifting every absolute byte offset the lexer reports for
                 // it. Discarding here keeps a Fresh accumulator's buffer genuinely empty, not just
                 // logically so.
-                if self.buffer.trim().is_empty() {
+                if is_blank(&self.buffer) {
                     self.buffer.clear();
                 }
                 NextStatement::Pending
@@ -205,7 +213,7 @@ impl StatementAccumulator {
     /// caller reaches real end-of-input without having read another line, only two states remain
     /// possible -- nothing pending, or something incomplete pending.
     pub fn finalize(&self) -> Finalization {
-        if self.buffer.trim().is_empty() {
+        if is_blank(&self.buffer) {
             Finalization::Clean
         } else {
             Finalization::Incomplete {

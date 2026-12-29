@@ -8,7 +8,7 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::explain::{PlanDocument, PlanNode};
-use crate::lexer::{lex, TokenKind};
+use crate::lexer::{lex_with_comments, TokenKind};
 
 /// Redact every literal token in `src` (`Int`/`Float`/`Str`/`Bool`/`Null` — ADR-038's "every literal
 /// token replaced with a placeholder") to `?`, leaving every other byte of the source — keywords,
@@ -21,24 +21,28 @@ use crate::lexer::{lex, TokenKind};
 /// `{ssn: "123-45-6789"}` normalizes to `{ssn: ?}` — the quoted literal's *entire* span (quotes
 /// included) is replaced, never partially redacted.
 ///
+/// Each comment becomes one space, so nothing written in one is logged.
+///
 /// Infallible: a source string the lexer itself rejects (which normal callers never pass, since
 /// they're logging a statement that already parsed) still redacts to a fixed, safe placeholder
 /// rather than falling back to logging the raw, unredacted text — a lex failure must never become a
 /// leak path.
 pub fn normalize(src: &str) -> String {
-    let tokens = match lex(src) {
-        Ok(t) => t,
-        Err(_) => return "<unparseable statement>".to_string(),
+    let Ok((tokens, comments)) = lex_with_comments(src) else {
+        return "<unparseable statement>".to_string();
     };
+    let literals = tokens.iter().filter(|tok| is_literal(&tok.kind));
+    let mut hidden: Vec<_> = literals
+        .map(|tok| (tok.span, "?"))
+        .chain(comments.into_iter().map(|span| (span, " ")))
+        .collect();
+    hidden.sort_by_key(|(span, _)| span.start);
     let mut out = String::with_capacity(src.len());
     let mut cursor = 0usize;
-    for tok in &tokens {
-        if !is_literal(&tok.kind) {
-            continue;
-        }
-        out.push_str(&src[cursor..tok.span.start]);
-        out.push('?');
-        cursor = tok.span.end;
+    for (span, shown) in hidden {
+        out.push_str(&src[cursor..span.start]);
+        out.push_str(shown);
+        cursor = span.end;
     }
     out.push_str(&src[cursor..]);
     out

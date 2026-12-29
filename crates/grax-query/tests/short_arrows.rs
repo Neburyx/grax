@@ -50,12 +50,14 @@ fn an_expression_with_these_signs_reads_as_before() {
 }
 
 #[test]
-fn space_and_new_lines_may_stand_between_the_signs() {
+fn space_new_lines_and_comments_may_stand_between_the_signs() {
     for (written, meant) in [
         ("- - >", "-[]->"),
         ("< - -", "<-[]-"),
         ("-\n-\n>", "-[]->"),
         ("<\n-\n-", "<-[]-"),
+        ("-/*c*/->", "-[]->"),
+        ("<// c\n--", "<-[]-"),
     ] {
         same(&matching(written), &matching(meant));
     }
@@ -64,7 +66,7 @@ fn space_and_new_lines_may_stand_between_the_signs() {
 #[test]
 fn other_arrangements_of_the_signs_are_errors() {
     for rel in [
-        "-/*c*/->", "<-->", "->", "-->=", "--[r]->", "---", "-->*", "--{p:1}", "--:T",
+        "<-->", "->", "-->=", "--[r]->", "---", "-->*", "--{p:1}", "--:T",
     ] {
         assert!(parse_statement(&matching(rel)).is_err(), "{rel:?}");
     }

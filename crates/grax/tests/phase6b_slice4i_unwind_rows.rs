@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use grax::{CancellationToken, Database, Error, ErrorCode, Value};
-use grax_query::ExecError;
+use grax_query::{ExecError, LexError, ParseError};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_traverse::TraverseError;
 
@@ -371,6 +371,31 @@ fn expired_deadline_matches_ordinary_statement_and_nothing_persists() {
 /// failure like this one gives rollback nothing to discard); see
 /// `execution_failure_after_a_staged_mutation_rolls_back_identically_to_ordinary_statement` below for
 /// the genuine staged-prefix rollback proof.
+#[test]
+fn an_open_comment_is_reported_at_its_place_in_the_consumer_clause() {
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("unwind-open").unwrap());
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+
+    let error = db
+        .session()
+        .run_unwind_rows(vec![Value::Int(1)], "RETURN row /*", &no_cancel(), None)
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            Error::Parse(ParseError::Lex(LexError::UnterminatedComment { span }))
+                if (span.start, span.end) == (11, 13)
+        ),
+        "{error:?}"
+    );
+
+    drop(borrowed);
+    owned.close().unwrap();
+}
+
 #[test]
 fn execution_failure_classifies_identically_to_ordinary_statement() {
     let authority =

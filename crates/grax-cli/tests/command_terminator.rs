@@ -32,10 +32,25 @@ fn a_command_statement_runs_without_its_semicolon() {
         ":profile MATCH (m:Mark) RETURN m",
         "  :explain MATCH (m:Mark) RETURN m",
         " \t:profile MATCH (m:Mark) RETURN m",
+        "MATCH (m:Mark) RETURN m // done",
+        "MATCH (m:Mark) RETURN m; // done",
+        "MATCH (m:Mark) RETURN m; /* done; */",
+        ":explain MATCH (m:Mark) RETURN m // done",
+        "// nothing but a comment",
+        ":unwind [1, /* ] */ 2] RETURN r",
     ] {
         let (code, _, stderr) = run(command);
         assert_eq!(code, Some(0), "{command:?}: {stderr}");
     }
+
+    let (code, _, stderr) = run(":unwind [1] // no consumer");
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        stderr,
+        "error: :unwind: requires a consumer clause after the row list\n"
+    );
+    let (code, _, stderr) = run("RETURN 1 /* open");
+    assert_eq!(code, Some(1), "{stderr}");
 
     // A second statement is still refused before anything runs.
     let (code, _, stderr) = run("CREATE (:Mark); CREATE (:Mark)");

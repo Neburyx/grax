@@ -572,6 +572,7 @@ mod phase5_error {
             LexError::InvalidEscape { .. } => ErrorCode::SyntaxError,
             LexError::InvalidNumber { .. } => ErrorCode::SyntaxError,
             LexError::UnterminatedParam { .. } => ErrorCode::SyntaxError,
+            LexError::UnterminatedComment { .. } => ErrorCode::SyntaxError,
         }
     }
 
@@ -583,9 +584,10 @@ mod phase5_error {
     const LEX_IN_SPAN: Span = Span::new(423, 429);
     const LEX_IN_SECRET: &str = "SECRET-05e3a-invalid-number-7c1d";
     const LEX_UP_SPAN: Span = Span::new(531, 532);
+    const LEX_UM_SPAN: Span = Span::new(641, 647);
 
     /// Phase 5 Slice 05e3a gate: `LexError` is the first query-owned exhaustive stable-code mapping.
-    /// All five variants are failures to tokenize a valid statement and deliberately collapse to the
+    /// All six variants are failures to tokenize a valid statement and deliberately collapse to the
     /// same `ErrorCode::SyntaxError`; raw diagnostics keep their payload while `public_message()`
     /// stays static and sanitized.
     #[test]
@@ -605,7 +607,9 @@ mod phase5_error {
         };
         let unterminated_param = LexError::UnterminatedParam { span: LEX_UP_SPAN };
 
-        let cases: [(&str, &LexError, String); 5] = [
+        let unterminated_comment = LexError::UnterminatedComment { span: LEX_UM_SPAN };
+
+        let cases: [(&str, &LexError, String); 6] = [
             ("UnexpectedChar", &unexpected_char, LEX_UC_CHAR.to_string()),
             (
                 "UnterminatedString",
@@ -618,6 +622,11 @@ mod phase5_error {
                 "UnterminatedParam",
                 &unterminated_param,
                 LEX_UP_SPAN.to_string(),
+            ),
+            (
+                "UnterminatedComment",
+                &unterminated_comment,
+                LEX_UM_SPAN.to_string(),
             ),
         ];
 
@@ -660,7 +669,7 @@ mod phase5_error {
         assert_eq!(
             codes,
             HashSet::from([ErrorCode::SyntaxError]),
-            "all five distinct LexError variants must deliberately collapse to the single literal \
+            "all six distinct LexError variants must deliberately collapse to the single literal \
          SyntaxError code"
         );
 
@@ -679,7 +688,7 @@ mod phase5_error {
         );
 
         // A real production lexing failure, not a directly constructed error: '#' is not consumed by
-        // any lexer branch (no comment syntax), so it always falls through to `UnexpectedChar`.
+        // any lexer branch (it is no comment marker), so it always falls through to `UnexpectedChar`.
         let source = "MATCH (a) RETURN a #";
         let hash_offset = source.find('#').expect("fixture must contain '#'");
         match lex(source) {

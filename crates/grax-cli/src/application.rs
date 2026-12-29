@@ -810,7 +810,14 @@ fn run_command(
     // The end of the argument ends the statement, so its `;` is optional.
     let terminated;
     let command = if probe_text.is_some_and(lacks_terminator) {
-        terminated = format!("{command};");
+        // A `;` after a trailing `//` comment would be part of it.
+        let same_line = format!("{command};");
+        let in_comment = probe_text.is_some_and(|text| lacks_terminator(&format!("{text};")));
+        terminated = if in_comment {
+            format!("{command}\n;")
+        } else {
+            same_line
+        };
         terminated.as_str()
     } else {
         command
@@ -2208,7 +2215,9 @@ fn parse_unwind_rows_argument(arg: &str) -> Result<(Vec<grax_core::Value>, Strin
     }
 
     let consumer_clause = arg[list_end..].trim_start().to_string();
-    if consumer_clause.is_empty() {
+    let blank = grax_query::lex(&consumer_clause)
+        .is_ok_and(|tokens| tokens[0].kind == grax_query::TokenKind::Eof);
+    if blank {
         return Err("requires a consumer clause after the row list".to_string());
     }
     Ok((rows, consumer_clause))

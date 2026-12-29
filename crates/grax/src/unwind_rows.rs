@@ -119,6 +119,9 @@ fn shift_lex_error(error: LexError, prefix_len: usize) -> LexError {
         LexError::UnterminatedParam { span } => LexError::UnterminatedParam {
             span: shift_span(span, prefix_len),
         },
+        LexError::UnterminatedComment { span } => LexError::UnterminatedComment {
+            span: shift_span(span, prefix_len),
+        },
     }
 }
 

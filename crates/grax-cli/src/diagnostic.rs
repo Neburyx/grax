@@ -155,6 +155,7 @@ fn classify_lex(error: &LexError) -> Span {
         LexError::InvalidEscape { span, .. } => *span,
         LexError::InvalidNumber { span, .. } => *span,
         LexError::UnterminatedParam { span } => *span,
+        LexError::UnterminatedComment { span } => *span,
     }
 }
 

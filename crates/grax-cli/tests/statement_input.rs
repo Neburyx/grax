@@ -284,3 +284,63 @@ fn a_standalone_whitespace_only_line_does_not_shift_a_later_statements_diagnosti
         other => panic!("expected Fault, got {other:?}"),
     }
 }
+
+#[test]
+fn a_semicolon_in_a_comment_ends_nothing() {
+    for source in ["RETURN 1 // a;", "RETURN 1 /* a; */", "RETURN 1 /* a;"] {
+        assert_eq!(
+            frame_statement(source),
+            FramedStatement::Pending,
+            "{source:?}"
+        );
+    }
+    assert_eq!(
+        frame_statement("RETURN 1 /* ; */; // @"),
+        FramedStatement::Complete {
+            executable: "RETURN 1 /* ; */".to_string(),
+            residual: " // @".to_string(),
+        }
+    );
+}
+
+#[test]
+fn comments_alone_leave_nothing_pending() {
+    let mut accumulator = StatementAccumulator::new();
+    for line in [
+        "// a note",
+        "/* a; */",
+        "/* over",
+        "two lines */  // and more",
+    ] {
+        accumulator.push_line(line);
+        assert_eq!(accumulator.next_statement(), NextStatement::Pending);
+    }
+    assert_eq!(accumulator.state(), AccumulatorState::Fresh);
+    assert_eq!(accumulator.finalize(), Finalization::Clean);
+
+    accumulator.push_line("RETURN 1; // done");
+    assert_eq!(
+        accumulator.next_statement(),
+        NextStatement::Complete("RETURN 1".to_string())
+    );
+    assert_eq!(accumulator.finalize(), Finalization::Clean);
+}
+
+#[test]
+fn an_open_comment_waits_for_more_lines() {
+    let mut accumulator = StatementAccumulator::new();
+    accumulator.push_line("/* open");
+    assert_eq!(accumulator.next_statement(), NextStatement::Pending);
+    assert_eq!(accumulator.state(), AccumulatorState::Active);
+    assert_eq!(
+        accumulator.finalize(),
+        Finalization::Incomplete {
+            source: "/* open".to_string()
+        }
+    );
+    accumulator.push_line("*/ RETURN 1;");
+    assert_eq!(
+        accumulator.next_statement(),
+        NextStatement::Complete("/* open\n*/ RETURN 1".to_string())
+    );
+}

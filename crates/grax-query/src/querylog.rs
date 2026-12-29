@@ -40,9 +40,9 @@ const NEVER_SLOW: u64 = u64::MAX;
 /// with the fields it would otherwise have.
 ///
 /// The time is the event's own `duration_us`, which holds no wait in a queue. It holds a commit for
-/// a write that commits itself (a server's write that runs on its own among them), for a profiled
-/// write that commits and for an index statement. It holds none for a write whose commit comes
-/// later: a statement in a caller's transaction, or one of the writes a server commits together.
+/// a write that commits itself or that a server commits with others, for a profiled write that
+/// commits and for an index statement. It holds none for a statement in a caller's transaction,
+/// whose commit comes later.
 ///
 /// A marked event carries raw statement text or raw parameter values only where those opt-ins are
 /// on, as any query event does. A statement that panicked is never marked.
@@ -150,6 +150,59 @@ pub(crate) fn log_split_query(
     ctx: QueryLogCtx<'_>,
     threads: usize,
 ) {
+    let outcome = outcome.map_err(error_kind);
+    emit(src, params, physical, duration, outcome, ctx, threads);
+}
+
+/// The query event of a statement that ran in a transaction someone else commits, owed until
+/// [`PendingQueryLog::log`]. It holds what the run measured and the prepared plan; no text is made
+/// for it before that call.
+#[derive(Debug)]
+pub struct PendingQueryLog {
+    physical: PhysicalParsedStatement,
+    duration: Duration,
+    outcome: Result<u64, &'static str>,
+}
+
+impl PendingQueryLog {
+    /// A run of `physical` that took `duration`: its row count, or how it failed.
+    pub fn new(
+        physical: PhysicalParsedStatement,
+        duration: Duration,
+        outcome: Result<u64, &ExecError>,
+    ) -> Self {
+        PendingQueryLog {
+            physical,
+            duration,
+            outcome: outcome.map_err(error_kind),
+        }
+    }
+
+    /// Count `time`, spent after the run, into the statement's duration: a commit it shared.
+    pub fn add_time(&mut self, time: Duration) {
+        self.duration = self.duration.saturating_add(time);
+    }
+
+    /// Make the event, from the statement and the parameters of the run.
+    pub fn log(self, src: &str, params: &HashMap<String, Value>, ctx: QueryLogCtx<'_>) {
+        let PendingQueryLog {
+            physical,
+            duration,
+            outcome,
+        } = self;
+        emit(src, params, &physical, duration, outcome, ctx, 1);
+    }
+}
+
+fn emit(
+    src: &str,
+    params: &HashMap<String, Value>,
+    physical: &PhysicalParsedStatement,
+    duration: Duration,
+    outcome: Result<u64, &'static str>,
+    ctx: QueryLogCtx<'_>,
+    threads: usize,
+) {
     let normalized = normalize(src);
     let hash = plan_hash(&render_plan(physical));
     let mut param_names: Vec<&str> = params.keys().map(String::as_str).collect();
@@ -180,7 +233,7 @@ pub(crate) fn log_split_query(
                 raw_params = ?raw_params,
             );
         }
-        Err(e) => {
+        Err(kind) => {
             query_event!(
                 slow,
                 warn,
@@ -191,7 +244,7 @@ pub(crate) fn log_split_query(
                 duration_us = duration.as_micros() as u64,
                 threads,
                 status = "error",
-                error_kind = error_kind(e),
+                error_kind = kind,
                 raw_statement = ?raw_statement,
                 raw_params = ?raw_params,
             );

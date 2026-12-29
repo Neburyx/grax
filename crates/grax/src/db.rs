@@ -36,6 +36,7 @@ mod maintenance;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use grax_core::{
     ActiveServiceClaim, ActiveServiceGuard, CancellationToken, DatabaseId, Deadline, EdgeId,
@@ -49,12 +50,12 @@ use grax_query::{
     execute_profile_and_commit_logged_controlled, execute_profile_logged_controlled_product,
     execute_write_and_commit_logged_with, execute_write_and_commit_logged_with_entry,
     execute_write_and_commit_logged_with_fallible_entry, execute_write_logged_controlled_product,
-    first_unbound_parameter, intern_names_matched_after_written, lower_physical, lower_statement,
-    parse_statement, prepare_statement_with_values, prepare_write_statement_with_values,
-    push_down_filters, render_plan_logged, select_seed_and_order, BoundParsedStatement,
-    BoundStatement, DispatchError, ParsedStatement, PhysicalParsedStatement, PrepareError, Query,
-    QueryLogCtx, ResultSet as CollectedResultSet, Slot, Statement, StatementClass,
-    StatementModifier,
+    execute_write_product, first_unbound_parameter, intern_names_matched_after_written,
+    lower_physical, lower_statement, parse_statement, prepare_statement_with_values,
+    prepare_write_statement_with_values, push_down_filters, render_plan_logged,
+    select_seed_and_order, BoundParsedStatement, BoundStatement, DispatchError, ParsedStatement,
+    PendingQueryLog, PhysicalParsedStatement, PrepareError, Query, QueryLogCtx,
+    ResultSet as CollectedResultSet, Slot, Statement, StatementClass, StatementModifier,
 };
 use grax_storage::{
     CloseError, CloseLimits, CloseReport, Database as StorageDatabase, IndexJobId, IndexScheduler,
@@ -1587,8 +1588,8 @@ pub fn drive_write_autocommit_with_fallible_entry<R>(
 ///
 /// Mirrors [`assemble_write_plan`] + the product-backed controlled logged write seam (the same two
 /// steps every other `drive_write_*` function in this module composes), simply stopping short of
-/// the commit call. Same log event shape as the solo path, so a batched member is not less
-/// observable than an unbatched one.
+/// the commit call. It makes no query event: a run leaves its event in `log`, for the caller to
+/// make once the shared transaction has ended.
 ///
 /// **Not wrapped in `catch_unwind`.** Every other drive function in this module is caught by its
 /// *caller* exactly once, immediately around itself (`grax-server`'s `process_job`/`process_batch`
@@ -1605,14 +1606,14 @@ pub fn drive_write_batch_member(
     params: &HashMap<String, Value>,
     cancel: Option<&CancellationToken>,
     deadline: Option<Deadline>,
-    request_id: Option<&str>,
+    log: &mut Option<PendingQueryLog>,
 ) -> Result<CollectedResultSet> {
     let (scopes, physical, _diagnostics) = assemble_write_plan(write, parsed, src, params)?;
     let local = write.local_read();
     let topo = TopologyImpl::store(local);
     let catalog = RefCatalog::new(topo.read());
-    let result = execute_write_logged_controlled_product(
-        src,
+    let start = Instant::now();
+    let result = execute_write_product(
         &physical,
         &scopes,
         topo.read(),
@@ -1624,11 +1625,12 @@ pub fn drive_write_batch_member(
         db.storage().database_id(),
         db.governor(),
         default_caps_for(&physical),
-        QueryLogCtx::with_request_id(request_id),
         cancel,
         deadline,
-    )?;
-    Ok(result)
+    );
+    let outcome = result.as_ref().map(|rs| rs.rows.len() as u64);
+    *log = Some(PendingQueryLog::new(physical, start.elapsed(), outcome));
+    Ok(result?)
 }
 
 /// Drive one **auto-commit write** statement. The `WriteTxn` is opened **first**, so binding and

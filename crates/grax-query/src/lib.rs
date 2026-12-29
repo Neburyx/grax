@@ -116,7 +116,9 @@ pub use prepare::{
     prepare_write_statement_with_values, PrepareError, PreparedStatement,
 };
 pub use profile::{ProfileOutcome, ProfiledNode, ProfiledPlanDocument};
-pub use querylog::{log_query_panic, set_slow_query_threshold, QueryLogCtx, QueryLogOpts};
+pub use querylog::{
+    log_query_panic, set_slow_query_threshold, PendingQueryLog, QueryLogCtx, QueryLogOpts,
+};
 pub use redact::{normalize, plan_hash};
 pub use span::Span;
 pub use statement::{

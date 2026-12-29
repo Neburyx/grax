@@ -248,6 +248,15 @@ fn stuck() {
         let answered = h2::request(grpc, "/grax.v1.Grax/Run", &request.encode_to_vec());
         assert!(!answered.is_empty(), "{statement}");
     }
+    // Writes sent together, so that some share a commit.
+    thread::scope(|scope| {
+        for call in 10..26 {
+            scope.spawn(move || {
+                let answer = query::http(web, call, "CREATE (:Item)", "write");
+                assert!(!answer.contains("\"code\":"), "{answer}");
+            });
+        }
+    });
     let metrics = metrics(web);
     let dropped = metrics
         .lines()

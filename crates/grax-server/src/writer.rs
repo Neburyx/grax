@@ -62,7 +62,7 @@ use grax_core::{
 use grax_query::{
     dispatch_parsed_statement_controlled, execute_dispatched_statement, log_query_panic,
     parse_statement, result_set_into_write_outcome, DispatchError, ExecError, ParseError,
-    ParsedStatement, QueryLogCtx, StatementClass,
+    ParsedStatement, PendingQueryLog, QueryLogCtx, StatementClass,
 };
 use grax_storage::{watch_commits, CommitMark, StorageError, WriteTxn};
 use grax_wire::WireTerminalReason;
@@ -2612,6 +2612,8 @@ fn run_owner<'db>(
                         let arbitration = owner.claim.0.arbitration.clone();
                         let commit_query = owner.registration.query_registration();
                         let slot = &commit_entry_slot;
+                        // This run makes its own event, in place of one from a rolled-back group.
+                        owner.query_log = None;
                         drive_write_autocommit_with_fallible_entry(
                             db,
                             write,
@@ -2675,6 +2677,7 @@ fn run_owner<'db>(
                     Ok(Err(e)) => Err(e),
                     Err(_payload) => {
                         let panic_location = crate::panic_hook::take_stashed_location();
+                        owner.query_log = None;
                         log_query_panic(
                             &owner.src,
                             &owner.params,
@@ -2877,6 +2880,7 @@ fn run_owner<'db>(
         publication.terminal,
         publication.delivery,
     );
+    owner.log_query_run();
     drop(owner); // registration is its last production field
     #[cfg(test)]
     hook.on_complete();
@@ -3004,6 +3008,9 @@ fn process_batch(
 /// in order, each through [`run_owner`] with its own transaction and limits ([`run_again`]). A
 /// commit that failed or may have happened is never repeated.
 ///
+/// A member's query event is kept while the group runs and made after its members are answered,
+/// with the time of a commit it shared, so that no text is made while the transaction is held.
+///
 /// **Phase 1** (this function's own loop, below): run each member's statement, in arrival order,
 /// against ONE shared, uncommitted `grax_storage::WriteTxn`, classifying each outcome via
 /// [`grax_storage::WriteTxn::mutation_progress`] deltas together with
@@ -3116,6 +3123,8 @@ fn process_group(
     // a refusal can rest on an earlier member's uncommitted write.
     let mut refused: Vec<Option<ServerWriteError>> = (0..owners.len()).map(|_| None).collect();
     let mut poisoned = false;
+    // A member that panicked, whose event waits until the transaction is gone.
+    let mut panicked = None;
     let started = Instant::now();
     #[cfg(not(test))]
     let (time_budget, fixed_margin) = (GROUP_TIME_BUDGET, None::<Duration>);
@@ -3189,6 +3198,7 @@ fn process_group(
 
         let before = write.mutation_progress();
         let owner_ref = &owners[i];
+        let mut ran = None;
         let caught: std::thread::Result<ResolvedWriteResult> =
             catch_unwind(AssertUnwindSafe(|| {
                 let _panic_guard = crate::panic_hook::ExecutionUnitPanicGuard::new();
@@ -3204,7 +3214,7 @@ fn process_group(
                     &owner_ref.params,
                     Some(&owner_ref.cancel),
                     owner_ref.deadline,
-                    owner_ref.request_id.as_deref(),
+                    &mut ran,
                 )
                 .map_err(map_drive_error)?;
                 let names =
@@ -3213,6 +3223,7 @@ fn process_group(
             }));
         match caught {
             Ok(Ok((collected, names))) => {
+                owners[i].query_log = ran;
                 survivors.push(i);
                 staged[i] = Some(ResolvedStatementOutcome {
                     outcome: result_set_into_write_outcome(collected),
@@ -3224,6 +3235,7 @@ fn process_group(
                 }
             }
             Ok(Err(server_err)) => {
+                owners[i].query_log = ran;
                 let after = write.mutation_progress();
                 // A zero mutation-progress delta is NOT sufficient
                 // proof of "safe to isolate" -- `charge`'s `WriteTooLarge` path poisons the shared
@@ -3241,13 +3253,7 @@ fn process_group(
                 }
             }
             Err(_payload) => {
-                let panic_location = crate::panic_hook::take_stashed_location();
-                log_query_panic(
-                    &owners[i].src,
-                    &owners[i].params,
-                    QueryLogCtx::with_request_id(owners[i].request_id.as_deref()),
-                    panic_location.as_deref(),
-                );
+                panicked = Some((i, crate::panic_hook::take_stashed_location()));
                 finish_batch_member_edge5(
                     &mut owners[i],
                     #[cfg(test)]
@@ -3263,6 +3269,14 @@ fn process_group(
 
     if poisoned {
         write.rollback();
+        if let Some((i, location)) = panicked {
+            log_query_panic(
+                &owners[i].src,
+                &owners[i].params,
+                QueryLogCtx::with_request_id(owners[i].request_id.as_deref()),
+                location.as_deref(),
+            );
+        }
         // The staged results and their reservations go before anyone runs again.
         drop(staged);
         run_again(
@@ -3347,6 +3361,7 @@ fn process_group(
             .map(|&idx| owners[idx].commit_mark.clone())
             .collect(),
     );
+    let commit_started = Instant::now();
     let commit_seq_result = catch_unwind(AssertUnwindSafe(|| {
         // Same reasoning as the `begin_write()` catch above --
         // install before the storage call this closure catches, mirroring the solo path.
@@ -3415,6 +3430,7 @@ fn process_group(
         })
     }));
 
+    let commit_time = commit_started.elapsed();
     drop(watching);
 
     // Unless the commit-entry callback refused the group, the refusals stand: the group committed,
@@ -3422,6 +3438,11 @@ fn process_group(
     let refused_by_callback =
         matches!(commit_seq_result, Ok(Err(_))) && entry_slots.iter().all(|s| s.borrow().is_none());
     if !refused_by_callback {
+        for &idx in &survivors {
+            if let Some(log) = &mut owners[idx].query_log {
+                log.add_time(commit_time);
+            }
+        }
         answer_refused(
             &mut owners,
             &mut refused,
@@ -3469,6 +3490,7 @@ fn process_group(
                 // fails immediately and clearly too: the channel's `rx` drops with this thread's
                 // stack, so `tx.try_send` reports `Disconnected`, mapped the same way. No caller
                 // hangs and no caller receives a wrong answer.
+                owners.iter_mut().for_each(WriterUnwindOwner::log_query_run);
                 crate::panic_hook::report_rethrown_panic();
                 std::panic::resume_unwind(payload);
             }
@@ -3484,6 +3506,8 @@ fn process_group(
             // engine's commit had begun and `Panicked` before that.
             let panic_location = crate::panic_hook::take_stashed_location();
             for (slot, &idx) in entry_slots.iter().zip(survivors.iter()) {
+                // The panic is this statement's one event.
+                owners[idx].query_log = None;
                 log_query_panic(
                     &owners[idx].src,
                     &owners[idx].params,
@@ -3690,6 +3714,12 @@ fn finish_batch_tail(
             publication.delivery,
         );
     }
+    // Every member has its answer before the first event's text is made.
+    #[cfg(test)]
+    if let Some(latch) = &hook.before_query_logs {
+        latch.enter();
+    }
+    owners.iter_mut().for_each(WriterUnwindOwner::log_query_run);
     drop(owners);
     #[cfg(test)]
     for _ in 0..count {
@@ -3806,6 +3836,9 @@ struct WriterUnwindOwner<'db> {
     deadline: Option<Deadline>,
     request_id: Option<Arc<str>>,
 
+    /// The query event of a run in a shared transaction, made after the answer.
+    query_log: Option<PendingQueryLog>,
+
     /// Taken at the seal.
     unpublished: Option<Unpublished>,
     commit_mark: CommitMark,
@@ -3814,6 +3847,16 @@ struct WriterUnwindOwner<'db> {
     #[allow(dead_code)]
     // Carried purely for RAII Drop (removes lifecycle entry); never explicitly read.
     registration: WriteRegistration,
+}
+
+impl WriterUnwindOwner<'_> {
+    /// Make the query event this write still owes, if any.
+    fn log_query_run(&mut self) {
+        if let Some(log) = self.query_log.take() {
+            let ctx = QueryLogCtx::with_request_id(self.request_id.as_deref());
+            log.log(&self.src, &self.params, ctx);
+        }
+    }
 }
 
 impl WriterUnwindOwner<'static> {
@@ -3851,6 +3894,7 @@ impl WriterUnwindOwner<'static> {
             cancel,
             deadline,
             request_id,
+            query_log: None,
             unpublished: Some(unpublished),
             commit_mark,
             registration,
@@ -3907,6 +3951,7 @@ impl<'db> WriterUnwindOwner<'db> {
             cancel,
             deadline,
             request_id,
+            query_log: None,
             unpublished: Some(unpublished),
             commit_mark,
             registration,
@@ -4103,6 +4148,8 @@ pub(crate) struct WriterHook {
     pub(crate) group_deadline_margin: Option<Duration>,
     /// Groups rolled back whose members ran again.
     pub(crate) groups_run_again: Arc<AtomicUsize>,
+    /// If set, a group blocks once its members are answered, before their query events are made.
+    pub(crate) before_query_logs: Option<Arc<Latch>>,
     /// If set, `process_batch`'s Phase 1 loop parks here after EVERY member's own turn (success or
     /// an ordinary zero-delta failure; never after a poisoning break, which halts the loop
     /// immediately) -- BEFORE the next member's own admission check/drive begins. Every member
@@ -4159,6 +4206,7 @@ impl Default for WriterHook {
             group_time_budget: None,
             group_deadline_margin: None,
             groups_run_again: Arc::new(AtomicUsize::new(0)),
+            before_query_logs: None,
             between_phase1_members_latch: None,
             all_member_handles: None,
         }
@@ -5492,7 +5540,7 @@ mod write_record_tests {
         ShutdownActions, ShutdownCoordinator, ShutdownReport, ShutdownStatus, WorkClass,
     };
     use crate::querylog_capture::{
-        begin_session, CaptureSession, TARGET_KEY, TARGET_WRITE_OUTCOME,
+        begin_session, CaptureSession, TARGET_KEY, TARGET_QUERYLOG, TARGET_WRITE_OUTCOME,
     };
     use crate::service::{QueryMode, QueryOutcome};
     use crate::ExecutionService;
@@ -5838,6 +5886,226 @@ mod write_record_tests {
             plan.configure_panic_at_durability_stage("ahead of the commit");
             plan.arm_panic_at_durability_stage();
         }
+    }
+
+    // ---- the query events of a group ------------------------------------------------------------
+
+    /// The query events of one request, as `status error_kind`.
+    fn query_events(capture: &CaptureSession, id: &str) -> Vec<String> {
+        capture
+            .events()
+            .iter()
+            .filter(|event| event[TARGET_KEY] == TARGET_QUERYLOG && event["request_id"] == id)
+            .map(|event| {
+                let kind = event.get("error_kind").map_or("-", String::as_str);
+                format!("{} {kind}", event["status"])
+            })
+            .collect()
+    }
+
+    /// A service whose first write, `s`, is held, so that those queued behind it share a commit.
+    fn held_group(
+        db: Database,
+        mut hook: WriterHook,
+    ) -> (Arc<ExecutionService>, Hold, Write, Receiver<()>) {
+        let first = Hold::new();
+        let (completed, done) = mpsc::channel();
+        hook.entry_latch = first.share();
+        hook.completed = Some(completed);
+        let service =
+            ExecutionService::start_hosted_with_writer_hook(db, config(4, 4), hook).expect("start");
+        let s = write(&service, "s");
+        first.wait();
+        (service, first, s, done)
+    }
+
+    /// Wait until the writer is done with `writes` of them, their events made.
+    fn done_with(done: &Receiver<()>, writes: usize) {
+        for _ in 0..writes {
+            done.recv_timeout(BOUND).expect("a write is done with");
+        }
+    }
+
+    #[test]
+    fn a_grouped_write_is_answered_before_its_query_event_and_the_event_holds_the_commit() {
+        bounded(|| {
+            let capture = begin_session();
+            let (_scratch, db, plan) = Scratch::create("event-after-answer");
+            let storage = db.clone();
+            let (before_commit, before_events) = (Hold::new(), Hold::new());
+            let hook = WriterHook {
+                pre_phase2_latch: before_commit.share(),
+                before_query_logs: before_events.share(),
+                ..WriterHook::default()
+            };
+            let (service, first, s, done) = held_group(db, hook);
+            let (_first, _commit, _events) = (
+                first.opener(),
+                before_commit.opener(),
+                before_events.opener(),
+            );
+            let (a, b) = (write(&service, "a"), write(&service, "b"));
+            first.open();
+            assert_eq!(finish(s), Ok(()));
+            before_commit.wait();
+            plan.arm_blocked_commit();
+            let _release = ReleaseCommit(plan.clone());
+            before_commit.open();
+            plan.wait_until_blocked_commit_arrived();
+            let held = Duration::from_millis(100);
+            std::thread::sleep(held);
+            plan.release_blocked_commit();
+
+            before_events.wait();
+            assert_eq!(finish(a), Ok(()));
+            assert_eq!(finish(b), Ok(()));
+            assert_eq!(query_events(&capture, "a"), [""; 0]);
+            assert_eq!(outcome_events(&capture, "a").len(), 1);
+            drop(storage.storage().begin_write().expect("the lane is free"));
+            before_events.open();
+            done_with(&done, 3);
+
+            for id in ["a", "b"] {
+                assert_eq!(query_events(&capture, id), ["ok -"]);
+            }
+            let events = capture.events();
+            for event in events
+                .iter()
+                .filter(|event| event[TARGET_KEY] == TARGET_QUERYLOG && event["request_id"] != "s")
+            {
+                let took: u128 = event["duration_us"].parse().expect("a number");
+                assert!(took >= held.as_micros(), "{event:?}");
+            }
+        });
+    }
+
+    /// A shared commit that fails, or that may have happened: one event for each statement, with
+    /// the statement's own status.
+    #[test]
+    fn a_group_whose_commit_fails_makes_one_event_for_each_statement() {
+        bounded(|| {
+            for applied in [false, true] {
+                let capture = begin_session();
+                let (_scratch, db, plan) = Scratch::create("events-failed-commit");
+                let before_commit = Hold::new();
+                let hook = WriterHook {
+                    pre_phase2_latch: before_commit.share(),
+                    ..WriterHook::default()
+                };
+                let (service, first, s, done) = held_group(db, hook);
+                let (_first, _commit) = (first.opener(), before_commit.opener());
+                let a = write(&service, "a");
+                let caller = Arc::clone(&service);
+                let mut refused: Write = Box::pin(async move {
+                    let mut lane = None;
+                    let statement = "CREATE (c:L) WITH c MATCH (c:L) RETURN c LIMIT $missing";
+                    caller
+                        .execute_query(
+                            QueryMode::Write,
+                            statement.to_owned(),
+                            HashMap::new(),
+                            Some("refused"),
+                            &mut lane,
+                        )
+                        .await
+                        .map(drop)
+                        .map_err(|error| error.code())
+                });
+                assert!(poll_once(&mut refused).is_pending());
+                first.open();
+                assert_eq!(finish(s), Ok(()));
+                before_commit.wait();
+                if applied {
+                    plan.arm_after_commit_failure();
+                } else {
+                    plan.arm_next_commit_failure_with_status(
+                        grax_storage::FaultStatusKind::Io,
+                        "IO error: injected".to_owned(),
+                    );
+                }
+                before_commit.open();
+                assert!(finish(a).is_err());
+                assert_eq!(finish(refused), Err(ErrorCode::UnknownParameter));
+                done_with(&done, 3);
+                assert_eq!(query_events(&capture, "a"), ["ok -"]);
+                assert_eq!(
+                    query_events(&capture, "refused"),
+                    ["error unknown_parameter"]
+                );
+            }
+        });
+    }
+
+    /// A client that goes while its group waits to commit: the commit is refused and the other
+    /// member runs again. Each statement has one event.
+    #[test]
+    fn a_group_that_runs_again_makes_one_event_for_each_statement() {
+        bounded(|| {
+            let capture = begin_session();
+            let (_scratch, db, _plan) = Scratch::create("events-run-again");
+            let before_commit = Hold::new();
+            let hook = WriterHook {
+                pre_phase2_latch: before_commit.share(),
+                ..WriterHook::default()
+            };
+            let run_again = Arc::clone(&hook.groups_run_again);
+            let (service, first, s, done) = held_group(db, hook);
+            let (_first, _commit) = (first.opener(), before_commit.opener());
+            let (a, b) = (write(&service, "a"), write(&service, "b"));
+            first.open();
+            assert_eq!(finish(s), Ok(()));
+            before_commit.wait();
+            drop(b);
+            before_commit.open();
+            assert_eq!(finish(a), Ok(()));
+            done_with(&done, 3);
+            assert_eq!(run_again.load(Ordering::SeqCst), 1);
+            for id in ["a", "b"] {
+                assert_eq!(query_events(&capture, id), ["ok -"], "{id}");
+            }
+        });
+    }
+
+    /// A member that panics rolls the group back; a panic at the commit ends it. Either way each
+    /// statement has one event.
+    #[test]
+    fn a_group_that_panics_makes_one_event_for_each_statement() {
+        const PANICKED: &str = "error producer_panicked";
+        bounded(|| {
+            for at_commit in [false, true] {
+                let capture = begin_session();
+                let (_scratch, db, plan) = Scratch::create("events-panic");
+                let between = Hold::new();
+                let hook = WriterHook {
+                    between_phase1_members_latch: between.share(),
+                    ..WriterHook::default()
+                };
+                let panic_at_drive = Arc::clone(&hook.panic_at_drive);
+                let (service, first, s, done) = held_group(db, hook);
+                let (_first, _between) = (first.opener(), between.opener());
+                let (a, b) = (write(&service, "a"), write(&service, "b"));
+                first.open();
+                assert_eq!(finish(s), Ok(()));
+                between.wait();
+                if at_commit {
+                    panic_at_commit(&plan, false);
+                } else {
+                    panic_at_drive.store(true, Ordering::SeqCst);
+                }
+                between.open();
+                let expected = if at_commit {
+                    assert!(finish(a).is_err());
+                    [PANICKED, PANICKED]
+                } else {
+                    assert_eq!(finish(a), Ok(()));
+                    ["ok -", PANICKED]
+                };
+                assert!(finish(b).is_err());
+                done_with(&done, 3);
+                assert_eq!(query_events(&capture, "a"), [expected[0]]);
+                assert_eq!(query_events(&capture, "b"), [expected[1]]);
+            }
+        });
     }
 
     #[test]

@@ -356,7 +356,7 @@ These are planned as if `id` were any other function:
 An index seek for an equality, or for a list of at most 16 values, that is known to return at most 16 rows
 keeps its start. Writing `id(n) + 0 = 7` gives the plan without the lookup. `EXPLAIN` of a statement sent
 without its parameter values is planned without them, and may show the lookup where a run with the values
-starts from an index.
+starts from an index. A statement that writes is planned without them when it runs.
 
 The lookup can visit rows in another order. Without a total `ORDER BY` this can change which rows `LIMIT` and
 `SKIP` keep, the order within `collect`, the last digits of a floating-point `sum` or `avg`, whether `1` or

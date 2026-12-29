@@ -276,7 +276,8 @@ path         := node_pattern ( rel_pattern node_pattern )*
 - One variable-length relationship covers at most 64 relationships. A written maximum or minimum above 64 is
   refused with a resource limit error. With no written maximum, the match fails with the same error if the
   search reaches 64 relationships and an unused relationship continues from there, even if no longer path
-  would match the rest of the pattern. [Grax decision]
+  would match the rest of the pattern. Where the pattern is walked from is the planner's choice, so whether
+  such a match meets the cap can depend on it; a written maximum avoids that. [Grax decision]
 - Variable length: `*` (no written bounds), `*N` (exactly N: minimum and maximum both N), `*N..M`, `*N..`, `*..M`.
   The bounds written are recorded as written; the absence of a bound is "not written", not a default.
   [oC; the range grammar is openCypher's `RangeLiteral`]
@@ -334,6 +335,36 @@ equality in `WHERE`) needs an online index on that label and property. Without o
 refused when it is run (`UNSUPPORTED_STATEMENT`). The library and the REPL name the label and property
 of the missing index in the error; over HTTP and gRPC the answer is the fixed text of the code. Create
 the index first and wait until it is `online`.
+
+Without `ORDER BY` the order of rows is not fixed. It may differ between two plans of one statement.
+
+#### Lookup by id
+
+A `WHERE` condition of a `MATCH` that names a node by its id lets the statement start at that node in place
+of reading every node: `id(n) = 7`, `$id = id(n)`, `id(n) IN $ids` or `id(n) IN [1, 2, $x]`, alone or joined to
+other conditions with `AND`. Labels, inline properties and other conditions are checked as usual. A value that
+is no node's id, `NULL` or a string for example, gives no row; a whole float finds its integer's node. In the
+plan the step is `NodeByIdSeek`. [Grax decision]
+
+These are planned as if `id` were any other function:
+
+- `OR`, `NOT`, `<>` and ranges over ids, a computed side such as `3 + 4` or `-1`, and `id` inside another call;
+- a value taken from a variable, as in `id(n) = row.id` or `id(a) = id(b)`;
+- a `WHERE` after `WITH`, a `MATCH` that uses a node carried by `WITH`, and one fed by `UNWIND`;
+- a pattern with two or more variable-length relationships, or with one whose inline property names a variable.
+
+An index seek for an equality, or for a list of at most 16 values, that is known to return at most 16 rows
+keeps its start. Writing `id(n) + 0 = 7` gives the plan without the lookup. `EXPLAIN` of a statement sent
+without its parameter values is planned without them, and may show the lookup where a run with the values
+starts from an index.
+
+The lookup can visit rows in another order. Without a total `ORDER BY` this can change which rows `LIMIT` and
+`SKIP` keep, the order within `collect`, the last digits of a floating-point `sum` or `avg`, whether `1` or
+`1.0` stands for a group, which of two writes to a property is last, and which new node gets which id. Where a
+write's success depends on that order, its error may change too; a statement that fails on several rows may
+report another of them. Running out of time or memory can happen under one plan and not the other. A damaged
+node record can fail a lookup that reads it where a scan did not. The lookup can also read more, when the
+named node has very many relationships.
 
 ### 5.3 UNWIND
 

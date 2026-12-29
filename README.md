@@ -143,7 +143,7 @@ Defined in [`spec/query-language.md`](spec/query-language.md). Supported, per th
 
 | Area | Supported |
 |---|---|
-| Reading | `MATCH` with `WHERE` (5.2). The parser accepts comma-separated patterns. The binder requires connected patterns and rejects general disjoint ones. It admits specific correlated and uncorrelated cases, for example two independently matched nodes that a following `CREATE` connects with a relationship |
+| Reading | `MATCH` with `WHERE` (5.2); a node named by `id()` is looked up directly. The parser accepts comma-separated patterns. The binder requires connected patterns and rejects general disjoint ones. It admits specific correlated and uncorrelated cases, for example two independently matched nodes that a following `CREATE` connects with a relationship |
 | Generators | `UNWIND [1, 2, 3] AS x`, `UNWIND $list AS x`, or any list expression without an aggregate; only as the first clause or directly after `WITH` (5.3) |
 | Projection | `WITH` and `RETURN` with `DISTINCT`, `AS`, `ORDER BY`, `SKIP`, `LIMIT` (5.4) |
 | Writing | `CREATE`, `SET` (property, labels, `=` and `+=` maps), `REMOVE`, `DELETE`, `DETACH DELETE` (5.5) |

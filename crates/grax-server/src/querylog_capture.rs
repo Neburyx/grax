@@ -168,6 +168,11 @@ impl CaptureSession {
         }
     }
 
+    /// Make the subscriber panic on the next query event of this session.
+    pub(crate) fn panic_on_next_query_event(&self) {
+        PANIC_IN_SESSION.store(self.session_id, Ordering::SeqCst);
+    }
+
     /// A snapshot of every event attributed to this session so far.
     pub(crate) fn events(&self) -> Vec<CapturedEvent> {
         self.token().events()
@@ -200,6 +205,9 @@ pub(crate) fn begin_session() -> CaptureSession {
     }
 }
 
+/// The session whose next query event panics in the subscriber; 0 is none.
+static PANIC_IN_SESSION: AtomicU64 = AtomicU64::new(0);
+
 struct CapturingSubscriber;
 
 struct RecordVisitor<'a>(&'a mut CapturedEvent);
@@ -227,6 +235,16 @@ impl Subscriber for CapturingSubscriber {
         let target = event.metadata().target();
         if !CAPTURED_TARGETS.contains(&target) && !target.starts_with(BOOTSTRAP_TARGET_PREFIX) {
             return;
+        }
+        let mine = CURRENT_SESSION.with(|c| *c.borrow()).unwrap_or(0);
+        let armed = target == TARGET_QUERYLOG && mine != 0;
+        let order = Ordering::SeqCst;
+        if armed
+            && PANIC_IN_SESSION
+                .compare_exchange(mine, 0, order, order)
+                .is_ok()
+        {
+            panic!("grax-server test: the subscriber panics on a query event");
         }
         let mut fields = CapturedEvent::new();
         event.record(&mut RecordVisitor(&mut fields));

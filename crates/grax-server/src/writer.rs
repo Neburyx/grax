@@ -2469,6 +2469,11 @@ fn drain_coalescible_batch(
 const GROUP_TIME_BUDGET: Duration = Duration::from_millis(50);
 /// The longest margin [`group_deadline_margin`] asks for.
 const GROUP_DEADLINE_MARGIN: Duration = GROUP_TIME_BUDGET;
+/// The longest statement whose prepared plan is kept until its group has ended. A kept plan is not
+/// charged to the memory budget: a group holds at most `max_write_batch_size` of them, each of a
+/// statement this long or shorter. A longer statement's query event is made as soon as it has run, while the
+/// shared transaction is held, and its duration holds no commit.
+const KEPT_PLAN_STATEMENT_BYTES: usize = 64 * 1024;
 /// A group also commits once it has used this fraction (`1/n`) of either write limit.
 const GROUP_LIMIT_DIVISOR: u64 = 4;
 
@@ -3221,9 +3226,14 @@ fn process_group(
                     OwnedEntityNames::for_rows(&result.rows, &write.catalog(), db.governor());
                 Ok((result, names))
             }));
+        if caught.is_ok() {
+            owners[i].query_log = ran;
+            if owners[i].src.len() > KEPT_PLAN_STATEMENT_BYTES {
+                owners[i].log_query_run();
+            }
+        }
         match caught {
             Ok(Ok((collected, names))) => {
-                owners[i].query_log = ran;
                 survivors.push(i);
                 staged[i] = Some(ResolvedStatementOutcome {
                     outcome: result_set_into_write_outcome(collected),
@@ -3235,7 +3245,6 @@ fn process_group(
                 }
             }
             Ok(Err(server_err)) => {
-                owners[i].query_log = ran;
                 let after = write.mutation_progress();
                 // A zero mutation-progress delta is NOT sufficient
                 // proof of "safe to isolate" -- `charge`'s `WriteTooLarge` path poisons the shared
@@ -3270,12 +3279,15 @@ fn process_group(
     if poisoned {
         write.rollback();
         if let Some((i, location)) = panicked {
-            log_query_panic(
-                &owners[i].src,
-                &owners[i].params,
-                QueryLogCtx::with_request_id(owners[i].request_id.as_deref()),
-                location.as_deref(),
-            );
+            let owner = &owners[i];
+            contain_query_event(|| {
+                log_query_panic(
+                    &owner.src,
+                    &owner.params,
+                    QueryLogCtx::with_request_id(owner.request_id.as_deref()),
+                    location.as_deref(),
+                )
+            });
         }
         // The staged results and their reservations go before anyone runs again.
         drop(staged);
@@ -3490,8 +3502,9 @@ fn process_group(
                 // fails immediately and clearly too: the channel's `rx` drops with this thread's
                 // stack, so `tx.try_send` reports `Disconnected`, mapped the same way. No caller
                 // hangs and no caller receives a wrong answer.
-                owners.iter_mut().for_each(WriterUnwindOwner::log_query_run);
+                // Reported first: it takes the location that a lost event would overwrite.
                 crate::panic_hook::report_rethrown_panic();
+                owners.iter_mut().for_each(WriterUnwindOwner::log_query_run);
                 std::panic::resume_unwind(payload);
             }
             // The two LEGAL states, both already correct: (a) every slot empty -- the panic
@@ -3849,12 +3862,23 @@ struct WriterUnwindOwner<'db> {
     registration: WriteRegistration,
 }
 
+/// Make a deferred query event. A panic loses that event alone and is not counted, as in execution.
+fn contain_query_event(event: impl FnOnce()) {
+    let made = catch_unwind(AssertUnwindSafe(|| {
+        let _panic_guard = crate::panic_hook::ExecutionUnitPanicGuard::new();
+        event();
+    }));
+    if made.is_err() {
+        drop(crate::panic_hook::take_stashed_location());
+    }
+}
+
 impl WriterUnwindOwner<'_> {
     /// Make the query event this write still owes, if any.
     fn log_query_run(&mut self) {
         if let Some(log) = self.query_log.take() {
             let ctx = QueryLogCtx::with_request_id(self.request_id.as_deref());
-            log.log(&self.src, &self.params, ctx);
+            contain_query_event(|| log.log(&self.src, &self.params, ctx));
         }
     }
 }
@@ -5642,13 +5666,17 @@ mod write_record_tests {
     }
 
     fn unpolled_write(service: &Arc<ExecutionService>, id: &'static str) -> Write {
+        unpolled(service, id, "CREATE (:L)".to_owned())
+    }
+
+    fn unpolled(service: &Arc<ExecutionService>, id: &'static str, statement: String) -> Write {
         let service = Arc::clone(service);
         Box::pin(async move {
             let mut lane = None;
             service
                 .execute_query(
                     QueryMode::Write,
-                    "CREATE (:L)".to_owned(),
+                    statement,
                     HashMap::new(),
                     Some(id),
                     &mut lane,
@@ -6105,6 +6133,79 @@ mod write_record_tests {
                 assert_eq!(query_events(&capture, "a"), [expected[0]]);
                 assert_eq!(query_events(&capture, "b"), [expected[1]]);
             }
+        });
+    }
+
+    /// The group's other events are made, its members run again, and the next write is answered.
+    #[test]
+    fn a_panic_while_an_event_is_made_loses_that_event_alone() {
+        bounded(|| {
+            for rolled_back in [false, true] {
+                let capture = begin_session();
+                let (_scratch, db, _plan) = Scratch::create("events-lost");
+                let between = Hold::new();
+                let hook = WriterHook {
+                    between_phase1_members_latch: between.share(),
+                    ..WriterHook::default()
+                };
+                let panic_at_drive = Arc::clone(&hook.panic_at_drive);
+                let (service, first, s, done) = held_group(db, hook);
+                let (_first, _between) = (first.opener(), between.opener());
+                let (a, b) = (write(&service, "a"), write(&service, "b"));
+                first.open();
+                assert_eq!(finish(s), Ok(()));
+                between.wait();
+                panic_at_drive.store(rolled_back, Ordering::SeqCst);
+                // `a`'s event, or after a rollback `b`'s panic event.
+                capture.panic_on_next_query_event();
+                let reported = crate::panic_hook::reported_panics();
+                between.open();
+                assert_eq!(finish(a), Ok(()));
+                assert_eq!(finish(b).is_err(), rolled_back);
+                assert_eq!(finish(write(&service, "c")), Ok(()));
+                done_with(&done, 4);
+                assert_eq!(crate::panic_hook::reported_panics(), reported);
+                let (lost, made) = if rolled_back { ("b", "a") } else { ("a", "b") };
+                assert_eq!(query_events(&capture, lost), [""; 0]);
+                assert_eq!(query_events(&capture, made), ["ok -"]);
+                assert_eq!(query_events(&capture, "c"), ["ok -"]);
+            }
+        });
+    }
+
+    /// Only a statement up to the bound waits for its group to end to have its event.
+    #[test]
+    fn a_long_statement_has_its_event_before_its_group_ends() {
+        bounded(|| {
+            let capture = begin_session();
+            let (_scratch, db, _plan) = Scratch::create("events-long");
+            let before_commit = Hold::new();
+            let hook = WriterHook {
+                pre_phase2_latch: before_commit.share(),
+                ..WriterHook::default()
+            };
+            let (service, first, s, done) = held_group(db, hook);
+            let (_first, _commit) = (first.opener(), before_commit.opener());
+            let sized = |id: &'static str, bytes: usize| {
+                let around = "CREATE (:L {p: ''})".len();
+                let statement = format!("CREATE (:L {{p: '{}'}})", "x".repeat(bytes - around));
+                let mut write = unpolled(&service, id, statement);
+                assert!(poll_once(&mut write).is_pending());
+                write
+            };
+            let kept = sized("kept", super::KEPT_PLAN_STATEMENT_BYTES);
+            let long = sized("long", super::KEPT_PLAN_STATEMENT_BYTES + 1);
+            first.open();
+            assert_eq!(finish(s), Ok(()));
+            before_commit.wait();
+            assert_eq!(query_events(&capture, "kept"), [""; 0]);
+            assert_eq!(query_events(&capture, "long"), ["ok -"]);
+            before_commit.open();
+            assert_eq!(finish(kept), Ok(()));
+            assert_eq!(finish(long), Ok(()));
+            done_with(&done, 3);
+            assert_eq!(query_events(&capture, "kept"), ["ok -"]);
+            assert_eq!(query_events(&capture, "long"), ["ok -"]);
         });
     }
 

@@ -7,6 +7,7 @@ const USAGE: &str =
      coverage-produce|coverage-diff --input <export> --base <rev> --min-lines <0-100>|\
      perf-gate --baseline p5 --contract <path> --hard-floors <HF-1,...> --on-miss require-adr-amendment|\
      perf-gate --r10 --before <dir> --after <dir>|\
+    release check-version <tag>|\
      test-counts update <gate log>>";
 
 fn exit_code(passed: bool) -> i32 {
@@ -51,6 +52,7 @@ fn main() {
         [stage] if stage == "feature-policy" => exit_code(xtask::feature_policy::run()),
         [stage] if stage == "wire-contract" => exit_code(xtask::wire_contract::run()),
         [stage] if stage == "production-binary" => exit_code(xtask::production_binary::run()),
+        [stage, rest @ ..] if stage == "release" => xtask::release::run(rest),
         [stage, rest @ ..] if stage == "coverage" => xtask::coverage::command::run(rest),
         [stage, rest @ ..] if stage == "coverage-diff" => xtask::coverage_diff::command::run(rest),
         [stage, rest @ ..] if stage == "coverage-qualify" => {

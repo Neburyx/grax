@@ -25,7 +25,7 @@ use rustyline::history::History as _;
 
 const PROMPT: &str = "grax> ";
 const USAGE: &str =
-    "Usage: grax open <path> [-c <statement>]\n       grax connect <url> [-c <statement>]\n       grax import <new-db> --nodes=<files> [options]\n";
+    "Usage: grax open <path> [-c <statement>]\n       grax connect <url> [-c <statement>]\n       grax import <new-db> --nodes=<files> [options]\n       grax --version\n";
 
 /// The one production [`OutputSink`]: the sole place in this crate's production code permitted to
 /// name `std::io::stdout()`, `eprintln!`, or `eprint!`. `application`'s own inline structural
@@ -148,10 +148,21 @@ fn run() -> ExitCode {
     // gets no new behavior from the structured-observation tap existing at all.
     let tap = grax_cli::ObservationTap::new(grax_cli::DiscardObservation);
 
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.next_if(|first| first == "--version").is_some() {
+        if args.next().is_some() {
+            out.write_err_raw(USAGE);
+            return ExitCode::FAILURE;
+        }
+        let line = grax_core::version_line("grax", option_env!("GRAX_BUILD_COMMIT"));
+        return match out.write_line_out(&line) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     // The engine keeps every table file of a database open.
     grax_storage::raise_open_file_limit();
 
-    let mut args = std::env::args_os().skip(1).peekable();
     if args.next_if(|first| first == "import").is_some() {
         let queue = stderr_writer();
         // Set once a press has been taken as the one that ends the process.

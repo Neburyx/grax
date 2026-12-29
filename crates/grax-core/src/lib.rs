@@ -20,6 +20,7 @@ pub mod resource;
 pub mod resultcell;
 pub mod serving;
 pub mod value;
+mod version;
 
 pub use cancel::{CancelSubscription, CancelWaker, CancellationToken, Deadline, WaitOutcome};
 pub use capability::{
@@ -40,6 +41,7 @@ pub use resource::{MemoryGovernor, MemoryOwner, Reservation};
 pub use resultcell::{EdgeSnapshot, NodeSnapshot, PathSnapshot, PropMap, ResultCell, RowBatch};
 pub use serving::{ActiveServiceClaim, ActiveServiceGuard};
 pub use value::Value;
+pub use version::version_line;
 
 /// The stack of every thread of Grax's own that parses, binds, plans, runs or drops a statement.
 /// The statement limits in `grax-query` are set so that the deepest accepted statement needs at

@@ -60,7 +60,7 @@ use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::{Code, Request, Response, Status};
 
 use grax_core::{CancellationToken, Deadline, ErrorCode, Reservation};
-use grax_wire::proto;
+use grax_wire::proto::{self, ProtoRequest};
 use grax_wire::{
     convert_outcome, convert_value, EntityNameResolver, WireCancelResponse, WireEffectiveDeadline,
     WireError, WireErrorCode, WireExecutionMode, WireHealthResponse, WirePlanDocument,
@@ -69,6 +69,7 @@ use grax_wire::{
 
 use crate::capabilities::MAX_HEALTH_RESPONSE_ENCODED_BYTES;
 use crate::config::{canonical_timeout_millis, NormalizedQueryDeadline};
+use crate::grpc_body::{self, Refused, Room, GRPC_HEADER_LEN};
 use crate::http::{PARTIAL_PLAN_HEADER, PARTIAL_PLAN_OMITTED};
 use crate::http_server;
 use crate::lifecycle::ShutdownResult;
@@ -79,6 +80,7 @@ use crate::resolver::ResolvedStatementOutcome;
 use crate::service::{ExecutionControl, ResolvedQueryOutcome};
 use crate::stall_guard::{Abandoned, Ending, Guarded, Paced, Progress, StreamedRead};
 use crate::write_limit::{Call, ConnectionHandle, WriteLimitedListener};
+use crate::writer::Parameters;
 use crate::{ExecutionService, QueryMode, ServerQueryError, ServerReadHandle};
 
 /// The metadata key carrying the server-owned correlation id on every adapter-built [`Status`] and
@@ -89,10 +91,6 @@ pub const REQUEST_ID_METADATA_KEY: &str = "x-request-id";
 /// The `x-request-id` header used by the [`GrpcService`] correlation wrapper (D12), the const-form of
 /// [`REQUEST_ID_METADATA_KEY`].
 const REQUEST_ID_HEADER: http::HeaderName = http::HeaderName::from_static(REQUEST_ID_METADATA_KEY);
-
-/// The length of the standard uncompressed unary gRPC message envelope (a 1-byte compression flag + a
-/// 4-byte big-endian message length), read by the [`GrpcService`] request-size preflight (D9).
-const GRPC_HEADER_LEN: usize = 5;
 
 /// The most calls one connection may have open: further ones wait in the client. What a released
 /// response leaves behind is bounded by it, and it is what the HTTP listener's server allows too.
@@ -1483,6 +1481,7 @@ impl Grax for GrpcAdapter {
             .get::<Arc<Progress>>()
             .cloned()
             .unwrap_or_default();
+        let room = Room::take(request.extensions());
         let mut req = request.into_inner();
 
         // Validation order: grpc-timeout grammar → format version → mandatory canonical handle →
@@ -1520,6 +1519,10 @@ impl Grax for GrpcAdapter {
                 emit_access_event(&request_id, "Run", "none", status.code(), Some(code), start);
                 return Err(status);
             }
+        };
+        let params = match room {
+            Some(room) => Parameters::decoded(params, room),
+            None => Parameters::from(params),
         };
 
         // BLOCKING (D7): an ALREADY-EXPIRED deadline is rejected BEFORE any dispatch — NO admission, NO
@@ -1656,6 +1659,7 @@ impl Grax for GrpcAdapter {
         let request_id = self.resolve_request_id(&request);
         let start = Instant::now();
         let deadline = parse_deadline(request.metadata());
+        let _room = Room::take(request.extensions());
         let req = request.into_inner();
         let result = self.cancel_inner(&req, deadline);
         self.finish_unary(result, &request_id, "Cancel", "none", start)
@@ -1890,6 +1894,15 @@ where
 /// Map a gRPC method path (`/grax.v1.Grax/{Method}`) onto a stable RPC name for the access log; an
 /// unrecognized path is `"unknown"` (a codec-level failure on a bad route still logs one sanitized
 /// event).
+fn proto_request(rpc: &str) -> Option<ProtoRequest> {
+    match rpc {
+        "Run" => Some(ProtoRequest::Run),
+        "Cancel" => Some(ProtoRequest::Cancel),
+        "Schema" | "Health" => Some(ProtoRequest::Admin),
+        _ => None,
+    }
+}
+
 fn rpc_name_from_path(path: &str) -> &'static str {
     match path {
         "/grax.v1.Grax/Run" => "Run",
@@ -2127,16 +2140,64 @@ where
                             );
                             return Ok(status.into_http());
                         }
-                        PrefixedBody {
+                        let body = PrefixedBody {
                             prefix,
                             inner: body,
+                        };
+                        match proto_request(rpc) {
+                            // Nothing reads the body of a call to no method.
+                            None => tonic::body::Body::new(body),
+                            Some(request) => {
+                                let free = if rpc == "Cancel" {
+                                    crate::http::CANCEL_FREE_BYTES
+                                } else {
+                                    0
+                                };
+                                let governor = service.governor();
+                                // Fits, having passed the limit above.
+                                let length = declared_len as usize;
+                                let body = Box::pin(body);
+                                match grpc_body::receive(body, length, request, governor, free)
+                                    .await
+                                {
+                                    Ok((body, room)) => {
+                                        if let Some(room) = room {
+                                            parts.extensions.insert(room);
+                                        }
+                                        body
+                                    }
+                                    Err(Refused::NoRoom) => {
+                                        let code = ErrorCode::ResourceLimit;
+                                        let status = status_for(code, &request_id, None);
+                                        let answered = status.code();
+                                        emit_access_event(
+                                            &request_id,
+                                            rpc,
+                                            "none",
+                                            answered,
+                                            Some(code),
+                                            start,
+                                        );
+                                        return Ok(status.into_http());
+                                    }
+                                    Err(Refused::Cut(text)) => {
+                                        let cut = Status::internal(text).into_http();
+                                        return Ok(correlate_response(
+                                            cut,
+                                            &request_id,
+                                            rpc,
+                                            start,
+                                        ));
+                                    }
+                                }
+                            }
                         }
                     }
                     // Truncated framing: hand the short prefix to the codec, which rejects it as incomplete.
-                    EnvelopePeek::Truncated { prefix } => PrefixedBody {
+                    EnvelopePeek::Truncated { prefix } => tonic::body::Body::new(PrefixedBody {
                         prefix,
                         inner: body,
-                    },
+                    }),
                     // A transport failure before a full envelope was available (no declared length yet).
                     EnvelopePeek::ReadError
                         if !expired.load(std::sync::atomic::Ordering::SeqCst) =>
@@ -2161,8 +2222,7 @@ where
                 // delegate to the generated server. Its own max-decoding-message-size is the actual-size
                 // defense in depth beneath this preflight.
                 parts.extensions.insert(Arc::clone(&body_progress));
-                let inner_req =
-                    http::Request::from_parts(parts, tonic::body::Body::new(reconstructed));
+                let inner_req = http::Request::from_parts(parts, reconstructed);
                 let response = match inner.call(inner_req).await {
                     Ok(response) => response,
                     Err(never) => match never {},

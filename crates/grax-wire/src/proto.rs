@@ -24,6 +24,7 @@ use crate::{
     MAX_PARAMETER_BYTES, MAX_VALUE_BYTES,
 };
 
+pub use crate::proto_bound::{proto_request_memory_bound, ProtoRequest};
 pub use crate::proto_params::{run_request_values, run_request_values_with_limit};
 
 /// A statement-execution request (server-streaming `Run`).

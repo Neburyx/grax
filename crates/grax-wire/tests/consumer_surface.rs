@@ -38,6 +38,7 @@ use grax_wire::proto::{
     RowBatch, Rows, RunHeader, RunRequest, SchemaResponse, ServiceState, TerminalEnvelope,
     TerminalStats, Value,
 };
+use grax_wire::proto::{proto_request_memory_bound, ProtoRequest};
 use grax_wire::{
     all_cases, consume_json_failure, consume_json_ndjson_read, consume_json_response,
     consume_proto_failure, consume_proto_run, convert_failure, convert_outcome, convert_value,
@@ -110,6 +111,7 @@ const _: () = {
     );
     let _ = (decode_index_job, decode_index_list, decode_request);
     let _ = decode_memory_bound;
+    let _ = (proto_request_memory_bound, ProtoRequest::Run);
     let _ = (decode_query_request, run_request_values);
     let _ = (decode_response, decode_schema_response);
     let _ = (decode_terminal_envelope, from_json::<WireCell>);

@@ -6,6 +6,10 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
+use grax_wire::proto::{
+    proto_request_memory_bound, run_request_values, AdminRequest, CancelRequest, ProtoRequest,
+    RunRequest,
+};
 use grax_wire::{
     decode_backup_request, decode_cancel_request, decode_compaction_request,
     decode_index_ddl_request, decode_memory_bound, decode_query_request, WireError,
@@ -14,6 +18,7 @@ use grax_wire::{
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::TestRunner;
+use prost::Message as _;
 
 thread_local! {
     /// Bytes this thread has asked for and not given back, and the most that has been.
@@ -298,7 +303,8 @@ fn errors_repeat_no_long_string() {
         let member = format!("{{\"requested_deadline\":{{\"{text}\":1}},");
         query.replacen('{', &member, 1)
     };
-    let shapes: [&dyn Fn(&str) -> String; 3] = [&version, &mode, &deadline];
+    let timeout = |text: &str| deadline("timeout_ms").replace(":1}", &format!(":\"{text}\"}}"));
+    let shapes: [&dyn Fn(&str) -> String; 4] = [&version, &mode, &deadline, &timeout];
     // Characters that an error shows escaped; each string below is 256 bytes once decoded.
     for (character, count) in [
         ("\u{7f}", 256),
@@ -343,6 +349,212 @@ fn ordinary_requests_are_not_bounded_far_above_what_they_take() {
             "{shape}: {} bytes, bound {}, {margin:.1} times the peak",
             body.len(),
             decode_memory_bound(&body)
+        );
+        assert!(margin <= most, "{shape}: {margin}");
+    }
+}
+
+/// A protobuf field: its number, its wire type and what follows the tag.
+fn field(number: u64, wire_type: u64, rest: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    prost::encoding::encode_varint(number << 3 | wire_type, &mut out);
+    if wire_type == 2 {
+        prost::encoding::encode_varint(rest.len() as u64, &mut out);
+    }
+    out.extend_from_slice(rest);
+    out
+}
+
+/// A length-delimited field.
+fn nested(number: u64, content: &[u8]) -> Vec<u8> {
+    field(number, 2, content)
+}
+
+/// A request with one parameter, whose `Value` message is `value`.
+fn run_with(value: &[u8]) -> Vec<u8> {
+    let parameter = [nested(1, b"p"), nested(2, value)].concat();
+    [field(1, 0, &[1]), nested(3, &parameter)].concat()
+}
+
+/// Asserts that decoding the message and converting its parameters holds no more than the bound,
+/// and gives the bound over that peak.
+fn proto_margin(shape: &str, message: &[u8]) -> f64 {
+    let bound = proto_request_memory_bound(ProtoRequest::Run, message);
+    let held = peak(|| {
+        RunRequest::decode(message).map(|mut request| {
+            let parameters = std::mem::take(&mut request.parameters);
+            (request, run_request_values(parameters))
+        })
+    });
+    assert!(held <= bound, "{shape}: bound {bound}, held {held}");
+    let cancel = peak(|| CancelRequest::decode(message));
+    let cancel_bound = proto_request_memory_bound(ProtoRequest::Cancel, message);
+    assert!(
+        cancel <= cancel_bound,
+        "{shape}: cancel, {cancel_bound}, held {cancel}"
+    );
+    let admin = peak(|| AdminRequest::decode(message));
+    let admin_bound = proto_request_memory_bound(ProtoRequest::Admin, message);
+    assert!(
+        admin <= admin_bound,
+        "{shape}: admin, {admin_bound}, held {admin}"
+    );
+    bound as f64 / held.max(1) as f64
+}
+
+#[test]
+fn every_protobuf_shape_is_held_within_its_bound() {
+    let int = field(3, 0, &[7]);
+    let text = nested(5, b"a");
+    // A `Value` holding the list of `count` copies of one `Value`.
+    let list = |item: &[u8], count: usize| nested(7, &nested(1, item).repeat(count));
+    let entry = |key: &str, value: &[u8]| [nested(1, key.as_bytes()), nested(2, value)].concat();
+    let map = |entries: usize, value: &[u8]| {
+        let entries: Vec<u8> = (0..entries)
+            .flat_map(|key| nested(1, &entry(&format!("k{key}"), value)))
+            .collect();
+        nested(8, &entries)
+    };
+    let mut shapes: Vec<(String, Vec<u8>)> = Vec::new();
+    for count in [1, 2, 4, 5, 9, 100, 1_025, 20_000] {
+        for (name, item) in [("int", &int), ("text", &text), ("empty", &Vec::new())] {
+            shapes.push((format!("{count} {name}"), run_with(&list(item, count))));
+        }
+        let one = list(&int, 1);
+        shapes.push((
+            format!("{count} lists of one"),
+            run_with(&list(&one, count)),
+        ));
+        shapes.push((
+            format!("{count} empty lists"),
+            run_with(&list(&nested(7, &[]), count)),
+        ));
+        shapes.push((
+            format!("{count} maps of one"),
+            run_with(&list(&map(1, &int), count)),
+        ));
+        shapes.push((format!("a map of {count}"), run_with(&map(count, &int))));
+        let parameters: Vec<u8> = (0..count)
+            .flat_map(|name| nested(3, &entry(&format!("p{name}"), &int)))
+            .collect();
+        shapes.push((format!("{count} parameters"), parameters));
+        shapes.push((
+            format!("{count} empty parameters"),
+            nested(3, &[]).repeat(count),
+        ));
+        let labels = nested(3, b"l").repeat(count);
+        let properties = nested(4, &entry("k", &int)).repeat(count);
+        let node = nested(9, &[nested(1, &[0; 16]), labels, properties].concat());
+        shapes.push((format!("a node of {count}"), run_with(&node)));
+        let edge = nested(10, &nested(6, &entry("k", &int)).repeat(count));
+        shapes.push((format!("an edge of {count}"), run_with(&edge)));
+        let packed = [nested(2, &vec![1; count]), nested(3, &vec![1; count])].concat();
+        shapes.push((
+            format!("a packed path of {count}"),
+            run_with(&nested(11, &packed)),
+        ));
+        let unpacked = field(2, 0, &[1]).repeat(count);
+        shapes.push((
+            format!("a path of {count}"),
+            run_with(&nested(11, &unpacked)),
+        ));
+        let reserved = nested(1, &[]).repeat(count);
+        shapes.push((format!("{count} reserved"), nested(3, &reserved)));
+        // One value written again and again is merged, so its lists are appended to each other.
+        let again = nested(2, &list(&int, 1)).repeat(count);
+        shapes.push((format!("{count} times one value"), nested(3, &again)));
+    }
+    let mut deep = int.clone();
+    for _ in 0..200 {
+        deep = list(&deep, 1);
+        shapes.push(("deep".into(), run_with(&deep)));
+    }
+    let long = "x".repeat(1 << 20);
+    shapes.push(("a long text".into(), run_with(&nested(5, long.as_bytes()))));
+    shapes.push(("long bytes".into(), run_with(&nested(6, long.as_bytes()))));
+    shapes.push(("a long statement".into(), nested(2, long.as_bytes())));
+    shapes.push((
+        "a long key".into(),
+        run_with(&nested(8, &nested(1, &entry(&long, &int)))),
+    ));
+    let mut worst: f64 = f64::MAX;
+    for (name, message) in &shapes {
+        worst = worst.min(proto_margin(name, message));
+        // Cut short, and with bytes that are no field.
+        proto_margin(name, &message[..message.len() * 2 / 3]);
+        proto_margin(name, &[message.as_slice(), &[0xff; 12]].concat());
+    }
+    println!("the closest a bound comes to its peak: {worst:.2} times");
+}
+
+#[test]
+fn the_protobuf_scan_passes_what_it_does_not_know_and_stops_where_it_cannot_read() {
+    let bound = |message: &[u8]| proto_request_memory_bound(ProtoRequest::Run, message);
+    let text = nested(2, b"s");
+    // A field of no request, in each wire type.
+    for (wire_type, rest) in [(0, 1), (1, 8), (3, 0), (4, 0), (5, 4)] {
+        let other = field(9, wire_type, &vec![1; rest]);
+        assert_eq!(bound(&[&other[..], &text].concat()), bound(&text));
+    }
+    // No tag, no number, no length, too little for the length, and no such wire type.
+    for end in [&[0x80][..], &[0x08], &[0x12], &[0x12, 9], &[0x0e, 0]] {
+        assert_eq!(bound(&[&text[..], end].concat()), bound(&text));
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn ordinary_protobuf_requests_are_not_bounded_far_above_what_they_take() {
+    use grax_wire::proto::{wire_cell_to_value, ExecutionMode, Parameter};
+    use grax_wire::WireCell;
+    let request = |value: WireCell| {
+        RunRequest {
+            format_version: 1,
+            statement: "MATCH (n:Person) WHERE n.id = $p RETURN n".into(),
+            parameters: vec![Parameter {
+                name: "p".into(),
+                value: Some(wire_cell_to_value(&value)),
+            }],
+            mode: ExecutionMode::Read as i32,
+            query_handle: None,
+            requested_deadline: None,
+        }
+        .encode_to_vec()
+    };
+    let five = WireCell::Map(
+        [
+            ("id", WireCell::Int(12_345)),
+            ("name", WireCell::Str("alice".into())),
+            ("age", WireCell::Int(30)),
+            ("city", WireCell::Str("Oslo".into())),
+            ("ok", WireCell::Bool(true)),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value))
+        .collect(),
+    );
+    for (shape, message, most) in [
+        (
+            "a small request",
+            request(WireCell::Str("alice".into())),
+            8.0,
+        ),
+        (
+            "100,000 integers",
+            request(WireCell::List(vec![WireCell::Int(123_456); 100_000])),
+            6.0,
+        ),
+        (
+            "10,000 maps of five",
+            request(WireCell::List(vec![five; 10_000])),
+            8.0,
+        ),
+    ] {
+        let margin = proto_margin(shape, &message);
+        println!(
+            "{shape}: {} bytes, bound {}, {margin:.1} times the peak",
+            message.len(),
+            proto_request_memory_bound(ProtoRequest::Run, &message)
         );
         assert!(margin <= most, "{shape}: {margin}");
     }

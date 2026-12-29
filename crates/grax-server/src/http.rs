@@ -765,7 +765,7 @@ impl HttpAdapter {
 }
 
 /// Cancelling is how a caller frees memory, so a short cancel body is taken without asking for any.
-const CANCEL_FREE_BYTES: usize = 4096;
+pub(crate) const CANCEL_FREE_BYTES: usize = 4096;
 
 async fn handle_cancel(State(state): State<AppState>, request: Request) -> Response {
     let request_id = state.service.next_request_id();

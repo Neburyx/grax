@@ -16,6 +16,7 @@ mod connection_clock;
 mod connections;
 mod failing_work;
 mod grpc;
+mod grpc_body;
 mod host;
 mod host_log;
 mod hosted;

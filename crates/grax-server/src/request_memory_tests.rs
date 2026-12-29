@@ -8,18 +8,22 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body, Bytes};
-use axum::http::{header, Method, Request, StatusCode};
+use axum::http::{header, Method, Request, Response, StatusCode};
 use axum::Router;
 use grax::Database;
 use grax_core::{MemoryOwner, Value};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_wire::{
-    decode_error_response, decode_memory_bound, decode_query_request, WireErrorCode,
-    WireQueryHandle, WIRE_VERSION,
+    decode_error_response, decode_memory_bound, decode_query_request, proto, WireCell,
+    WireErrorCode, WireQueryHandle, WIRE_VERSION,
 };
 use http_body::Frame;
+use http_body_util::BodyExt as _;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use tonic::Code;
 use tower::ServiceExt as _;
+
+use crate::grpc::{GrpcAdapter, GrpcConfig};
 
 use crate::http::router_with_request_limit;
 use crate::param_bytes::param_bytes;
@@ -317,5 +321,155 @@ async fn the_room_of_decoding_becomes_the_parameters_charge() {
     assert_eq!(fixture.charged(), held);
     drop(charged);
     assert_eq!(fixture.charged(), held - expected);
+    drop(filler);
+}
+
+const RUN: &str = "/grax.v1.Grax/Run";
+
+/// A message in its gRPC envelope.
+fn envelope(message: &impl prost::Message) -> Vec<u8> {
+    let message = message.encode_to_vec();
+    let length = u32::try_from(message.len()).unwrap().to_be_bytes();
+    [&[0][..], &length, &message].concat()
+}
+
+fn run(statement: &str, items: usize) -> proto::RunRequest {
+    let list = WireCell::List(vec![WireCell::Int(1); items]);
+    proto::RunRequest {
+        format_version: WIRE_VERSION.0,
+        statement: statement.into(),
+        parameters: vec![proto::Parameter {
+            name: "p".into(),
+            value: Some(proto::wire_cell_to_value(&list)),
+        }],
+        mode: proto::ExecutionMode::Auto as i32,
+        query_handle: Some(proto::QueryHandle {
+            value: WireQueryHandle::from_bytes([7; 16]).as_str().to_owned(),
+        }),
+        requested_deadline: None,
+    }
+}
+
+/// The answer to a call, its body not yet read.
+async fn send(fixture: &Fixture, path: &str, body: Body) -> Response<tonic::body::Body> {
+    let adapter = GrpcAdapter::new(Arc::clone(&fixture.service), GrpcConfig::default());
+    let request = Request::post(path)
+        .header(header::CONTENT_TYPE, "application/grpc")
+        .body(body)
+        .unwrap();
+    adapter.into_service().oneshot(request).await.unwrap()
+}
+
+/// The gRPC status a call ends with, from its headers or else its trailers.
+async fn call(fixture: &Fixture, path: &str, body: Body) -> (Code, String) {
+    let (head, body) = send(fixture, path, body).await.into_parts();
+    let status = match tonic::Status::from_header_map(&head.headers) {
+        Some(status) => status,
+        None => {
+            let body = body.collect().await.unwrap();
+            tonic::Status::from_header_map(body.trailers().unwrap()).unwrap()
+        }
+    };
+    (status.code(), status.message().to_owned())
+}
+
+#[tokio::test]
+async fn a_grpc_write_holds_its_parameters_charge_and_nothing_of_decoding_them() {
+    let fixture = Arc::new(Fixture::new("grpc-handover"));
+    let request = run("CREATE (n:N {v: $p})", 20_000);
+    let message = envelope(&request);
+    let length = message.len() - 5;
+    let bound = proto::proto_request_memory_bound(proto::ProtoRequest::Run, &message[5..]);
+    let expected = param_bytes(&proto::run_request_values(request.parameters).unwrap());
+    let gate = fixture.database.handle().storage().begin_write().unwrap();
+    let calling = Arc::clone(&fixture);
+    let answer = tokio::spawn(async move { call(&calling, RUN, Body::from(message)).await });
+    let governor = fixture.service.governor();
+    fixture
+        .wait_until("waiting", || {
+            governor.in_use_by(MemoryOwner::WriteWaiter) > 0
+        })
+        .await;
+    // The message as received, tonic's copy of it, and what decoding it can take.
+    let most = (length + 5) + (length + 16 * 1024) + bound;
+    assert_eq!(governor.peak_by(MemoryOwner::Query), most);
+    assert_eq!(fixture.charged(), expected);
+    drop(gate);
+    assert_eq!(answer.await.unwrap().0, Code::Ok);
+    fixture
+        .wait_until("released", || fixture.charged() == 0)
+        .await;
+}
+
+// A Run is dispatched when its answer is first read, so until then its parameters are only waiting.
+#[tokio::test]
+async fn a_grpc_runs_parameters_stay_charged_until_it_is_dispatched() {
+    let fixture = Fixture::new("grpc-deferred");
+    let request = run("RETURN 1", 1_000);
+    let body = Body::from(envelope(&request));
+    let expected = param_bytes(&proto::run_request_values(request.parameters).unwrap());
+    let answer = send(&fixture, RUN, body).await;
+    assert_eq!(fixture.charged(), expected);
+    drop(answer);
+    assert_eq!(fixture.charged(), 0);
+}
+
+#[tokio::test]
+async fn a_grpc_message_is_charged_as_it_arrives_and_not_collected_past_its_end() {
+    let fixture = Arc::new(Fixture::new("grpc-arriving"));
+    // A header announcing the whole limit, then a little of it.
+    let (feed, body) = unbounded_channel();
+    let calling = Arc::clone(&fixture);
+    let answer = tokio::spawn(async move { call(&calling, RUN, Body::new(Fed(body))).await });
+    let header = [&[0][..], &u32::try_from(LIMIT).unwrap().to_be_bytes()].concat();
+    for (piece, charged) in [(header, 5), (vec![0; 20_000], 20_005)] {
+        feed.send(Ok(Bytes::from(piece))).unwrap();
+        fixture
+            .wait_until("arriving", || fixture.charged() == charged)
+            .await;
+    }
+    drop(feed);
+    let (code, text) = answer.await.unwrap();
+    assert_eq!(
+        (code, text.as_str()),
+        (Code::Internal, "Unexpected EOF decoding stream.")
+    );
+    assert_eq!(fixture.charged(), 0);
+    // What follows the message would not fit, and is not held.
+    let filler = fixture.leave(100 * 1024);
+    let admin = proto::AdminRequest {
+        format_version: WIRE_VERSION.0,
+    };
+    let body = Body::from([envelope(&admin), vec![0; 1 << 20]].concat());
+    let health = call(&fixture, "/grax.v1.Grax/Health", body).await;
+    assert_eq!(health.0, Code::Ok);
+    drop(filler);
+}
+
+#[tokio::test]
+async fn a_grpc_call_with_no_room_is_refused_and_a_short_cancel_is_not() {
+    let fixture = Fixture::new("grpc-refused");
+    // No query has this handle, which only the handler can answer.
+    let cancel = proto::CancelRequest {
+        format_version: WIRE_VERSION.0,
+        handle: run("", 0).query_handle,
+        control: None,
+    };
+    let cancel = envelope(&cancel);
+    let path = "/grax.v1.Grax/Cancel";
+    let unknown = call(&fixture, path, Body::from(cancel.clone())).await;
+    assert_eq!(unknown.0, Code::InvalidArgument);
+    let filler = fixture.leave(0);
+    let admin = proto::AdminRequest {
+        format_version: WIRE_VERSION.0,
+    };
+    for (path, message) in [
+        (RUN, envelope(&run("RETURN 1", 0))),
+        ("/grax.v1.Grax/Health", envelope(&admin)),
+    ] {
+        let answer = call(&fixture, path, Body::from(message)).await;
+        assert_eq!(answer.0, Code::ResourceExhausted, "{path}");
+    }
+    assert_eq!(call(&fixture, path, Body::from(cancel)).await, unknown);
     drop(filler);
 }

@@ -16,6 +16,7 @@ mod operator;
 mod params;
 mod plan;
 pub mod proto;
+mod proto_bound;
 mod proto_params;
 mod value;
 pub mod version;

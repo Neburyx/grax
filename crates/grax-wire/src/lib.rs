@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod bound;
 pub mod cell;
 mod codec;
 mod consumer;
@@ -19,6 +20,7 @@ mod proto_params;
 mod value;
 pub mod version;
 
+pub use bound::decode_memory_bound;
 pub use cell::{
     WireCell, WireEdge, WireNode, WirePath, MAX_NESTING_DEPTH, MAX_PARAMETER_BYTES, MAX_VALUE_BYTES,
 };

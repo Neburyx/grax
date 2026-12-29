@@ -65,7 +65,7 @@ use crate::resolver::ResolvedStatementOutcome;
 use crate::writer::WriterHook;
 #[cfg(test)]
 use crate::writer::WriterJoinError;
-use crate::writer::{WriteRecord, WriterLane};
+use crate::writer::{Parameters, WriteRecord, WriterLane};
 use crate::{ServerConfig, ServerReadError, ServerReadHandle, ServerWriteError};
 
 /// The transport-neutral public view of the service's one shared lifecycle (Phase 5 Slice 20.2-S3g).
@@ -2236,7 +2236,7 @@ impl ExecutionService {
         &self,
         mode: QueryMode,
         src: String,
-        params: HashMap<String, Value>,
+        params: impl Into<Parameters>,
         request_id: Option<&str>,
         lane_out: &mut Option<&'static str>,
         mut control: ExecutionControl,

@@ -18,7 +18,10 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use grax::{Database, WriteLimits};
 use grax_core::{IndexJobState, MemoryOwner, PropMap, Value};
-use grax_server::{router, ExecutionService, GrpcAdapter, GrpcConfig, HttpAdapter, ServerConfig};
+use grax_server::{
+    read_queue_slot_bytes, router, ExecutionService, GrpcAdapter, GrpcConfig, HttpAdapter,
+    ServerConfig,
+};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_wire::{
     consume_proto_run, decode_error_response, decode_response, decode_terminal_envelope, from_json,
@@ -542,7 +545,7 @@ fn index_v(served: &Served) {
 async fn a_stream_refused_at_its_first_cursor_is_a_header_and_an_error_over_both_transports() {
     let config = ServerConfig {
         min_per_query_budget: 1,
-        batch_channel_capacity: 1,
+        batch_channel_capacity: 64,
         ..ServerConfig::default()
     };
     let served = Served::start("limit-cursor", WriteLimits::default(), config, 3, None);
@@ -554,9 +557,10 @@ async fn a_stream_refused_at_its_first_cursor_is_a_header_and_an_error_over_both
     let shown = format!("{:?}", outcome.decode_one::<proto::RowBatch>());
     assert!(shown.contains("IndexSeekScan"), "{shown}");
 
-    // Leaves room to admit a read and too little for any cursor.
+    // Room to receive a request. The queue's slots, charged once it is decoded, then leave too
+    // little for any cursor.
     let governor = database.governor();
-    let taken = governor.cap() - governor.in_use() - 3 * 1024;
+    let taken = governor.cap() - governor.in_use() - (64 * read_queue_slot_bytes() + 3 * 1024);
     let held = governor.try_reserve(MemoryOwner::Query, taken).unwrap();
 
     for statement in [scan, seek] {

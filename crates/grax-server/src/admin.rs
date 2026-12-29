@@ -214,8 +214,10 @@ async fn index_ddl_inner(
     kind: WireJobKind,
 ) -> Result<Response, HttpAdapterError> {
     // 1. Bounded body collection (413 before any decode), then version-validated structural decode.
-    let bytes = collect_request_body(request.into_body(), state.max_request_bytes()).await?;
-    let req = decode_index_ddl_request(&bytes).map_err(HttpAdapterError::Decode)?;
+    let governor = state.service().governor();
+    let req = collect_request_body(request.into_body(), state.max_request_bytes(), governor, 0)
+        .await?
+        .decode(decode_index_ddl_request)?;
 
     // 2. Validate each field as exactly ONE non-reserved identifier (injection-proof, decision D1):
     //    a malformed field is a structured `InvalidArgument`/400, never interpolated into the query.

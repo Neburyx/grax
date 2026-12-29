@@ -57,17 +57,17 @@ use bytes::{Bytes, BytesMut};
 use http_body::{Body as HttpBody, Frame};
 
 use grax_core::{
-    CancellationToken, Deadline, ErrorCode, MemoryOwner, Reservation, StatementFailure,
-    StatementOutcome,
+    CancellationToken, Deadline, ErrorCode, MemoryGovernor, MemoryOwner, Reservation,
+    StatementFailure, StatementOutcome,
 };
 use grax_wire::{
-    convert_failure, convert_outcome, convert_value, decode_cancel_request, decode_query_request,
-    encode_buffered_json, encode_buffered_json_value, encode_ndjson_record_capped, to_json,
-    BufferedRowsWriter, WireCancelResponse, WireEffectiveDeadline, WireError, WireErrorCode,
-    WireExecutionMode, WireFramingPreference, WireHealthResponse, WireNdjsonHeader,
-    WireNdjsonRecord, WireNdjsonRow, WireQueryHandle, WireReadiness, WireResponse,
-    WireResponseBody, WireTerminalBody, WireTerminalEnvelope, WireTerminalReason,
-    WireTerminalStats, MIN_RESPONSE_BYTES, WIRE_VERSION,
+    convert_failure, convert_outcome, convert_value, decode_cancel_request, decode_memory_bound,
+    decode_query_request, encode_buffered_json, encode_buffered_json_value,
+    encode_ndjson_record_capped, to_json, BufferedRowsWriter, WireCancelResponse,
+    WireEffectiveDeadline, WireError, WireErrorCode, WireExecutionMode, WireFramingPreference,
+    WireHealthResponse, WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow, WireQueryHandle,
+    WireReadiness, WireResponse, WireResponseBody, WireTerminalBody, WireTerminalEnvelope,
+    WireTerminalReason, WireTerminalStats, MIN_RESPONSE_BYTES, WIRE_VERSION,
 };
 
 use crate::admission::AdmissionLease;
@@ -81,6 +81,7 @@ use crate::read_executor::ServerReadBatch;
 use crate::service::{ExecutionControl, ResolvedQueryOutcome, ServerAdminError};
 use crate::stall_guard::{Abandoned, Guarded, Progress, StreamedRead};
 use crate::write_limit::{CallTurn, ConnectionHandle};
+use crate::writer::Parameters;
 use crate::{ExecutionService, QueryMode, ServerQueryError, ServerReadError};
 
 /// The exhaustive `grax_core::ErrorCode` → HTTP `StatusCode` mapping (Phase 5 Slice 14a, Design
@@ -762,6 +763,9 @@ impl HttpAdapter {
     }
 }
 
+/// Cancelling is how a caller frees memory, so a short cancel body is taken without asking for any.
+const CANCEL_FREE_BYTES: usize = 4096;
+
 async fn handle_cancel(State(state): State<AppState>, request: Request) -> Response {
     let request_id = state.service.next_request_id();
     let start = std::time::Instant::now();
@@ -773,8 +777,15 @@ async fn handle_cancel_inner(
     state: AppState,
     request: Request,
 ) -> Result<Response, HttpAdapterError> {
-    let bytes = collect_request_body(request.into_body(), state.max_request_bytes).await?;
-    let request = decode_cancel_request(&bytes).map_err(HttpAdapterError::Decode)?;
+    let governor = state.service.governor();
+    let request = collect_request_body(
+        request.into_body(),
+        state.max_request_bytes,
+        governor,
+        CANCEL_FREE_BYTES,
+    )
+    .await?
+    .decode(decode_cancel_request)?;
     state
         .service
         .cancel_query(&QueryHandle::from_wire(request.handle))
@@ -924,6 +935,8 @@ pub(crate) enum HttpAdapterError {
     BodyRead,
     /// The request body exceeded `HttpConfig::max_request_bytes` before any decode began.
     RequestTooLarge,
+    /// The memory ceiling had no room for the body, or for what decoding it could take.
+    NoRoom,
     /// A request body failed to decode: `grax_wire::decode_query_request` for
     /// `POST /query`, `decode_cancel_request` for `POST /query/cancel`, or the
     /// `WireIndexDdlRequest` decode for `POST`/`DELETE /indexes`.
@@ -968,6 +981,7 @@ impl HttpAdapterError {
         match self {
             HttpAdapterError::BodyRead => ErrorCode::CodecError,
             HttpAdapterError::RequestTooLarge => ErrorCode::RequestTooLarge,
+            HttpAdapterError::NoRoom => ErrorCode::ResourceLimit,
             HttpAdapterError::Decode(e) => e.code(),
             HttpAdapterError::Query(e) => e.code(),
             HttpAdapterError::Control(code) => *code,
@@ -998,6 +1012,7 @@ impl HttpAdapterError {
             HttpAdapterError::BodyRead | HttpAdapterError::Decode(_) => StatusCode::BAD_REQUEST,
             HttpAdapterError::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             HttpAdapterError::RequestTooLarge
+            | HttpAdapterError::NoRoom
             | HttpAdapterError::Query(_)
             | HttpAdapterError::Control(_)
             | HttpAdapterError::Encode(_)
@@ -1117,7 +1132,9 @@ async fn handle_query_inner(
         .map(|info| info.0.clone());
     let call = request.extensions().get::<Arc<CallTurn>>().cloned();
     let body = request.into_body();
-    let bytes = collect_request_body(body, state.max_request_bytes).await?;
+    let governor = state.service.governor();
+    let ReceivedBody { bytes, room } =
+        collect_request_body(body, state.max_request_bytes, governor, 0).await?;
 
     // 2. Version probe, then structural decode (including Slice 17a's cell depth/raw-span caps).
     let req = decode_query_request(&bytes).map_err(HttpAdapterError::Decode)?;
@@ -1137,7 +1154,8 @@ async fn handle_query_inner(
         WireExecutionMode::Write => QueryMode::Write,
     };
     *mode_out = Some(mode);
-    let params = req.params.map_err(HttpAdapterError::Decode)?;
+    // What the parameters hold stays charged, and goes with them.
+    let params = Parameters::decoded(req.params.map_err(HttpAdapterError::Decode)?, room);
     let framing = req.framing;
     let query_handle = req.query_handle.clone();
     *framing_out = Some(framing);
@@ -1670,21 +1688,49 @@ fn encode_ndjson_row(
     )
 }
 
-/// Collect an axum request body without ever retaining more than `max_request_bytes`.
-///
-/// Each incoming data frame is checked with overflow-safe arithmetic before it is appended. An
-/// over-cap frame returns the dedicated request error with the previous buffer untouched; body
-/// transport failures remain the pre-existing malformed/unreadable-body error.
+/// What a request that the memory ceiling has no room for is told.
+const NO_ROOM_MESSAGE: &str = "The request needs more memory than is free now.";
+
+/// A request body, and the room it holds under the memory ceiling for itself and for decoding it.
+pub(crate) struct ReceivedBody {
+    pub(crate) bytes: Bytes,
+    pub(crate) room: Reservation,
+}
+
+impl ReceivedBody {
+    /// Decodes the body and gives it and its room back.
+    pub(crate) fn decode<T>(
+        self,
+        decode: impl FnOnce(&[u8]) -> Result<T, WireError>,
+    ) -> Result<T, HttpAdapterError> {
+        decode(&self.bytes).map_err(HttpAdapterError::Decode)
+    }
+}
+
+/// Collect an axum request body without ever retaining more than `max_request_bytes`. The buffer is
+/// charged as it grows, whatever length the request announces, and then what decoding it can take.
+/// Nothing is asked of the governor for a body of up to `free` bytes.
 pub(crate) async fn collect_request_body(
     body: Body,
     max_request_bytes: usize,
-) -> Result<Bytes, HttpAdapterError> {
+    governor: &MemoryGovernor,
+    free: usize,
+) -> Result<ReceivedBody, HttpAdapterError> {
+    let no_room = |_| HttpAdapterError::NoRoom;
     let mut body = Box::pin(body);
-    let mut collected = BytesMut::with_capacity(max_request_bytes.min(8 * 1024));
+    let mut room = governor
+        .try_reserve(MemoryOwner::Query, 0)
+        .map_err(no_room)?;
+    let mut collected = BytesMut::new();
     loop {
         let next = std::future::poll_fn(|cx| HttpBody::poll_frame(body.as_mut(), cx)).await;
         let Some(frame) = next else {
-            return Ok(collected.freeze());
+            if free == 0 || collected.len() > free {
+                room.try_grow(decode_memory_bound(&collected))
+                    .map_err(no_room)?;
+            }
+            let bytes = collected.freeze();
+            return Ok(ReceivedBody { bytes, room });
         };
         let frame = frame.map_err(|_| HttpAdapterError::BodyRead)?;
         let Ok(data) = frame.into_data() else {
@@ -1696,6 +1742,23 @@ pub(crate) async fn collect_request_body(
             .ok_or(HttpAdapterError::RequestTooLarge)?;
         if projected > max_request_bytes {
             return Err(HttpAdapterError::RequestTooLarge);
+        }
+        if projected > collected.capacity() {
+            let mut capacity = (collected.capacity().saturating_mul(2))
+                .min(max_request_bytes)
+                .max(projected);
+            let old = room.bytes();
+            if projected <= free {
+                capacity = capacity.min(free);
+            } else {
+                // Both buffers are held while one is copied to the other.
+                room.try_grow(capacity).map_err(no_room)?;
+            }
+            let mut grown = BytesMut::with_capacity(capacity);
+            grown.extend_from_slice(&collected);
+            // The old buffer is freed before its room is given back.
+            collected = grown;
+            room.shrink(old);
         }
         collected.extend_from_slice(&data);
     }
@@ -1817,10 +1880,14 @@ fn error_body_with_plan(
 /// would produce, so a client never sees axum's own default rejection body.
 pub(crate) fn error_response(err: HttpAdapterError) -> Response {
     let status = err.status();
+    let no_room = matches!(err, HttpAdapterError::NoRoom);
     let failure = err.into_statement_failure();
     // `convert_failure` is infallible (Slice 14a, D5); only `to_json` of the error response itself
     // could conceivably fail, handled via the fixed fallback body rather than a panic.
     let mut wire_failure = convert_failure(&failure);
+    if no_room {
+        NO_ROOM_MESSAGE.clone_into(&mut wire_failure.message);
+    }
     // Drop an unrepresentable partial PROFILE plan BEFORE encoding. Without this, `to_json` fails on
     // an over-deep document and the whole response degrades to the fixed INTERNAL_ERROR fallback,
     // replacing the real code; dropping the optional plan keeps the failure's own code and sanitized

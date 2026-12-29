@@ -1,8 +1,11 @@
 //! JSON entry points and the typed-error channel through serde.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
-use serde::de::DeserializeOwned;
+use serde::de::{
+    self, DeserializeOwned, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -210,6 +213,54 @@ pub(crate) fn wire_error(error: serde_json::Error) -> WireError {
         .map_or(WireError::Codec(message), |(_, marked)| marked.clone())
 }
 
+/// The longest string of a request that an error repeats. A longer one is not shown, so that no
+/// long text is built for an error.
+pub(crate) const LONG_STRING: usize = 256;
+
+const LONG_STRING_REFUSED: &str = "a string longer than 256 bytes was not expected here";
+
+fn long_string() -> WireError {
+    WireError::Codec(LONG_STRING_REFUSED.to_owned())
+}
+
+/// Reads a document as far as its `format_version`, to fail where [`VersionProbe`] would fail on a
+/// long string, without repeating it. Its other errors are of no account.
+#[derive(Clone, Copy)]
+struct LongVersion;
+
+impl<'de> DeserializeSeed<'de> for LongVersion {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for LongVersion {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an object")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
+        match v.len() > LONG_STRING {
+            true => Err(E::custom(LONG_STRING_REFUSED)),
+            false => Ok(()),
+        }
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(name) = map.next_key::<String>()? {
+            if name == "format_version" {
+                return map.next_value_seed(self);
+            }
+            map.next_value::<IgnoredAny>()?;
+        }
+        Ok(())
+    }
+}
+
 /// Reads only `format_version`; every other member is skipped by serde_json's non-recursive
 /// `ignore_value`, so the probe neither materializes nor depth-limits the rest of the document.
 #[derive(Deserialize)]
@@ -228,6 +279,14 @@ pub(crate) fn check_version(text: &str) -> Result<(), WireError> {
         .starts_with('{')
     {
         return Err(WireError::Codec("expected a JSON object".to_owned()));
+    }
+    if text.len() > LONG_STRING {
+        let mut document = serde_json::Deserializer::from_str(text);
+        if let Err(error) = LongVersion.deserialize(&mut document) {
+            if error.to_string().starts_with(LONG_STRING_REFUSED) {
+                return Err(long_string());
+            }
+        }
     }
     let probe: VersionProbe = serde_json::from_str(text).map_err(wire_error)?;
     match probe.format_version {
@@ -292,6 +351,17 @@ pub(crate) fn request_head(bytes: &[u8]) -> Result<RequestHead<'_>, WireError> {
         None => None,
         Some(span) => match parse_level(span.get())? {
             RawJson::Null => None,
+            // Every long name or string is an error here.
+            RawJson::Object(members)
+                if members.iter().any(|(name, value)| {
+                    name.len() > LONG_STRING
+                        || value.get().starts_with('"')
+                            && matches!(parse_level(value.get()),
+                                Ok(RawJson::Str(s)) if s.len() > LONG_STRING)
+                }) =>
+            {
+                return Err(long_string())
+            }
             RawJson::Object(_) => Some(
                 serde_json::from_str::<WireRequestedDeadline>(span.get()).map_err(wire_error)?,
             ),
@@ -976,6 +1046,7 @@ pub(crate) fn enum_member<T: DeserializeOwned>(
 ) -> Result<T, WireError> {
     let span = member(members, name)?;
     match parse_level(span.get())? {
+        RawJson::Str(s) if s.len() > LONG_STRING => Err(long_string()),
         RawJson::Str(_) => serde_json::from_str(span.get()).map_err(wire_error),
         _ => Err(not_a_string(name)),
     }

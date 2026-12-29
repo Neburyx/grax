@@ -6,7 +6,6 @@
 
 use std::time::Instant;
 
-use axum::body::Bytes;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -17,7 +16,7 @@ use grax_wire::{
 
 use crate::http::{
     collect_request_body, finalize_with_correlation, http_status_for, json_response, AppState,
-    HttpAdapterError,
+    HttpAdapterError, ReceivedBody,
 };
 use crate::operator_wire::{backup_document, compaction_document};
 
@@ -38,17 +37,19 @@ pub(crate) async fn handle_backup(State(state): State<AppState>, request: Reques
 }
 
 /// The body of a request to a route that is open.
-async fn body(state: &AppState, request: Request) -> Result<Bytes, HttpAdapterError> {
+async fn body(state: &AppState, request: Request) -> Result<ReceivedBody, HttpAdapterError> {
     if !state.operator_routes() {
         return Err(HttpAdapterError::Control(ErrorCode::NotPermitted));
     }
-    collect_request_body(request.into_body(), state.max_request_bytes()).await
+    let governor = state.service().governor();
+    collect_request_body(request.into_body(), state.max_request_bytes(), governor, 0).await
 }
 
 /// Nothing is started unless the whole request is accepted.
 async fn compaction(state: AppState, request: Request) -> Result<Response, HttpAdapterError> {
-    let bytes = body(&state, request).await?;
-    decode_compaction_request(&bytes).map_err(HttpAdapterError::Decode)?;
+    body(&state, request)
+        .await?
+        .decode(decode_compaction_request)?;
     match state.service().compact().await {
         Ok(report) => answer(StatusCode::OK, to_json(&compaction_document(&report))),
         Err(error) => refused(WireOperationRefusal::from(&error)),
@@ -57,8 +58,7 @@ async fn compaction(state: AppState, request: Request) -> Result<Response, HttpA
 
 /// The label alone is the caller's: where the backup goes, the service decides.
 async fn backup(state: AppState, request: Request) -> Result<Response, HttpAdapterError> {
-    let bytes = body(&state, request).await?;
-    let asked = decode_backup_request(&bytes).map_err(HttpAdapterError::Decode)?;
+    let asked = body(&state, request).await?.decode(decode_backup_request)?;
     match state.service().backup(&asked.label).await {
         Ok(report) => answer(StatusCode::OK, to_json(&backup_document(&report))),
         Err(error) => refused(WireOperationRefusal::from(&error)),

@@ -487,9 +487,12 @@ async fn an_h2_connection_with_no_call_is_kept() {
 async fn an_h2_request_still_arriving_is_kept() {
     let server = Server::start(Transport::Http, BUFFERED_ROWS, LIMIT).await;
     let address = server.listener.bound_addr();
+    let before = server.service.reserved_bytes();
     let (mut client, rest) = tokio::task::spawn_blocking(move || send_h2_query(address, None, 8))
         .await
         .expect("the client");
+    // What has arrived is charged, and stays charged while the witness is waited out.
+    assert!(wait_until(BOUND, || server.service.reserved_bytes() > before).await);
 
     outlive_the_limit(&server).await;
 

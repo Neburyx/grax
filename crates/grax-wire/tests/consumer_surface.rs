@@ -16,6 +16,7 @@ use syn::ext::IdentExt;
 use syn::visit::Visit;
 
 use grax_wire::accepted_members;
+use grax_wire::decode_memory_bound;
 use grax_wire::fixtures::{
     all_cases as fixtures_all_cases, FixtureCase, FixtureEncoding, FixtureFamily,
 };
@@ -108,6 +109,7 @@ const _: () = {
         PhantomData::<WireReadinessResponse>,
     );
     let _ = (decode_index_job, decode_index_list, decode_request);
+    let _ = decode_memory_bound;
     let _ = (decode_query_request, run_request_values);
     let _ = (decode_response, decode_schema_response);
     let _ = (decode_terminal_envelope, from_json::<WireCell>);

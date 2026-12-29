@@ -33,6 +33,8 @@ mod query_registry;
 mod read_executor;
 pub mod readiness;
 mod request_checks;
+#[cfg(test)]
+mod request_memory_tests;
 mod resolver;
 mod runtime_bridge;
 mod service;
@@ -164,3 +166,9 @@ pub use service::{ExecutionService, QueryMode, QueryOutcome, ServerQueryError, S
 // without reaching for `grax_core` directly (Slice 11b).
 pub use grax_core::{ErrorCode, StatementOutcome};
 pub use writer::{AwaitedWrite, ServerWriteError, WriteStatus, WritesAtShutdown};
+
+/// The memory charged for each place in a read's queue of batches, for tests that fill the ceiling.
+#[doc(hidden)]
+pub const fn read_queue_slot_bytes() -> usize {
+    std::mem::size_of::<read_executor::ServerReadMessage>()
+}

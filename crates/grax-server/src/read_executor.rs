@@ -78,7 +78,7 @@ use crate::admission::{AdmissionGate, AdmissionLease, AdmissionParts, QueuedGuar
 use crate::lifecycle::{HandoffError, SubmissionGuard, WorkHandoff, WorkRegistration};
 use crate::query_registry::{QueryRegistration, QueryTerminalClaimResult, QueryTerminalOutcome};
 use crate::resolver::{NameTableError, OwnedEntityNames, ResolvedStatementOutcome};
-use crate::writer::ChargedParams;
+use crate::writer::{ChargedParams, Parameters};
 use crate::ServerConfig;
 
 /// The per-chunk row cap handed to the canonical chunked drive (each delivered batch is `<=
@@ -1278,7 +1278,7 @@ impl ServerReadExecutor {
         &self,
         src: String,
         parsed: ParsedStatement,
-        params: HashMap<String, Value>,
+        params: impl Into<Parameters>,
         request_id: Option<&str>,
         cancel: CancellationToken,
         deadline: Option<Deadline>,
@@ -1342,7 +1342,7 @@ impl ServerReadExecutor {
         &self,
         src: String,
         parsed: ParsedStatement,
-        params: HashMap<String, Value>,
+        params: impl Into<Parameters>,
         request_id: Option<&str>,
         cancel: CancellationToken,
         deadline: Option<Deadline>,
@@ -1585,7 +1585,7 @@ impl ServerReadExecutor {
         &self,
         src: String,
         parsed: ParsedStatement,
-        params: HashMap<String, Value>,
+        params: impl Into<Parameters>,
         request_id: Option<&str>,
         deadline: Option<Deadline>,
         registration: WorkRegistration,
@@ -1641,7 +1641,7 @@ impl ServerReadExecutor {
         &self,
         src: String,
         parsed: ParsedStatement,
-        params: HashMap<String, Value>,
+        params: impl Into<Parameters>,
         request_id: Option<&str>,
         cancel: CancellationToken,
         deadline: Option<Deadline>,

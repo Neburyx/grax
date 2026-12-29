@@ -1,0 +1,321 @@
+//! The memory a request holds while it is received and decoded, and what is answered where there
+//! is no room for it.
+
+use std::collections::HashMap;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use axum::body::{to_bytes, Body, Bytes};
+use axum::http::{header, Method, Request, StatusCode};
+use axum::Router;
+use grax::Database;
+use grax_core::{MemoryOwner, Value};
+use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
+use grax_wire::{
+    decode_error_response, decode_memory_bound, decode_query_request, WireErrorCode,
+    WireQueryHandle, WIRE_VERSION,
+};
+use http_body::Frame;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use tower::ServiceExt as _;
+
+use crate::http::router_with_request_limit;
+use crate::param_bytes::param_bytes;
+use crate::writer::{ChargedParams, Parameters};
+use crate::{ExecutionService, ServerConfig};
+
+const LIMIT: usize = 4 << 20;
+const MESSAGE: &str = "The request needs more memory than is free now.";
+
+struct Fixture {
+    service: Arc<ExecutionService>,
+    database: OwnedTemporaryDatabase<Database>,
+}
+
+impl Fixture {
+    fn new(tag: &str) -> Self {
+        let cleanup = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve(&format!("request-{tag}")).unwrap(),
+        );
+        let database = OwnedTemporaryDatabase::create(&cleanup, |path| Database::create(path))
+            .expect("create database");
+        let service = ExecutionService::start(database.handle().clone(), ServerConfig::default())
+            .expect("start service");
+        Self { service, database }
+    }
+
+    fn router(&self, operator_routes: bool) -> Router {
+        router_with_request_limit(Arc::clone(&self.service), 1 << 20, LIMIT, operator_routes)
+    }
+
+    fn charged(&self) -> usize {
+        self.service.governor().in_use_by(MemoryOwner::Query)
+    }
+
+    /// Holds all of the ceiling but `free` bytes.
+    fn leave(&self, free: usize) -> grax_core::Reservation {
+        let governor = self.service.governor();
+        let rest = governor.cap() - governor.in_use() - free;
+        governor.try_reserve(MemoryOwner::Query, rest).unwrap()
+    }
+
+    async fn wait_until(&self, what: &str, done: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}: {} bytes charged", self.charged()));
+    }
+}
+
+fn http(method: Method, path: &str, body: Body) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::HOST, "localhost")
+        .body(body)
+        .unwrap()
+}
+
+fn query(statement: &str, params: &str) -> String {
+    format!(
+        "{{\"format_version\":{},\"query_handle\":\"{}\",\"statement\":\"{statement}\",\
+         \"mode\":\"auto\",\"framing\":\"json\",\"params\":{params}}}",
+        WIRE_VERSION.0,
+        WireQueryHandle::from_bytes([7; 16]).as_str(),
+    )
+}
+
+/// The status of an answer, and its code and message if it is an error.
+async fn ask(
+    router: Router,
+    request: Request<Body>,
+) -> (StatusCode, Option<(WireErrorCode, String)>) {
+    let response = router.oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let error = decode_error_response(&body).ok();
+    (status, error.map(|e| (e.code, e.message)))
+}
+
+#[tokio::test]
+async fn a_request_with_no_room_is_refused_on_every_route_that_reads_a_body() {
+    let fixture = Fixture::new("refused");
+    let routes = [
+        (Method::POST, "/query"),
+        (Method::POST, "/query/cancel"),
+        (Method::POST, "/indexes"),
+        (Method::DELETE, "/indexes"),
+        (Method::POST, "/admin/compaction"),
+        (Method::POST, "/admin/backup"),
+    ];
+    let refused = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Some((WireErrorCode::ResourceLimit, MESSAGE.to_owned())),
+    );
+    // No room to begin reading, then room for the body but not for decoding it.
+    for free in [0, 10 * 1024] {
+        let filler = fixture.leave(free);
+        let held = fixture.charged();
+        for (method, path) in routes.clone() {
+            // Not well formed: that is not looked at before there is room to. A cancel body of up
+            // to 4 KiB needs none.
+            let request = http(method, path, Body::from("{".repeat(5_000)));
+            assert_eq!(
+                ask(fixture.router(true), request).await,
+                refused,
+                "{path} {free}"
+            );
+            assert_eq!(fixture.charged(), held, "{path} {free}");
+        }
+        drop(filler);
+    }
+    let filler = fixture.leave(0);
+    for (length, status) in [(4096, StatusCode::BAD_REQUEST), (4097, refused.0)] {
+        let short = http(
+            Method::POST,
+            "/query/cancel",
+            Body::from("{".repeat(length)),
+        );
+        assert_eq!(ask(fixture.router(true), short).await.0, status, "{length}");
+    }
+    drop(filler);
+    let filler = fixture.leave(0);
+    let empty = http(Method::POST, "/query", Body::empty());
+    assert_eq!(ask(fixture.router(false), empty).await, refused);
+    drop(filler);
+    // A body over the request limit is still refused as that, and a closed route as closed.
+    let filler = fixture.leave(10 * 1024);
+    let long = http(Method::POST, "/query", Body::from(vec![b' '; LIMIT + 1]));
+    assert_eq!(
+        ask(fixture.router(false), long).await.0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    let closed = http(Method::POST, "/admin/compaction", Body::from("{}"));
+    assert_eq!(
+        ask(fixture.router(false), closed).await.0,
+        StatusCode::FORBIDDEN
+    );
+    drop(filler);
+    let answered = http(Method::POST, "/query", Body::from(query("RETURN 1", "{}")));
+    assert_eq!(ask(fixture.router(false), answered).await.0, StatusCode::OK);
+    fixture
+        .wait_until("released", || fixture.charged() == 0)
+        .await;
+}
+
+/// A body that arrives as it is fed.
+struct Fed(UnboundedReceiver<std::io::Result<Bytes>>);
+
+impl http_body::Body for Fed {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::io::Result<Frame<Bytes>>>> {
+        self.0
+            .poll_recv(cx)
+            .map(|data| data.map(|data| data.map(Frame::data)))
+    }
+}
+
+#[tokio::test]
+async fn a_body_is_charged_as_it_grows_and_not_by_the_length_it_announces() {
+    let fixture = Fixture::new("growing");
+    let (feed, body) = unbounded_channel();
+    let mut request = http(Method::POST, "/query", Body::new(Fed(body)));
+    request
+        .headers_mut()
+        .insert(header::CONTENT_LENGTH, LIMIT.into());
+    let answer = tokio::spawn(ask(fixture.router(false), request));
+    // What has arrived, then exactly what is needed, then twice as much.
+    for (sent, charged) in [(100, 100), (20_000, 20_100), (100, 40_200)] {
+        feed.send(Ok(Bytes::from(vec![b' '; sent]))).unwrap();
+        fixture
+            .wait_until("growing", || fixture.charged() == charged)
+            .await;
+    }
+    drop(feed);
+    assert_eq!(answer.await.unwrap().0, StatusCode::BAD_REQUEST);
+    assert_eq!(fixture.charged(), 0);
+}
+
+#[tokio::test]
+async fn a_body_that_cannot_be_finished_gives_all_its_room_back() {
+    let fixture = Fixture::new("unfinished");
+    for end in ["no room to grow", "a read failure", "a disconnect"] {
+        let (feed, body) = unbounded_channel();
+        let request = http(Method::POST, "/query", Body::new(Fed(body)));
+        let answer = tokio::spawn(ask(fixture.router(false), request));
+        feed.send(Ok(Bytes::from(vec![b' '; 20_000]))).unwrap();
+        fixture
+            .wait_until(end, || fixture.charged() == 20_000)
+            .await;
+        match end {
+            "no room to grow" => {
+                // Room for the data, and none for the buffer that would take it.
+                let filler = fixture.leave(25_000);
+                feed.send(Ok(Bytes::from_static(b" "))).unwrap();
+                assert_eq!(answer.await.unwrap().0, StatusCode::SERVICE_UNAVAILABLE);
+                drop(filler);
+            }
+            "a read failure" => {
+                feed.send(Err(std::io::ErrorKind::ConnectionReset.into()))
+                    .unwrap();
+                assert_eq!(answer.await.unwrap().0, StatusCode::BAD_REQUEST);
+            }
+            _ => answer.abort(),
+        }
+        fixture.wait_until(end, || fixture.charged() == 0).await;
+    }
+}
+
+#[tokio::test]
+async fn a_waiting_write_is_cancelled_when_nothing_is_free() {
+    let fixture = Fixture::new("cancelled");
+    let gate = fixture.database.handle().storage().begin_write().unwrap();
+    let body = query("CREATE (n:N {v: $p})", "{\"p\":\"x\"}");
+    let request = http(Method::POST, "/query", Body::from(body));
+    let answer = tokio::spawn(ask(fixture.router(false), request));
+    let governor = fixture.service.governor();
+    fixture
+        .wait_until("waiting", || {
+            governor.in_use_by(MemoryOwner::WriteWaiter) > 0
+        })
+        .await;
+    let filler = fixture.leave(0);
+    let held = fixture.charged();
+    let cancel = format!(
+        "{{\"format_version\":{},\"handle\":\"{}\"}}",
+        WIRE_VERSION.0,
+        WireQueryHandle::from_bytes([7; 16]).as_str(),
+    );
+    let cancel = http(Method::POST, "/query/cancel", Body::from(cancel));
+    assert_eq!(ask(fixture.router(false), cancel).await.0, StatusCode::OK);
+    assert_eq!(answer.await.unwrap().0, StatusCode::SERVICE_UNAVAILABLE);
+    fixture
+        .wait_until("released", || fixture.charged() < held)
+        .await;
+    drop((gate, filler));
+}
+
+#[tokio::test]
+async fn a_waiting_write_is_charged_for_its_parameters_once() {
+    let fixture = Fixture::new("handover");
+    let list = vec!["1"; 50_000].join(",");
+    let body = query("CREATE (n:N {v: $p})", &format!("{{\"p\":[{list}]}}"));
+    let params = decode_query_request(body.as_bytes())
+        .unwrap()
+        .params
+        .unwrap();
+    let expected = param_bytes(&params);
+    assert!(expected > 50_000 * size_of::<Value>());
+
+    let gate = fixture.database.handle().storage().begin_write().unwrap();
+    // The most ever charged is the body with the room to decode it: no charge lies beside that.
+    let most = body.len() + decode_memory_bound(body.as_bytes());
+    let request = http(Method::POST, "/query", Body::from(body));
+    let answer = tokio::spawn(ask(fixture.router(false), request));
+    let governor = fixture.service.governor();
+    fixture
+        .wait_until("waiting", || {
+            governor.in_use_by(MemoryOwner::WriteWaiter) > 0
+        })
+        .await;
+    assert_eq!(governor.peak_by(MemoryOwner::Query), most);
+    // Neither the body, nor what decoding was given, nor a second charge for the parameters.
+    assert_eq!(fixture.charged(), expected);
+    drop(gate);
+    assert_eq!(answer.await.unwrap().0, StatusCode::OK);
+    fixture
+        .wait_until("released", || fixture.charged() == 0)
+        .await;
+}
+
+#[tokio::test]
+async fn the_room_of_decoding_becomes_the_parameters_charge() {
+    let fixture = Fixture::new("adopted");
+    let governor = fixture.service.governor();
+    let params = HashMap::from([("p".to_owned(), Value::Str("x".repeat(1_000)))]);
+    let expected = param_bytes(&params);
+    let room = governor
+        .try_reserve(MemoryOwner::Query, 100 * expected)
+        .unwrap();
+    let decoded = Parameters::decoded(params, room);
+    assert_eq!(fixture.charged(), expected);
+    // Nothing more is asked for, so a full ceiling does not refuse it.
+    let filler = fixture.leave(0);
+    let held = fixture.charged();
+    let charged = ChargedParams::new(governor, decoded).unwrap();
+    assert_eq!(fixture.charged(), held);
+    drop(charged);
+    assert_eq!(fixture.charged(), held - expected);
+    drop(filler);
+}

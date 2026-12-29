@@ -1184,6 +1184,30 @@ impl WriteSubmissionHandoff {
     }
 }
 
+/// A statement's parameters as it comes with them, and the room they already hold under the memory
+/// ceiling.
+pub(crate) struct Parameters {
+    params: HashMap<String, Value>,
+    room: Option<Reservation>,
+}
+
+impl Parameters {
+    /// `room` is what decoding `params` was given. All of it but what they hold goes back.
+    pub(crate) fn decoded(params: HashMap<String, Value>, mut room: Reservation) -> Self {
+        room.shrink(room.bytes().saturating_sub(param_bytes(&params)));
+        Parameters {
+            params,
+            room: Some(room),
+        }
+    }
+}
+
+impl From<HashMap<String, Value>> for Parameters {
+    fn from(params: HashMap<String, Value>) -> Self {
+        Parameters { params, room: None }
+    }
+}
+
 /// A waiting or running statement's parameters, counted against the memory ceiling for as long as
 /// they are held.
 pub(crate) struct ChargedParams {
@@ -1194,10 +1218,18 @@ pub(crate) struct ChargedParams {
 impl ChargedParams {
     pub(crate) fn new(
         governor: &MemoryGovernor,
-        params: HashMap<String, Value>,
+        params: impl Into<Parameters>,
     ) -> Result<Self, ResourceLimit> {
+        let Parameters { params, room } = params.into();
         let bytes = param_bytes(&params);
-        let charge = governor.try_reserve(MemoryOwner::Query, bytes)?;
+        // What already holds room for them is taken over, so that they are never counted twice.
+        let charge = match room {
+            Some(mut room) => {
+                room.try_grow(bytes.saturating_sub(room.bytes()))?;
+                room
+            }
+            None => governor.try_reserve(MemoryOwner::Query, bytes)?,
+        };
         Ok(Self {
             params,
             charge: Some(charge),
@@ -1891,7 +1923,7 @@ impl WriterLane {
         &self,
         src: String,
         parsed: ParsedStatement,
-        params: HashMap<String, Value>,
+        params: impl Into<Parameters>,
         cancel: CancellationToken,
         deadline: Option<Deadline>,
         request_id: Option<&str>,
@@ -1940,7 +1972,7 @@ impl WriterLane {
         &self,
         src: String,
         parsed: ParsedStatement,
-        params: HashMap<String, Value>,
+        params: impl Into<Parameters>,
         cancel: CancellationToken,
         deadline: Option<Deadline>,
         request_id: Option<&str>,
@@ -2019,7 +2051,7 @@ impl WriterLane {
         &self,
         src: String,
         parsed: ParsedStatement,
-        params: HashMap<String, Value>,
+        params: impl Into<Parameters>,
         cancel: CancellationToken,
         deadline: Option<Deadline>,
         request_id: Option<&str>,
@@ -2061,7 +2093,7 @@ impl WriterLane {
         &self,
         src: String,
         parsed: ParsedStatement,
-        params: HashMap<String, Value>,
+        params: impl Into<Parameters>,
         cancel: CancellationToken,
         deadline: Option<Deadline>,
         request_id: Option<&str>,

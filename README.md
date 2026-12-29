@@ -145,11 +145,11 @@ Defined in [`spec/query-language.md`](spec/query-language.md). Supported, per th
 |---|---|
 | Reading | `MATCH` with `WHERE` (5.2); a node named by `id()` is looked up directly. The parser accepts comma-separated patterns. The binder requires connected patterns and rejects general disjoint ones. It admits specific correlated and uncorrelated cases, for example two independently matched nodes that a following `CREATE` connects with a relationship |
 | Generators | `UNWIND [1, 2, 3] AS x`, `UNWIND $list AS x`, or any list expression without an aggregate; only as the first clause or directly after `WITH` (5.3) |
-| Projection | `WITH` and `RETURN` with `DISTINCT`, `AS`, `ORDER BY`, `SKIP`, `LIMIT` (5.4) |
+| Projection | `WITH` and `RETURN` with `DISTINCT`, `AS`, `ORDER BY`, `SKIP`, `LIMIT`; an item without `AS` is named by its text (5.4) |
 | Writing | `CREATE`, `SET` (property, labels, `=` and `+=` maps), `REMOVE`, `DELETE`, `DETACH DELETE` (5.5) |
 | Indexes | `CREATE INDEX ON :Label(property)` and `DROP INDEX ON :Label(property)` (5.7) |
 | Plans | `EXPLAIN` and `PROFILE` prefixes (5.1) |
-| Expressions | Boolean, comparison, arithmetic, `IS [NOT] NULL`, `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, lists, `+` to join and extend them, parameters (`$name`), function calls (`size()` of a list among them), `CASE` (3) |
+| Expressions | Boolean, comparison, arithmetic, `IS [NOT] NULL`, `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, lists, `+` to join and extend them, parameters (`$name`), function calls, their names in any case (`size()` of a list among them), `CASE` (3) |
 | Not supported | `MERGE`, `CALL`, `OPTIONAL MATCH` (rejected as unsupported, 6.1.1); backtick-quoted names (2.3); among others, `UNION`, `RETURN *`, `count(DISTINCT x)`, `[:A\|B]`, named paths, map literals as values, `x[0]` and a `;` ending the query text sent to the server or the library (3.2, 4, 9) |
 
 A `MATCH` that looks a node up by a value taken from `UNWIND` or `WITH` needs an online index on that

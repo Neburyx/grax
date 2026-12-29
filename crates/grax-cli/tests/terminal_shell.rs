@@ -220,7 +220,7 @@ fn terminal_history_loads_from_file_and_recalls_entry_with_no_warning() {
         .send_line("")
         .unwrap_or_else(|e| panic!("failed to send enter to submit recalled entry: {e}"));
     session
-        .expect(Regex("expr\r?\n1\r?\n"))
+        .expect(Regex("1\r?\n1\r?\n"))
         .unwrap_or_else(|e| panic!("timed out waiting for recalled RETURN 1; result: {e}"));
 
     session
@@ -271,7 +271,7 @@ fn terminal_history_missing_file_emits_no_warning_and_editor_is_usable() {
         .send_line("RETURN 1;")
         .unwrap_or_else(|e| panic!("failed to send query: {e}"));
     session
-        .expect(Regex("expr\r?\n1\r?\n"))
+        .expect(Regex("1\r?\n1\r?\n"))
         .unwrap_or_else(|e| panic!("timed out waiting for query result: {e}"));
 
     session
@@ -345,8 +345,8 @@ fn terminal_history_recalls_single_line_then_multi_line_statements_in_one_sessio
     // physical line), but never to bound a counted span. For that gate to mean anything, the
     // preceding fence's own trailing prompt must already have been consumed --
     // `settle_after_help_fence` below.
-    const RESULT_1: &str = "expr\r?\n1\r?\n";
-    const RESULT_2: &str = "expr\r?\n2\r?\n";
+    const RESULT_1: &str = "1\r?\n1\r?\n";
+    const RESULT_2: &str = "2\r?\n2\r?\n";
     const FENCE_PAT: &str = ":quit - exit the shell\r?\n";
 
     // --- AC1 dispatch ---
@@ -694,7 +694,7 @@ fn terminal_history_persists_across_process_restart() {
         .unwrap_or_else(|e| panic!("session 1: timed out waiting for the initial prompt: {e}"));
     s1.send_line("RETURN 1;")
         .unwrap_or_else(|e| panic!("session 1: failed to send RETURN 1;: {e}"));
-    s1.expect(Regex("expr\r?\n1\r?\n"))
+    s1.expect(Regex("1\r?\n1\r?\n"))
         .unwrap_or_else(|e| panic!("session 1: timed out waiting for RETURN 1; result: {e}"));
     s1.send_line(":quit")
         .unwrap_or_else(|e| panic!("session 1: failed to send :quit: {e}"));
@@ -722,7 +722,7 @@ fn terminal_history_persists_across_process_restart() {
         .unwrap_or_else(|e| panic!("session 2: failed to send up-arrow: {e}"));
     s2.send_line("")
         .unwrap_or_else(|e| panic!("session 2: failed to send enter: {e}"));
-    s2.expect(Regex("expr\r?\n1\r?\n")).unwrap_or_else(|e| {
+    s2.expect(Regex("1\r?\n1\r?\n")).unwrap_or_else(|e| {
         panic!("session 2: timed out waiting for recalled RETURN 1; result: {e}")
     });
     s2.send_line(":quit")
@@ -768,7 +768,7 @@ fn terminal_history_multi_line_statement_persists_as_one_entry_across_restart() 
         .unwrap_or_else(|e| panic!("session 1: timed out waiting for continuation prompt: {e}"));
     s1.send_line("2;")
         .unwrap_or_else(|e| panic!("session 1: failed to send 2;: {e}"));
-    s1.expect(Regex("expr\r?\n2\r?\n"))
+    s1.expect(Regex("2\r?\n2\r?\n"))
         .unwrap_or_else(|e| panic!("session 1: timed out waiting for RETURN\\n2; result: {e}"));
     s1.send_line(":quit")
         .unwrap_or_else(|e| panic!("session 1: failed to send :quit: {e}"));
@@ -795,7 +795,7 @@ fn terminal_history_multi_line_statement_persists_as_one_entry_across_restart() 
         .unwrap_or_else(|e| panic!("session 2: failed to send up-arrow: {e}"));
     s2.send_line("")
         .unwrap_or_else(|e| panic!("session 2: failed to send enter: {e}"));
-    s2.expect(Regex("expr\r?\n2\r?\n")).unwrap_or_else(|e| {
+    s2.expect(Regex("2\r?\n2\r?\n")).unwrap_or_else(|e| {
         panic!("session 2: timed out waiting for recalled RETURN\\n2; result: {e}")
     });
     s2.send_line(":quit")
@@ -852,7 +852,7 @@ fn terminal_history_controlled_load_failure_emits_warning() {
         .send_line("RETURN 1;")
         .unwrap_or_else(|e| panic!("failed to send query: {e}"));
     session
-        .expect(Regex("expr\r?\n1\r?\n"))
+        .expect(Regex("1\r?\n1\r?\n"))
         .unwrap_or_else(|e| panic!("timed out waiting for query result after failed load: {e}"));
 
     session
@@ -912,7 +912,7 @@ fn terminal_history_controlled_save_failure_emits_warning() {
         .send_line("RETURN 1;")
         .unwrap_or_else(|e| panic!("failed to send query: {e}"));
     session
-        .expect(Regex("expr\r?\n1\r?\n"))
+        .expect(Regex("1\r?\n1\r?\n"))
         .unwrap_or_else(|e| panic!("timed out waiting for query result: {e}"));
 
     // :quit triggers save_editor_history → fails → warning emitted before/during exit.
@@ -987,7 +987,7 @@ fn terminal_editing_repairs_a_mistyped_query_before_submission() {
 
     // `\r?\n`: rustyline's raw mode leaves `ONLCR` enabled, so an outgoing `\n` arrives as `\r\n`.
     session
-        .expect(Regex("expr\r?\n1\r?\n"))
+        .expect(Regex("1\r?\n1\r?\n"))
         .unwrap_or_else(|e| panic!("timed out waiting for the corrected result: {e}"));
 
     session
@@ -1101,7 +1101,7 @@ fn terminal_authority_statement_shows_the_warning_exactly_once_and_the_session_s
         .send_line("RETURN 1;")
         .unwrap_or_else(|e| panic!("failed to send a later valid statement: {e}"));
     let caps_later_result = session
-        .expect(Regex(r"expr\r?\n1\r?\n"))
+        .expect(Regex(r"1\r?\n1\r?\n"))
         .unwrap_or_else(|e| panic!("timed out waiting for the later statement's result: {e}"));
     assert!(
         !caps_later_result
@@ -1187,7 +1187,7 @@ fn terminal_ctrl_c_mid_statement_abandons_and_shows_fresh_prompt() {
         .send_line("RETURN 1;")
         .unwrap_or_else(|e| panic!("failed to send RETURN 1; after Ctrl-C: {e}"));
     session
-        .expect(Regex("expr\r?\n1\r?\n"))
+        .expect(Regex("1\r?\n1\r?\n"))
         .unwrap_or_else(|e| panic!("timed out waiting for result after Ctrl-C: {e}"));
 
     session
@@ -1411,7 +1411,7 @@ fn terminal_sigint_cancels_running_read_and_shell_recovers() {
     // Matched through statement 1's footer specifically so the cancellation span captured below starts
     // *after* it -- otherwise the `Rows:` absence assertion would trip over statement 1's own footer
     // rather than proving the cancelled statement rendered none.
-    const LANDMARK: &str = r"expr\r?\n1\r?\n\r?\nRows: 1 \| Elapsed: ";
+    const LANDMARK: &str = r"1\r?\n1\r?\n\r?\nRows: 1 \| Elapsed: ";
 
     session
         .send_line(LONG_READ)
@@ -1448,7 +1448,7 @@ fn terminal_sigint_cancels_running_read_and_shell_recovers() {
         .send_line("RETURN 2;")
         .unwrap_or_else(|e| panic!("failed to send the recovery statement: {e}"));
     session
-        .expect(Regex(r"expr\r?\n2\r?\n"))
+        .expect(Regex(r"2\r?\n2\r?\n"))
         .unwrap_or_else(|e| panic!("timed out waiting for the recovery statement's result: {e}"));
 
     session
@@ -1511,7 +1511,7 @@ fn terminal_sigint_cancels_a_statement_inside_an_active_transaction_and_shell_re
     // moved on to dispatching the long write before Ctrl-C is sent.
     const LONG_WRITE_LINE: &str =
         "RETURN 1; MATCH (a:F)-[:R]->(b:F)-[:R]->(c:F)-[:R]->(d:F) SET d.touched = true;";
-    const LANDMARK: &str = r"expr\r?\n1\r?\n\r?\nRows: 1 \| Elapsed: ";
+    const LANDMARK: &str = r"1\r?\n1\r?\n\r?\nRows: 1 \| Elapsed: ";
 
     session
         .send_line(LONG_WRITE_LINE)
@@ -1574,7 +1574,7 @@ fn terminal_sigint_cancels_a_statement_inside_an_active_transaction_and_shell_re
         .send_line("RETURN 3;")
         .unwrap_or_else(|e| panic!("failed to send the recovery statement: {e}"));
     session
-        .expect(Regex(r"expr\r?\n3\r?\n"))
+        .expect(Regex(r"3\r?\n3\r?\n"))
         .unwrap_or_else(|e| panic!("timed out waiting for the recovery statement's result: {e}"));
 
     session
@@ -1635,7 +1635,7 @@ fn terminal_sigint_poisons_the_block_and_admin_commands_mid_poisoned_block_stay_
     // before Ctrl-C is sent.
     const LONG_WRITE_LINE: &str =
         "RETURN 1; MATCH (a:F)-[:R]->(b:F)-[:R]->(c:F)-[:R]->(d:F) SET d.touched = true;";
-    const LANDMARK: &str = r"expr\r?\n1\r?\n\r?\nRows: 1 \| Elapsed: ";
+    const LANDMARK: &str = r"1\r?\n1\r?\n\r?\nRows: 1 \| Elapsed: ";
 
     session
         .send_line(LONG_WRITE_LINE)
@@ -1699,7 +1699,7 @@ fn terminal_sigint_poisons_the_block_and_admin_commands_mid_poisoned_block_stay_
         .send_line("RETURN 3;")
         .unwrap_or_else(|e| panic!("failed to send the recovery statement: {e}"));
     session
-        .expect(Regex(r"expr\r?\n3\r?\n"))
+        .expect(Regex(r"3\r?\n3\r?\n"))
         .unwrap_or_else(|e| panic!("timed out waiting for the recovery statement's result: {e}"));
 
     session
@@ -1758,7 +1758,7 @@ fn terminal_dumb_sigint_cancels_running_read_and_idle_press_is_inert() {
         .send_line("RETURN 1; MATCH (a:F)-[:R]->(b:F)-[:R]->(c:F)-[:R]->(d:F) RETURN d.id;")
         .unwrap_or_else(|e| panic!("failed to send the two-statement line: {e}"));
     session
-        .expect(Regex(r"expr\r?\n1\r?\n\r?\nRows: 1 \| Elapsed: "))
+        .expect(Regex(r"1\r?\n1\r?\n\r?\nRows: 1 \| Elapsed: "))
         .unwrap_or_else(|e| panic!("timed out waiting for the landmark statement's result: {e}"));
 
     session
@@ -1804,7 +1804,7 @@ fn terminal_dumb_sigint_cancels_running_read_and_idle_press_is_inert() {
         .send_line("RETURN 2;")
         .unwrap_or_else(|e| panic!("failed to send a statement after the idle Ctrl-C: {e}"));
     session
-        .expect(Regex(r"expr\r?\n2\r?\n"))
+        .expect(Regex(r"2\r?\n2\r?\n"))
         .unwrap_or_else(|e| panic!("timed out waiting for a result after the idle Ctrl-C: {e}"));
 
     session
@@ -1875,7 +1875,7 @@ fn terminal_same_line_second_statement_sigint_recovers_without_stale_cancel() {
     // post-residual recovery (4) below, so neither a replay nor a spurious echo can pass for it.
     const THREE_STMTS: &str =
         "RETURN 1; MATCH (a:F)-[:R]->(b:F)-[:R]->(c:F)-[:R]->(d:F) RETURN d.id; RETURN 3;";
-    const LANDMARK: &str = r"expr\r?\n1\r?\n\r?\nRows: 1 \| Elapsed: ";
+    const LANDMARK: &str = r"1\r?\n1\r?\n\r?\nRows: 1 \| Elapsed: ";
 
     session
         .send_line(THREE_STMTS)
@@ -1896,14 +1896,12 @@ fn terminal_same_line_second_statement_sigint_recovers_without_stale_cancel() {
     // result and prints no error diagnostic. dispatch_line continues to gen3 (RETURN 3).
     // Statement 3 comes from the residual queue with a fresh generation (AC3). Its result
     // appearing proves no stale cancel state from gen2 leaked into gen3.
-    let caps_gen3 = session
-        .expect(Regex(r"expr\r?\n3\r?\n"))
-        .unwrap_or_else(|e| {
-            panic!(
-                "timed out waiting for the third residual statement's result: {e} \
+    let caps_gen3 = session.expect(Regex(r"3\r?\n3\r?\n")).unwrap_or_else(|e| {
+        panic!(
+            "timed out waiting for the third residual statement's result: {e} \
              (stale cancellation from gen2 may have reached gen3)"
-            )
-        });
+        )
+    });
     // Statement 1's footer was consumed by LANDMARK, so any "Rows:" here would be gen2's.
     // gen2 was cancelled (CancellationWon); its result must be suppressed.
     let intervening = String::from_utf8_lossy(caps_gen3.as_bytes());
@@ -1920,11 +1918,9 @@ fn terminal_same_line_second_statement_sigint_recovers_without_stale_cancel() {
     session
         .send_line("RETURN 4;")
         .unwrap_or_else(|e| panic!("failed to send the post-residual recovery statement: {e}"));
-    session
-        .expect(Regex(r"expr\r?\n4\r?\n"))
-        .unwrap_or_else(|e| {
-            panic!("timed out waiting for the post-residual recovery statement's result: {e}")
-        });
+    session.expect(Regex(r"4\r?\n4\r?\n")).unwrap_or_else(|e| {
+        panic!("timed out waiting for the post-residual recovery statement's result: {e}")
+    });
 
     session
         .send_line(":quit")
@@ -2307,7 +2303,7 @@ fn terminal_invalid_format_selection_is_actionable_and_preserves_session_state()
     // --- The preserved format still renders JSON, exactly once, with the exact expected payload
     // for `RETURN 1` -- a wrong fallback to `Table` would silently produce table output instead
     // and this exact pattern would never match. ---
-    const JSON_RESULT_PAT: &str = r#"\{"format_version":3,"handle":null,"effective_deadline":null,"body":\{"kind":"rows","columns":\["expr"\],"rows":\[\[1\]\],"stats":\{"rows_returned":1\}\}\}"#;
+    const JSON_RESULT_PAT: &str = r#"\{"format_version":3,"handle":null,"effective_deadline":null,"body":\{"kind":"rows","columns":\["1"\],"rows":\[\[1\]\],"stats":\{"rows_returned":1\}\}\}"#;
     settle_after_help_fence(&mut session);
     session
         .send_line("RETURN 1;")
@@ -2449,7 +2445,7 @@ fn terminal_invalid_timing_selection_is_actionable_and_preserves_session_state()
     // own trailing "grax> " prompts, which a bare `.expect("grax> ")` here would otherwise match
     // instead of the fresh one following this statement's own rendering.
     session
-        .expect(Regex(r"expr\r?\n1\r?\n"))
+        .expect(Regex(r"1\r?\n1\r?\n"))
         .unwrap_or_else(|e| panic!("timed out waiting for RETURN 1;'s own row content: {e}"));
     let captured = session
         .expect("grax> ")
@@ -2510,7 +2506,7 @@ fn terminal_sigint_cancels_a_sourced_statement_and_source_unwinds_cleanly() {
 
     // Matched through the landmark statement's own footer, exactly as the interactive-line
     // version does, so the cancellation span captured below starts after it.
-    const LANDMARK: &str = r"expr\r?\n1\r?\n\r?\nRows: 1 \| Elapsed: ";
+    const LANDMARK: &str = r"1\r?\n1\r?\n\r?\nRows: 1 \| Elapsed: ";
 
     session
         .send_line(format!(":source {}", script_path.to_str().unwrap()))
@@ -2552,7 +2548,7 @@ fn terminal_sigint_cancels_a_sourced_statement_and_source_unwinds_cleanly() {
         .send_line("RETURN 2;")
         .unwrap_or_else(|e| panic!("failed to send the recovery statement: {e}"));
     session
-        .expect(Regex(r"expr\r?\n2\r?\n"))
+        .expect(Regex(r"2\r?\n2\r?\n"))
         .unwrap_or_else(|e| panic!("timed out waiting for the recovery statement's result: {e}"));
 
     session
@@ -2611,7 +2607,7 @@ fn terminal_sigint_during_source_runs_nothing_more_of_the_script() {
         .send_line(format!(":source {}", outer_path.to_str().unwrap()))
         .unwrap_or_else(|e| panic!("failed to send :source: {e}"));
     session
-        .expect(Regex(r"expr\r?\n1\r?\n\r?\nRows: 1 \| Elapsed: "))
+        .expect(Regex(r"1\r?\n1\r?\n\r?\nRows: 1 \| Elapsed: "))
         .unwrap_or_else(|e| panic!("timed out waiting for the sourced landmark's result: {e}"));
     session
         .send("\x03")
@@ -2778,7 +2774,7 @@ fn terminal_sigint_during_a_switch_stops_the_script() {
         .send_line(format!(":source {}", script_path.to_str().unwrap()))
         .unwrap_or_else(|e| panic!("failed to send :source: {e}"));
     session
-        .expect(Regex(r"expr\r?\n1\r?\n\r?\nRows: 1 \| Elapsed: "))
+        .expect(Regex(r"1\r?\n1\r?\n\r?\nRows: 1 \| Elapsed: "))
         .unwrap_or_else(|e| panic!("timed out waiting for the sourced landmark's result: {e}"));
     session
         .send("\x03")
@@ -4185,7 +4181,7 @@ fn terminal_remote_read_ctrl_c_bounds_partial_body_abandonment_across_every_form
 /// real, successful `:connect` follows; a single up-arrow + Enter then recalls that SAME history entry
 /// and resubmits it -- now against the NEW remote target, rendering the scripted server's own
 /// deliberately distinct canned value (`n=42`, wire-style output unmistakably NOT embedded's own
-/// `expr\r?\n1\r?\n` shape) -- proving both that history recall survived the switch and that the
+/// `1\r?\n1\r?\n` shape) -- proving both that history recall survived the switch and that the
 /// recalled statement reached the newly selected target specifically. A SECOND, separate process
 /// started with the SAME `GRAX_HISTORY_FILE` then recalls the identical entry and gets a real rendered
 /// result, proving `:quit` saved it to the ONE configured history file despite the mid-session switch.
@@ -4219,7 +4215,7 @@ fn terminal_history_persists_across_a_successful_switch_and_resubmits_against_th
         .send_line("RETURN 1;")
         .unwrap_or_else(|e| panic!("failed to send RETURN 1; over the PTY: {e}"));
     session
-        .expect(Regex(r"expr\r?\n1\r?\n"))
+        .expect(Regex(r"1\r?\n1\r?\n"))
         .unwrap_or_else(|e| panic!("timed out waiting for the embedded RETURN 1; result: {e}"));
     // Consume this statement's own trailing prompt before switching -- same real test bug as the
     // sibling switch test above, and the same reason this test intermittently burned its full 90s
@@ -4289,11 +4285,9 @@ fn terminal_history_persists_across_a_successful_switch_and_resubmits_against_th
     session2
         .send_line("")
         .unwrap_or_else(|e| panic!("session 2: failed to send enter: {e}"));
-    session2
-        .expect(Regex(r"expr\r?\n1\r?\n"))
-        .unwrap_or_else(|e| {
-            panic!("session 2: timed out waiting for the recalled RETURN 1; result: {e}")
-        });
+    session2.expect(Regex(r"1\r?\n1\r?\n")).unwrap_or_else(|e| {
+        panic!("session 2: timed out waiting for the recalled RETURN 1; result: {e}")
+    });
     session2
         .send_line(":quit")
         .unwrap_or_else(|e| panic!("session 2: failed to send :quit: {e}"));
@@ -4400,7 +4394,7 @@ fn terminal_sigint_cancels_a_running_embedded_statement_after_a_switch_and_no_se
     // Start a demonstrably running embedded statement.
     const LONG_READ: &str =
         "RETURN 1; MATCH (a:F)-[:R]->(b:F)-[:R]->(c:F)-[:R]->(d:F) RETURN d.id;";
-    const LANDMARK: &str = r"expr\r?\n1\r?\n\r?\nRows: 1 \| Elapsed: ";
+    const LANDMARK: &str = r"1\r?\n1\r?\n\r?\nRows: 1 \| Elapsed: ";
     session
         .send_line(LONG_READ)
         .unwrap_or_else(|e| panic!("failed to send the two-statement line: {e}"));
@@ -4456,7 +4450,7 @@ fn terminal_sigint_cancels_a_running_embedded_statement_after_a_switch_and_no_se
         .send_line("RETURN 2;")
         .unwrap_or_else(|e| panic!("failed to send the recovery statement: {e}"));
     session
-        .expect(Regex(r"expr\r?\n2\r?\n"))
+        .expect(Regex(r"2\r?\n2\r?\n"))
         .unwrap_or_else(|e| panic!("timed out waiting for the recovery statement's result: {e}"));
 
     session
@@ -4598,7 +4592,7 @@ fn terminal_cancellation_leaves_switching_and_shutdown_request_quiescent() {
         .send_line("RETURN 7;")
         .unwrap_or_else(|e| panic!("failed to send the embedded statement: {e}"));
     session
-        .expect(Regex(r"expr\r?\n7\r?\n"))
+        .expect(Regex(r"7\r?\n7\r?\n"))
         .unwrap_or_else(|e| panic!("timed out waiting for the embedded result: {e}"));
     // Consume this statement's OWN following prompt before sending the next command (round-1 review
     // finding). Without this, the `expect` after `:connect` below would immediately match this stale
@@ -4714,7 +4708,7 @@ fn terminal_open_session_reaches_administration_plan_and_transaction_commands_an
         .send_line("RETURN 1;")
         .unwrap_or_else(|e| panic!("failed to send RETURN 1;: {e}"));
     session
-        .expect(Regex(r"expr\r?\n1\r?\n"))
+        .expect(Regex(r"1\r?\n1\r?\n"))
         .unwrap_or_else(|e| panic!("timed out waiting for RETURN 1;'s own row content: {e}"));
     let captured = session
         .expect("grax> ")
@@ -5074,11 +5068,9 @@ mod phase6_gate {
         session
             .send_line("1;")
             .unwrap_or_else(|e| panic!("failed to send the second physical line: {e}"));
-        session
-            .expect(Regex(r"expr\r?\n1\r?\n"))
-            .unwrap_or_else(|e| {
-                panic!("timed out waiting for the multi-line statement's result: {e}")
-            });
+        session.expect(Regex(r"1\r?\n1\r?\n")).unwrap_or_else(|e| {
+            panic!("timed out waiting for the multi-line statement's result: {e}")
+        });
 
         // A fence (`:help`) drained through its own trailing prompt, exactly like the established
         // multi-line precedent, so the up-arrow below cannot land on an already-buffered prompt.
@@ -5099,11 +5091,9 @@ mod phase6_gate {
         session
             .send_line("")
             .unwrap_or_else(|e| panic!("failed to send enter for history recall: {e}"));
-        session
-            .expect(Regex(r"expr\r?\n1\r?\n"))
-            .unwrap_or_else(|e| {
-                panic!("timed out waiting for the recalled statement's result: {e}")
-            });
+        session.expect(Regex(r"1\r?\n1\r?\n")).unwrap_or_else(|e| {
+            panic!("timed out waiting for the recalled statement's result: {e}")
+        });
 
         // A fence (`:help`) drained through its own trailing prompt, exactly like the fence
         // between phases 1 and 2: without it, the `:connect` switch below sends its own next line
@@ -5575,7 +5565,7 @@ mod phase6_boundary {
             .unwrap_or_else(|e| panic!("timed out waiting for the initial prompt: {e}"));
         transcript.extend_from_slice(initial.as_bytes());
 
-        const RESULT_1: &str = "expr\r?\n1\r?\n";
+        const RESULT_1: &str = "1\r?\n1\r?\n";
         const FENCE_PAT: &str = ":quit - exit the shell\r?\n";
 
         // A mistyped, then corrected, then submitted statement -- exercises ordinary character

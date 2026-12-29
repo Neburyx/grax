@@ -1011,3 +1011,44 @@ async fn a_stored_list_too_large_to_return_is_read_element_by_element() {
     let sent: Vec<_> = items.iter().map(proto::wire_cell_to_value).collect();
     assert_eq!(column, sent);
 }
+
+/// The column names of a stream's header over gRPC.
+fn grpc_columns(outcome: &grpc::GrpcOutcome) -> Vec<String> {
+    let first = outcome.decode_all::<proto::RowBatch>().remove(0);
+    match first.body {
+        Some(proto::row_batch::Body::Header(header)) => header.columns,
+        other => panic!("not a header: {other:?}"),
+    }
+}
+
+/// An item without an alias is named by its text, which is cut, and whose blanks are one: a long
+/// item does not make a header over the cap. Enough long names still do.
+#[tokio::test(flavor = "current_thread")]
+async fn column_names_from_source_text_keep_a_header_under_the_cap() {
+    let config = ServerConfig {
+        max_batch_bytes: 4096,
+        ..ServerConfig::default()
+    };
+    let served = Served::start("column-names", WriteLimits::default(), config, 1, None);
+    let long = format!("size(['{}'])", "a".repeat(5_000));
+    let cut = format!("{}...", &long[..1021]);
+    let spaced = format!("1 +{}1", " ".repeat((1 << 20) + 1));
+    for (item, name) in [(&long, cut.as_str()), (&spaced, "1 + 1")] {
+        let statement = format!("RETURN {item}");
+        for framing in [WireFramingPreference::Json, WireFramingPreference::Ndjson] {
+            let (status, body, _) = served.http(&statement, framing).await;
+            assert_eq!(status, StatusCode::OK, "{name}");
+            assert!(body.contains(&format!("[\"{name}\"]")), "{body}");
+        }
+        let outcome = served.grpc(&statement).await;
+        assert_eq!(outcome.status, tonic::Code::Ok, "{name}");
+        assert_eq!(grpc_columns(&outcome), [name]);
+    }
+
+    let statement = format!("RETURN {}", [long.as_str(); 5].join(", "));
+    let (status, body, _) = served.http(&statement, WireFramingPreference::Ndjson).await;
+    served.assert_http("header", status, &body, OVERFLOW, Shape::Document);
+    let outcome = served.grpc(&statement).await;
+    served.assert_grpc("header", &outcome, OVERFLOW);
+    served.assert_still_serves().await;
+}

@@ -398,6 +398,12 @@ with   := WITH   [DISTINCT] item (',' item)* [ORDER BY order (',' order)*] [SKIP
 item   := expr [AS ident]        order := expr [ASC | DESC]
 ```
 
+- An item without `AS` is named by its source text, from its first token to its last. Outside string literals, every
+  run of blanks and comments is one space; inside them the text is as written, except that each control character is a
+  space. A name of more than 1,024 bytes is cut between characters and ends in `...`, 1,024 bytes at most in all. An
+  alias is taken as written and is not cut. Two items without an alias may have equal names. The name is display only:
+  `WITH` still needs `AS` for anything but a variable. A header that holds enough long names can pass a server's cap on
+  one response message, which fails the read, also when its rows are small. [Grax decision]
 - At least one item is required. `SKIP` and `LIMIT` take any expression syntactically (for example a
   parameter); binding rejects a variable or an aggregate call in them. [oC]
 - In `WITH` the `WHERE` comes last, after `ORDER BY`, `SKIP`, `LIMIT`. [oC]
@@ -510,8 +516,8 @@ All of this is [Grax decision (§9.14)] (openCypher defines no abstract syntax o
 ### 5.10 Functions and evaluation
 
 - The scalar functions are `id`, `labels`, `type`, `keys`, `properties`, `coalesce` and `size`; the aggregates
-  are `count`, `collect`, `sum`, `avg`, `min` and `max`. Names are case-sensitive; another name is an
-  unknown-function error, and `*` as the argument of any name but `count` is an invalid query. A scalar function other than `coalesce` given the wrong number of arguments yields
+  are `count`, `collect`, `sum`, `avg`, `min` and `max`. These names are matched ignoring ASCII case; another name is an
+  unknown-function error, reported as written, and `*` as the argument of any name but `count` is an invalid query. A scalar function other than `coalesce` given the wrong number of arguments yields
   `NULL`, except where a writing statement fails instead (`value-semantics.md` §2).
 - `size(list)` is the number of elements in a list, and `NULL` for `NULL`. A value of any other
   type, a string included, or the wrong number of arguments yields `NULL`, except where a writing

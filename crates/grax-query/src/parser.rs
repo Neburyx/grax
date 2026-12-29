@@ -26,6 +26,7 @@
 //! projections, `ORDER BY`/`SKIP`/`LIMIT`).
 
 use crate::ast::{balanced_chain, BinaryOp, Expr, ExprKind, UnaryOp};
+use crate::bind::{AGGREGATE_FUNCTIONS, SCALAR_FUNCTIONS};
 use crate::lexer::{lex, LexError, Token, TokenKind};
 use crate::pattern::{Direction, NodePattern, PatternPath, RelPattern, VarLength};
 use crate::span::Span;
@@ -167,6 +168,7 @@ pub fn parse_statement(src: &str) -> Result<ParsedStatement, ParseError> {
         });
     }
     let mut parser = Parser::new(&tokens);
+    parser.source = src;
     let start = parser.peek_span().start;
     let modifier = if parser.eat(&TokenKind::Explain) {
         Some(StatementModifier::Explain)
@@ -185,6 +187,39 @@ pub fn parse_statement(src: &str) -> Result<ParsedStatement, ParseError> {
     })
 }
 
+/// The longest column name made from source text, in bytes.
+const MAX_COLUMN_NAME: usize = 1024;
+
+/// The column name of the item `tokens` spell: the text of each, with one space where blanks or
+/// comments part two. A control character, which only a string can hold, becomes a space. A name
+/// over [`MAX_COLUMN_NAME`] bytes is cut at a character and ends in `...`.
+fn column_text(source: &str, tokens: &[Token]) -> String {
+    const CUT: &str = "...";
+    let mut name = String::new();
+    let mut last_end = None;
+    for token in tokens {
+        if last_end.is_some_and(|end| end < token.span.start) {
+            name.push(' ');
+        }
+        last_end = Some(token.span.end);
+        let text = source
+            .get(token.span.start..token.span.end)
+            .unwrap_or_default();
+        let shown = text.chars().map(|c| if c.is_control() { ' ' } else { c });
+        name.extend(shown.take(MAX_COLUMN_NAME + 1));
+        if name.len() > MAX_COLUMN_NAME {
+            let mut at = MAX_COLUMN_NAME - CUT.len();
+            while !name.is_char_boundary(at) {
+                at -= 1;
+            }
+            name.truncate(at);
+            name.push_str(CUT);
+            break;
+        }
+    }
+    name
+}
+
 /// The parsed pieces `RETURN`/`WITH` share, before either clause adds what comes after (nothing,
 /// for `RETURN`; a trailing `WHERE`, for `WITH`) — see [`Parser::parse_projection_body`].
 struct ProjectionBody {
@@ -201,6 +236,8 @@ struct ProjectionBody {
 /// this is deliberately not just a private implementation detail of [`parse_expr`].
 pub(crate) struct Parser<'t> {
     tokens: &'t [Token],
+    /// The text the tokens were lexed from, for column names; empty without one.
+    source: &'t str,
     pos: usize,
     /// Current recursion depth through [`Parser::parse_expr_node`] — see [`MAX_EXPR_DEPTH`].
     depth: usize,
@@ -214,6 +251,7 @@ impl<'t> Parser<'t> {
     pub(crate) fn new(tokens: &'t [Token]) -> Self {
         Parser {
             tokens,
+            source: "",
             pos: 0,
             depth: 0,
             operators: 0,
@@ -751,6 +789,12 @@ impl<'t> Parser<'t> {
         name: String,
         start: usize,
     ) -> Result<(Expr, usize), ParseError> {
+        // A known function is named in any case, and held as `bind` spells it.
+        let known = SCALAR_FUNCTIONS.iter().chain(AGGREGATE_FUNCTIONS);
+        let name = match known.into_iter().find(|f| f.eq_ignore_ascii_case(&name)) {
+            Some(known) => known.to_string(),
+            None => name,
+        };
         let at = self.expect_kind(&TokenKind::LParen)?;
         let mut args = Vec::new();
         let mut height = 0;
@@ -1463,9 +1507,11 @@ impl<'t> Parser<'t> {
 
     /// `expr (AS alias)?`.
     fn parse_return_item(&mut self) -> Result<ReturnItem, ParseError> {
+        let first = self.pos;
         let expr = self.parse_expr_bp(0)?;
         let start = expr.span.start;
         let mut end = expr.span.end;
+        let after = self.pos;
         let alias = if self.eat(&TokenKind::As) {
             let (name, name_end) = self.expect_ident()?;
             end = name_end;
@@ -1473,9 +1519,14 @@ impl<'t> Parser<'t> {
         } else {
             None
         };
+        let written = match alias {
+            Some(_) => String::new(),
+            None => column_text(self.source, &self.tokens[first..after]),
+        };
         Ok(ReturnItem {
             expr,
             alias,
+            written,
             span: Span::new(start, end),
         })
     }

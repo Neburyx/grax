@@ -4385,7 +4385,7 @@ fn plain_eof_with_incomplete_residual_after_a_dispatched_statement_reports_incom
     );
 
     let stdout = String::from_utf8(output.stdout).expect("stdout should be valid UTF-8");
-    let expected_prefix = "expr\n1\n\nRows: 1 | Elapsed: ";
+    let expected_prefix = "1\n1\n\nRows: 1 | Elapsed: ";
     assert!(
         stdout.starts_with(expected_prefix),
         "unexpected stdout: {stdout:?}"
@@ -5045,7 +5045,7 @@ fn indexes_command_lists_a_created_index_with_resolved_names() {
          {stdout:?}"
     );
     assert!(
-        stdout.contains("expr\n1\n\nRows: 1 | Elapsed: "),
+        stdout.contains("1\n1\n\nRows: 1 | Elapsed: "),
         "expected the subsequent RETURN 1; statement's own rendered table, not merely some '1' \
          character (which Indexes (1): would already satisfy), got: {stdout:?}"
     );
@@ -5233,7 +5233,7 @@ fn index_job_command_reports_not_found_for_a_genuinely_pruned_id() {
 
     let stdout = String::from_utf8(output.stdout).expect("stdout should be valid UTF-8");
     assert!(
-        stdout.contains("expr\n1\n\nRows: 1 | Elapsed: "),
+        stdout.contains("1\n1\n\nRows: 1 | Elapsed: "),
         "expected the subsequent statement to still execute after the not-found result, got: \
          {stdout:?}"
     );
@@ -6448,7 +6448,7 @@ fn shell_remains_usable_after_source_failure() {
     let stdout = String::from_utf8(output.stdout).expect("stdout should be valid UTF-8");
     assert_eq!(
         stdout.matches("2024").count(),
-        1,
+        2, // the column's name and its one value
         "expected the following top-level statement to execute normally, got: {stdout:?}"
     );
 
@@ -6517,7 +6517,7 @@ fn command_statement_executes_once_and_renders_a_result() {
     assert!(output.status.success());
     assert_eq!(output.stderr, b"");
     let stdout = String::from_utf8(output.stdout).expect("stdout should be valid UTF-8");
-    let expected_prefix = "expr\n1\n\nRows: 1 | Elapsed: ";
+    let expected_prefix = "1\n1\n\nRows: 1 | Elapsed: ";
     assert!(
         stdout.starts_with(expected_prefix),
         "unexpected stdout: {stdout:?}"
@@ -6753,12 +6753,12 @@ fn command_statement_never_reads_or_falls_through_to_stdin() {
     assert!(output.status.success());
     assert_eq!(output.stderr, b"");
     let stdout = String::from_utf8(output.stdout).expect("stdout should be valid UTF-8");
-    // If the piped `RETURN 2;` were ever dispatched, its own render would start with "expr\n2\n" --
+    // If the piped `RETURN 2;` were ever dispatched, its own render would start with "2\n2\n" --
     // checking for the complete one-statement shape (starts with the `-c` statement's own render,
     // ends with exactly one elapsed value and nothing else) proves no second render occurred,
     // without the false positive a bare `contains('2')` would produce against the elapsed-time
     // value itself (e.g. "126.125µs" contains the digit '2').
-    let expected_prefix = "expr\n1\n\nRows: 1 | Elapsed: ";
+    let expected_prefix = "1\n1\n\nRows: 1 | Elapsed: ";
     assert!(
         stdout.starts_with(expected_prefix),
         "unexpected stdout: {stdout:?}"
@@ -8043,7 +8043,7 @@ fn begin_then_a_genuine_execution_failure_poisons_the_block_and_rollback_recover
 
     let stdout = String::from_utf8(output.stdout).expect("stdout should be valid UTF-8");
     assert!(
-        stdout.starts_with("expr\n3\n\nRows: 1 | Elapsed: "),
+        stdout.starts_with("3\n3\n\nRows: 1 | Elapsed: "),
         "expected the post-:rollback statement to succeed and render, proving the shell is \
          genuinely usable again, got: {stdout:?}"
     );
@@ -8496,7 +8496,7 @@ fn begin_then_indexes_and_index_job_read_the_same_committed_state_and_the_transa
          before and during the active transaction, got: {stdout:?}"
     );
     assert!(
-        stdout.contains("expr\n99\n\nRows: 1 | Elapsed: "),
+        stdout.contains("99\n99\n\nRows: 1 | Elapsed: "),
         "expected the plain statement after the mid-transaction admin calls to still execute, \
          proving the transaction is still alive, got: {stdout:?}"
     );
@@ -8587,7 +8587,7 @@ fn begin_then_all_three_administration_commands_read_committed_state_and_the_tra
     // The transaction is still alive after all three admin calls: the plain statement succeeds,
     // and the eventual :commit succeeds (no error text anywhere in stderr, checked above).
     assert!(
-        stdout.contains("expr\n99\n\nRows: 1 | Elapsed: "),
+        stdout.contains("99\n99\n\nRows: 1 | Elapsed: "),
         "expected the plain statement after the mid-transaction admin calls to still execute, \
          proving the transaction is still alive, got: {stdout:?}"
     );

@@ -60,8 +60,8 @@ use crate::bind::{
     NodeBinding, Slot,
 };
 use crate::eval::{
-    eval, eval_predicate, held_value, prop_matches, property_of, read_edge_prop, read_node_prop,
-    Control, EvalCtx, InSets, ParameterSets, ValueLimits,
+    eval, eval_predicate, operand, prop_matches, property_of, read_edge_prop, read_node_prop,
+    Control, EvalCtx, InSets, Operand, ParameterSets, ValueLimits,
 };
 use crate::explain::render_plan_with_caps;
 use crate::idlookup::IdSource;
@@ -4719,9 +4719,9 @@ where
             };
             control.tick(1)?;
             // What is already held is admitted before it is copied.
-            match held_value(&items[index], frame, &ectx) {
-                Some(held) => admit.admit(ListItem::Held(held)),
-                None => admit.admit(ListItem::Made(eval(&items[index], frame, &ectx)?)),
+            match operand(&items[index], frame, &ectx)? {
+                Operand::Held(held) => admit.admit(ListItem::Held(held)),
+                Operand::Made(cell) => admit.admit(ListItem::Made(cell)),
             }
         })
     }
@@ -5955,24 +5955,9 @@ fn rel_ty(rt: &BoundRelType) -> Option<RelTypeId> {
     }
 }
 
-/// The output column name for a `RETURN` item: its explicit alias, else a best-effort rendering of
-/// the expression (a bare variable or property access reads naturally; anything else is labelled
-/// generically — Cypher's exact auto-naming of computed columns is not part of v1's locked scope).
+/// The output column name for a `RETURN` item: its alias, else its source text.
 fn column_name(item: &ReturnItem) -> String {
-    if let Some(a) = &item.alias {
-        return a.clone();
-    }
-    render_name(&item.expr)
-}
-
-fn render_name(expr: &Expr) -> String {
-    match &expr.kind {
-        ExprKind::Variable(n) => n.clone(),
-        ExprKind::PropertyAccess(base, key) => format!("{}.{}", render_name(base), key),
-        ExprKind::Parameter(n) => format!("${n}"),
-        ExprKind::FunctionCall { name, .. } => format!("{name}(...)"),
-        _ => "expr".to_string(),
-    }
+    item.alias.clone().unwrap_or_else(|| item.written.clone())
 }
 
 /// The slot a `WITH` item projects into in the next segment's scope, or `None` if the alias/name is
@@ -5986,11 +5971,9 @@ fn target_slot(item: &ReturnItem, next_scope: &BTreeMap<String, Slot>) -> Option
     next_scope.get(name).map(|s| s.0)
 }
 
-/// [`column_name`] for an [`AggregateItem`] (an alias, else a best-effort rendering of its expr).
+/// [`column_name`] for an [`AggregateItem`].
 fn agg_column_name(item: &AggregateItem) -> String {
-    item.alias
-        .clone()
-        .unwrap_or_else(|| render_name(&item.expr))
+    item.alias.clone().unwrap_or_else(|| item.written.clone())
 }
 
 /// [`target_slot`] for an [`AggregateItem`] — the next-segment slot a `WITH` aggregate column

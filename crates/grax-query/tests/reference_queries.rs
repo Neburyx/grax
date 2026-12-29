@@ -180,6 +180,7 @@ impl Session {
             rendered.sort();
         }
         self.lines.push(format!("outcome {kind}"));
+        let columns: Vec<&str> = columns.iter().map(|c| recorded_name(c)).collect();
         self.lines.push(format!("columns {}", columns.join(",")));
         self.lines.push(format!(
             "compare {}",
@@ -197,6 +198,20 @@ impl Session {
         drop(db);
         target.cleanup().expect("cleanup");
         lines
+    }
+}
+
+/// The references of the `sum_avg` and `min_max_collect` rows were recorded when a column without
+/// an alias was named `f(...)` and not by its text. They stay as recorded, so those names are
+/// mapped back.
+fn recorded_name(column: &str) -> &str {
+    match column {
+        "sum(p.age)" | "sum(p.score)" => "sum(...)",
+        "avg(p.age)" | "avg(p.score)" => "avg(...)",
+        "min(p.age)" => "min(...)",
+        "max(p.age)" => "max(...)",
+        "collect(p.name)" => "collect(...)",
+        other => other,
     }
 }
 

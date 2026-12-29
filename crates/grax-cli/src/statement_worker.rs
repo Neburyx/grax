@@ -1440,12 +1440,12 @@ mod tests {
             WorkerOutcome::Rendered(RenderedStatement { rendered, .. }) => {
                 // The exact rendering for `RETURN 1` (confirmed against
                 // `local_open_dispatch.rs`'s own `plain_eof_with_incomplete_residual_...` test,
-                // which pins the identical statement's output): a one-column table headed `expr`
+                // which pins the identical statement's output): a one-column table headed `1`
                 // with the single row `1`, then the blank-line-separated row-count footer. A
                 // looser `contains('1')` check would also match the footer's own "Rows: 1" text
                 // regardless of the actual returned value, so the full prefix is asserted here.
                 assert!(
-                    rendered.starts_with("expr\n1\n\nRows: 1 | Elapsed: "),
+                    rendered.starts_with("1\n1\n\nRows: 1 | Elapsed: "),
                     "expected the RETURN 1 result in the rendering, got: {rendered:?}"
                 );
             }
@@ -1527,7 +1527,7 @@ mod tests {
 
         match handle.join().expect("the worker must not panic") {
             WorkerOutcome::Rendered(RenderedStatement { rendered, .. }) => assert!(
-                rendered.starts_with("expr\n1\n\nRows: 1 | Elapsed: "),
+                rendered.starts_with("1\n1\n\nRows: 1 | Elapsed: "),
                 "expected the RETURN 1 result in the rendering, got: {rendered:?}"
             ),
             WorkerOutcome::Failed(diagnostic) => panic!(
@@ -1859,7 +1859,7 @@ mod tests {
         match handle.join().expect("gen1 worker must not panic") {
             WorkerOutcome::Rendered(RenderedStatement { rendered, .. }) => {
                 assert!(
-                    rendered.starts_with("expr\n1\n\nRows: 1 | Elapsed: "),
+                    rendered.starts_with("1\n1\n\nRows: 1 | Elapsed: "),
                     "expected the RETURN 1 result table and footer exactly once, got: {rendered:?}"
                 );
             }
@@ -2183,7 +2183,7 @@ mod tests {
         );
         match handle_b.join().expect("worker must not panic") {
             WorkerOutcome::Rendered(RenderedStatement { rendered, .. }) => assert!(
-                rendered.starts_with("expr\n1\n\nRows: 1 | Elapsed: "),
+                rendered.starts_with("1\n1\n\nRows: 1 | Elapsed: "),
                 "expected the subsequent statement's own rendered result, got: {rendered:?}"
             ),
             WorkerOutcome::CancellationWon => panic!(
@@ -2408,7 +2408,7 @@ mod tests {
         );
         match handle_b.join().expect("worker must not panic") {
             WorkerOutcome::Rendered(RenderedStatement { rendered, .. }) => assert!(
-                rendered.starts_with("expr\n1\n\nRows: 1 | Elapsed: "),
+                rendered.starts_with("1\n1\n\nRows: 1 | Elapsed: "),
                 "expected the subsequent statement's own rendered result, got: {rendered:?}"
             ),
             WorkerOutcome::CancellationWon => panic!(
@@ -2658,7 +2658,7 @@ mod tests {
         );
         match handle_b.join().expect("worker must not panic") {
             WorkerOutcome::Rendered(RenderedStatement { rendered, .. }) => assert!(
-                rendered.starts_with("expr\n1\n\nRows: 1 | Elapsed: "),
+                rendered.starts_with("1\n1\n\nRows: 1 | Elapsed: "),
                 "expected the subsequent statement's own rendered result, got: {rendered:?}"
             ),
             WorkerOutcome::CancellationWon => panic!(
@@ -2988,7 +2988,7 @@ mod tests {
         );
         match handle_b.join().expect("worker must not panic") {
             WorkerOutcome::Rendered(RenderedStatement { rendered, .. }) => assert!(
-                rendered.starts_with("expr\n1\n\nRows: 1 | Elapsed: "),
+                rendered.starts_with("1\n1\n\nRows: 1 | Elapsed: "),
                 "expected the subsequent statement's own rendered result, got: {rendered:?}"
             ),
             WorkerOutcome::CancellationWon => panic!(

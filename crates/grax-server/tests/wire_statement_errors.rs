@@ -564,7 +564,7 @@ async fn a_sum_past_the_largest_integer_is_an_arithmetic_overflow() {
     let store = Store::start("wire-overflow").await;
     for (statement, turned) in [
         (
-            "MATCH (Zq7Marker:Big) RETURN sum(Zq7Marker.v)",
+            "MATCH (Zq7Marker:Big) RETURN sum(Zq7Marker.v) AS total",
             Turned::Reading,
         ),
         (

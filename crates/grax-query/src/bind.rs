@@ -44,9 +44,9 @@ use crate::statement::{
 };
 use crate::ParsedStatement;
 
-/// The six scalar functions the v1 expression grammar allows (`ast.rs`'s own doc, restated here
+/// The scalar functions the v1 expression grammar allows (`ast.rs`'s own doc, restated here
 /// as the binder's authoritative allow-list).
-const SCALAR_FUNCTIONS: &[&str] = &[
+pub(crate) const SCALAR_FUNCTIONS: &[&str] = &[
     "id",
     "labels",
     "type",
@@ -56,7 +56,7 @@ const SCALAR_FUNCTIONS: &[&str] = &[
     "size",
 ];
 /// The six aggregate functions (ADR-035).
-const AGGREGATE_FUNCTIONS: &[&str] = &["count", "collect", "sum", "avg", "min", "max"];
+pub(crate) const AGGREGATE_FUNCTIONS: &[&str] = &["count", "collect", "sum", "avg", "min", "max"];
 
 /// A stable per-query identity for one bound variable. Assigned fresh, in first-introduction
 /// order, by `Binder::fresh_slot` — **not** interned or reused by name across a `WITH` boundary

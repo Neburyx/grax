@@ -459,7 +459,7 @@ mod phase6_gate {
         );
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert_eq!(
-            stdout, "expr\n918273\n\nRows: 1\n",
+            stdout, "918273\n918273\n\nRows: 1\n",
             "expected exactly the later, successful statement's own rendered table and nothing \
              else, got: {stdout:?}"
         );

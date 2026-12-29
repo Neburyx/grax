@@ -229,12 +229,26 @@ impl PatternGraphPlan {
 /// Nested aggregates (`sum(count(x))`) are not rejected here — the binder's own stated deferral
 /// (`crate::bind`'s top doc) carries forward: this slice classifies structure, slice 14 owns
 /// aggregate *semantics*.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AggregateItem {
     pub expr: Expr,
     pub alias: Option<String>,
+    /// As [`ReturnItem::written`].
+    pub written: String,
     pub is_aggregate: bool,
     pub span: Span,
+}
+
+/// As [`ReturnItem`]'s, without [`AggregateItem::written`].
+impl std::fmt::Debug for AggregateItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AggregateItem")
+            .field("expr", &self.expr)
+            .field("alias", &self.alias)
+            .field("is_aggregate", &self.is_aggregate)
+            .field("span", &self.span)
+            .finish()
+    }
 }
 
 /// Core-P6B ADR-082: a leaf, like [`LogicalPlan::PatternScan`], but produced instead of it when
@@ -1134,6 +1148,7 @@ fn wrap_projection_tail(mut base: LogicalPlan, proj: &BoundProjection) -> Logica
             .map(|i| AggregateItem {
                 expr: i.expr.clone(),
                 alias: i.alias.clone(),
+                written: i.written.clone(),
                 is_aggregate: expr_contains_aggregate(&i.expr),
                 span: i.span,
             })

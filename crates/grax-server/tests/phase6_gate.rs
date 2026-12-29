@@ -2691,7 +2691,7 @@ fn the_connect_leg_crosses_the_real_http_stack() {
     // an owned `TablePresentation` -- so this projection came through the machine shape.
     assert_eq!(
         outcome.projections[0],
-        CanonicalProjection::from_rows(&["expr".to_string()], &[vec![grax_wire::WireCell::Int(1)]]),
+        CanonicalProjection::from_rows(&["1".to_string()], &[vec![grax_wire::WireCell::Int(1)]]),
         "the remote leg must deliver the real engine's answer, rendered: {:?}",
         outcome.out
     );

@@ -244,6 +244,8 @@ fn a_built_list_is_refused_past_the_limit_with_its_slots() {
             "WITH [$full] AS l RETURN 1",
             "WITH [[$half], [$half]] AS l RETURN 1",
             "UNWIND [$half, $half] AS x RETURN count(x)",
+            "UNWIND [coalesce($over, [])] AS x RETURN count(x)",
+            "UNWIND [CASE WHEN true THEN $over END] AS x RETURN count(x)",
             "CREATE (:Made {l: [$half, $half]})",
             // A collected list may be over the limit; a list built around it may not.
             "UNWIND [1, 2, 3, 4, 5] AS i WITH collect($mib) AS c WITH [c] AS l RETURN 1",

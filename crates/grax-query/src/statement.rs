@@ -7,6 +7,8 @@
 //! scaffolding: every addition here is a statement kind the language is already
 //! committed to supporting.
 
+use std::fmt;
+
 use crate::pattern::PatternPath;
 use crate::span::Span;
 use crate::Expr;
@@ -375,11 +377,24 @@ pub struct WithClause {
 }
 
 /// `expr (AS alias)?`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ReturnItem {
     pub expr: Expr,
     pub alias: Option<String>,
+    /// The column name of an item without an alias: its source text (spec 5.4). Empty with one.
+    pub written: String,
     pub span: Span,
+}
+
+/// Leaves out [`ReturnItem::written`]: a plan's `Debug` holds no source text.
+impl fmt::Debug for ReturnItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReturnItem")
+            .field("expr", &self.expr)
+            .field("alias", &self.alias)
+            .field("span", &self.span)
+            .finish()
+    }
 }
 
 /// `UNWIND source AS name` — a segment-opening generator clause, legal only at ADR-082's two

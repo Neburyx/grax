@@ -13,6 +13,11 @@ const USAGE: &str = "usage: cargo xtask release check-version <tag>";
 const OWN_VERSION_ALLOWED: &str = "graxbench";
 
 pub fn run(args: &[OsString]) -> i32 {
+    if let [what, ..] = args {
+        if ["archive", "smoke", "floor"].iter().any(|own| what == own) {
+            return crate::archive::run(args);
+        }
+    }
     let tag = match args {
         [what, tag] if what == "check-version" => tag.to_str(),
         _ => None,

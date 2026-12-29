@@ -8,6 +8,7 @@ const USAGE: &str =
      perf-gate --baseline p5 --contract <path> --hard-floors <HF-1,...> --on-miss require-adr-amendment|\
      perf-gate --r10 --before <dir> --after <dir>|\
     release check-version <tag>|\
+    release archive|smoke|floor ..|\
     notices <check|write <folder>> [--features <list>]|\
      test-counts update <gate log>>";
 

@@ -27,8 +27,8 @@ const USAGE: &str = "usage: cargo xtask notices check [--features <list>]\n     
 const PROGRAMS: [&str; 2] = ["grax-cli", "grax-server"];
 const TARGET: &str = "x86_64-unknown-linux-gnu";
 
-const NOTICES_FILE: &str = "THIRD-PARTY-NOTICES.txt";
-const LIBRARY_FILE: &str = "RUST-LIBRARY-COPYRIGHT.html";
+pub(crate) const NOTICES_FILE: &str = "THIRD-PARTY-NOTICES.txt";
+pub(crate) const LIBRARY_FILE: &str = "RUST-LIBRARY-COPYRIGHT.html";
 
 pub struct Request<'a> {
     pub programs: &'a [&'a str],

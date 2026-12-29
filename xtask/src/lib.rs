@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod archive;
 pub mod coverage;
 pub mod coverage_diff;
 pub mod coverage_qualifier;

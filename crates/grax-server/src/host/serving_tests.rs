@@ -20,7 +20,7 @@ use crate::listener::{
 use crate::ListenerOutcome;
 
 #[path = "../../tests/support/h2.rs"]
-mod h2;
+pub(super) mod h2;
 
 const BOUND: Duration = Duration::from_secs(20);
 

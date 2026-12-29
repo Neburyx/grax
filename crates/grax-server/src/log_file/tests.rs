@@ -75,6 +75,8 @@ impl Log {
             config,
             Box::new(move |line| report.lock().unwrap().push(line.to_owned())),
         )?;
+        // Every line looks at the folder and the lock, but where a test says otherwise.
+        writer.state.lock().unwrap().look_every = Duration::ZERO;
         Ok(Self {
             writer,
             required,
@@ -499,4 +501,55 @@ fn a_log_may_not_be_in_the_database_directory_or_take_its_name() {
     assert!(!inside("grax.log", "new"));
     assert!(!inside("db/grax.log", "new"));
     assert!(in_database_directory(&dir.at("no/grax.log"), &dir.at("db")).is_err());
+}
+
+#[test]
+fn the_folder_and_the_lock_are_looked_at_once_a_while_and_before_a_rotation() {
+    let dir = Scratch::new();
+    let path = dir.at("log");
+    let lock = dir.at("log.lock");
+    let mut log = Log::open(path.clone(), 24, 3).unwrap();
+    log.writer.state.lock().unwrap().look_every = Duration::from_secs(3600);
+    log.lines(0..1);
+
+    fs::remove_file(&lock).unwrap();
+    log.lines(1..3);
+    assert!(!lock.exists(), "a line looked again");
+    log.lines(3..4);
+    assert!(lock.exists(), "a rotation did not look");
+
+    // A file that is no longer where it was is opened again only after a look.
+    fs::remove_file(&lock).unwrap();
+    fs::remove_file(&path).unwrap();
+    log.lines(4..5);
+    assert!(lock.exists(), "opening the file again did not look");
+
+    fs::remove_file(&lock).unwrap();
+    log.writer.state.lock().unwrap().look_every = Duration::ZERO;
+    log.lines(5..6);
+    assert!(lock.exists(), "a look that was due was not made");
+}
+
+#[test]
+fn a_waited_for_line_gives_the_other_writer_a_bounded_time() {
+    let dir = Scratch::new();
+    let path = dir.at("log");
+    let mut log = Log::open(path.clone(), 1024, 3).unwrap();
+    let state = Arc::clone(&log.writer.state);
+    let kept = state.lock().unwrap();
+
+    let started = Instant::now();
+    log.required.write_all(line(0).as_bytes()).unwrap();
+    let waited = started.elapsed();
+    assert!(
+        waited >= REQUIRED_WAIT && waited < REQUIRED_WAIT * 10,
+        "{waited:?}"
+    );
+    assert_eq!(log.lost.count(), 1);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "");
+
+    drop(kept);
+    log.required.write_all(line(1).as_bytes()).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), line(1));
+    assert_eq!(log.lost.count(), 1);
 }

@@ -4,13 +4,14 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 /// Each environment variable the host reads and the configuration key it sets.
-const VARIABLES: [(&str, &str); 13] = [
+const VARIABLES: [(&str, &str); 14] = [
     ("GRAX_SERVER_LISTEN", "server.listen"),
     ("GRAX_SERVER_GRPC_LISTEN", "server.grpc_listen"),
     ("GRAX_DATABASE_PATH", "database.path"),
     ("GRAX_LOGGING_FILTER", "logging.filter"),
     ("GRAX_LOGGING_FORMAT", "logging.format"),
     ("GRAX_LOGGING_DESTINATION", "logging.destination"),
+    ("GRAX_LOGGING_FILE", "logging.file"),
     (
         "GRAX_QUERY_DEFAULT_DEADLINE_MS",
         "query.default_deadline_ms",

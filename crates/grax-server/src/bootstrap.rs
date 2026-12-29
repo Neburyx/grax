@@ -62,6 +62,17 @@ pub enum BootstrapLogDestination {
     Stderr,
     /// Standard output.
     Stdout,
+    /// A file rotated by size, at `logging.file`.
+    File,
+}
+
+/// `logging.file`, `logging.file_max_mib` and `logging.files`, each `None` unless set.
+#[derive(Clone, Default, Eq, PartialEq)]
+pub(crate) struct LogFileSettings {
+    /// As configured: the host resolves it.
+    pub(crate) file: Option<std::path::PathBuf>,
+    pub(crate) max_mib: Option<u64>,
+    pub(crate) files: Option<u64>,
 }
 
 /// The server-owned bootstrap logging policy.
@@ -101,21 +112,28 @@ impl BootstrapLogging {
         self.destination
     }
 
-    /// Validate and convert into the lower-layer explicit tracing policy.
+    /// Validate and convert into the lower-layer explicit tracing policy. The lower layer knows
+    /// only the process streams: a log to a file is without colour codes there.
     pub fn to_tracing_config(&self) -> Result<grax::log::TracingConfig, BootstrapLoggingError> {
-        grax::log::TracingConfig::new(
+        let config = grax::log::TracingConfig::new(
             &self.filter,
             match self.format {
                 BootstrapLogFormat::Compact => grax::log::TracingFormat::Compact,
                 BootstrapLogFormat::Json => grax::log::TracingFormat::Json,
             },
             match self.destination {
-                BootstrapLogDestination::Stderr => grax::log::TracingDestination::Stderr,
+                BootstrapLogDestination::Stderr | BootstrapLogDestination::File => {
+                    grax::log::TracingDestination::Stderr
+                }
                 BootstrapLogDestination::Stdout => grax::log::TracingDestination::Stdout,
             },
         )
         .map_err(|error| match error {
             grax::log::TracingConfigError::InvalidFilter => BootstrapLoggingError::InvalidFilter,
+        })?;
+        Ok(match self.destination {
+            BootstrapLogDestination::File => config.without_ansi(),
+            BootstrapLogDestination::Stderr | BootstrapLogDestination::Stdout => config,
         })
     }
 }

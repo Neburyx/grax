@@ -77,6 +77,7 @@ pub struct TracingConfig {
     filter: tracing_subscriber::EnvFilter,
     format: TracingFormat,
     destination: TracingDestination,
+    ansi: bool,
 }
 
 impl PartialEq for TracingConfig {
@@ -84,6 +85,7 @@ impl PartialEq for TracingConfig {
         self.filter.to_string() == other.filter.to_string()
             && self.format == other.format
             && self.destination == other.destination
+            && self.ansi == other.ansi
     }
 }
 
@@ -102,7 +104,14 @@ impl TracingConfig {
             filter,
             format,
             destination,
+            ansi: true,
         })
+    }
+
+    /// Write no terminal colour codes, as for a log that is kept in a file.
+    pub fn without_ansi(mut self) -> Self {
+        self.ansi = false;
+        self
     }
 
     /// The selected formatter.
@@ -122,6 +131,7 @@ impl fmt::Debug for TracingConfig {
             .field("filter", &fields::REDACTED)
             .field("format", &self.format)
             .field("destination", &self.destination)
+            .field("ansi", &self.ansi)
             .finish()
     }
 }
@@ -358,22 +368,25 @@ pub fn init_tracing_explicit_with_writer<W: Write + Send + 'static>(
     writer: W,
 ) -> Result<LogSink, TracingInitError> {
     let sink = LogSink::with_writer(governor, sink_config, writer)?;
-    let dispatch = build_dispatch(
-        &sink,
-        tracing_config.filter.clone(),
-        tracing_config.format(),
-    );
+    let dispatch = build_dispatch(&sink, tracing_config);
     tracing::dispatcher::set_global_default(dispatch)
         .map_err(|_| TracingInitError::AlreadyInitialized)?;
     Ok(sink)
 }
 
-fn build_dispatch(
-    sink: &LogSink,
-    filter: tracing_subscriber::EnvFilter,
-    format: TracingFormat,
-) -> tracing::Dispatch {
+fn build_dispatch(sink: &LogSink, config: &TracingConfig) -> tracing::Dispatch {
     use tracing_subscriber::fmt;
+
+    let (filter, format) = (config.filter.clone(), config.format);
+    // Not set to true where it is left on: the formatter's own default heeds `NO_COLOR`.
+    let compact = || {
+        let builder = fmt().compact();
+        if config.ansi {
+            builder
+        } else {
+            builder.with_ansi(false)
+        }
+    };
 
     let make = {
         let tx = Arc::downgrade(&sink.tx);
@@ -386,13 +399,9 @@ fn build_dispatch(
         }
     };
     match format {
-        TracingFormat::Compact => tracing::Dispatch::new(
-            fmt()
-                .compact()
-                .with_env_filter(filter)
-                .with_writer(make)
-                .finish(),
-        ),
+        TracingFormat::Compact => {
+            tracing::Dispatch::new(compact().with_env_filter(filter).with_writer(make).finish())
+        }
         TracingFormat::Json => tracing::Dispatch::new(
             fmt()
                 .json()
@@ -598,7 +607,7 @@ mod phase5_tests {
         .unwrap();
         let config =
             TracingConfig::new("info", TracingFormat::Compact, TracingDestination::Stderr).unwrap();
-        let dispatch = build_dispatch(&sink, config.filter.clone(), config.format());
+        let dispatch = build_dispatch(&sink, &config);
         sink.shutdown();
         tracing::dispatcher::with_default(&dispatch, || {
             tracing::info!("event after sink shutdown is dropped");
@@ -647,7 +656,7 @@ mod phase5_tests {
             SharedWriter(Arc::clone(&bytes)),
         )
         .unwrap();
-        let dispatch = build_dispatch(&sink, config.filter.clone(), config.format());
+        let dispatch = build_dispatch(&sink, &config);
         tracing::dispatcher::with_default(&dispatch, || {
             tracing::debug!("s3a_e_debug_visible");
             tracing::info!("s3a_e_info_visible");
@@ -689,7 +698,7 @@ mod phase5_tests {
             SharedWriter(Arc::clone(&bytes)),
         )
         .unwrap();
-        let dispatch = build_dispatch(&sink, config.filter.clone(), config.format());
+        let dispatch = build_dispatch(&sink, &config);
         tracing::dispatcher::with_default(&dispatch, || {
             let span = tracing::info_span!("s3a_e_format_span", span_value = 7);
             let _entered = span.enter();

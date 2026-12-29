@@ -33,6 +33,7 @@ pub struct ResolvedBootstrapCandidate {
     shutdown_sources: [BootstrapValueSource; SHUTDOWN_KEY_COUNT],
     close_time_limit_source: BootstrapValueSource,
     backup_root_source: BootstrapValueSource,
+    log_file_sources: [BootstrapValueSource; 3],
     slow_client_timeout_source: BootstrapValueSource,
     query_threads_source: BootstrapValueSource,
     query_extra_threads_source: BootstrapValueSource,
@@ -57,6 +58,9 @@ impl ResolvedBootstrapCandidate {
             ExtendedSlot::QueryExtraThreads => self.query_extra_threads_source,
             ExtendedSlot::MemoryLimit => self.memory_limit_source,
             ExtendedSlot::Cache => self.cache_source,
+            ExtendedSlot::LogFile => self.log_file_sources[0],
+            ExtendedSlot::LogFileMaxMib => self.log_file_sources[1],
+            ExtendedSlot::LogFiles => self.log_file_sources[2],
         }
     }
 
@@ -129,6 +133,8 @@ struct Working {
     close_time_limit_source: BootstrapValueSource,
     backup_root: Option<PathBuf>,
     backup_root_source: BootstrapValueSource,
+    log_file: super::LogFileSettings,
+    log_file_sources: [BootstrapValueSource; 3],
     slow_client_timeout: Duration,
     slow_client_timeout_source: BootstrapValueSource,
     query_threads: Option<u64>,
@@ -162,6 +168,8 @@ impl Working {
             close_time_limit_source: BootstrapValueSource::CompiledDefault,
             backup_root: None,
             backup_root_source: BootstrapValueSource::CompiledDefault,
+            log_file: super::LogFileSettings::default(),
+            log_file_sources: [BootstrapValueSource::CompiledDefault; 3],
             slow_client_timeout: defaults.slow_client_timeout,
             slow_client_timeout_source: BootstrapValueSource::CompiledDefault,
             query_threads: defaults.query_threads,
@@ -205,6 +213,18 @@ impl Working {
         if let Some(value) = file.logging().destination() {
             self.log_destination = value;
             self.sources[5] = BootstrapValueSource::SelectedFile;
+        }
+        if let Some(value) = file.logging().file() {
+            self.log_file.file = Some(value.to_path_buf());
+            self.log_file_sources[0] = BootstrapValueSource::SelectedFile;
+        }
+        if let Some(value) = file.logging().file_max_mib() {
+            self.log_file.max_mib = Some(value);
+            self.log_file_sources[1] = BootstrapValueSource::SelectedFile;
+        }
+        if let Some(value) = file.logging().files() {
+            self.log_file.files = Some(value);
+            self.log_file_sources[2] = BootstrapValueSource::SelectedFile;
         }
         if let Some(value) = file.query().default_deadline_ms() {
             self.default_deadline = Duration::from_millis(value);
@@ -276,6 +296,10 @@ impl Working {
         apply!(layer.log_filter, log_filter, 3);
         apply!(layer.log_format, log_format, 4);
         apply!(layer.log_destination, log_destination, 5);
+        if let Some(value) = layer.log_file {
+            self.log_file.file = Some(value);
+            self.log_file_sources[0] = source;
+        }
         if let Some(value) = layer.default_deadline_ms {
             self.default_deadline = Duration::from_millis(value);
             self.sources[6] = source;
@@ -305,6 +329,7 @@ impl Working {
         config.shutdown = super::BootstrapShutdownLimits(self.shutdown);
         config.close_time_limit = self.close_time_limit;
         config.backup_root = self.backup_root;
+        config.log_file = self.log_file;
         config.slow_client_timeout = self.slow_client_timeout;
         config.query_threads = self.query_threads;
         config.query_extra_threads = self.query_extra_threads;
@@ -317,6 +342,7 @@ impl Working {
             shutdown_sources: self.shutdown_sources,
             close_time_limit_source: self.close_time_limit_source,
             backup_root_source: self.backup_root_source,
+            log_file_sources: self.log_file_sources,
             slow_client_timeout_source: self.slow_client_timeout_source,
             query_threads_source: self.query_threads_source,
             query_extra_threads_source: self.query_extra_threads_source,

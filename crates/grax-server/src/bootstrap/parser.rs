@@ -114,6 +114,12 @@ pub enum BootstrapExtendedKey {
     QueryThreads,
     /// `query.extra_threads`. Set in the configuration file only.
     QueryExtraThreads,
+    /// `logging.file`.
+    LoggingFile,
+    /// `logging.file_max_mib`. Set in the configuration file only.
+    LoggingFileMaxMib,
+    /// `logging.files`. Set in the configuration file only.
+    LoggingFiles,
 }
 
 impl BootstrapExtendedKey {
@@ -131,6 +137,9 @@ impl BootstrapExtendedKey {
             Self::StorageCacheMib => "storage.cache_mib",
             Self::QueryThreads => "query.threads",
             Self::QueryExtraThreads => "query.extra_threads",
+            Self::LoggingFile => "logging.file",
+            Self::LoggingFileMaxMib => "logging.file_max_mib",
+            Self::LoggingFiles => "logging.files",
         }
     }
 
@@ -149,6 +158,9 @@ impl BootstrapExtendedKey {
             Self::StorageCacheMib => ExtendedSlot::Cache,
             Self::QueryThreads => ExtendedSlot::QueryThreads,
             Self::QueryExtraThreads => ExtendedSlot::QueryExtraThreads,
+            Self::LoggingFile => ExtendedSlot::LogFile,
+            Self::LoggingFileMaxMib => ExtendedSlot::LogFileMaxMib,
+            Self::LoggingFiles => ExtendedSlot::LogFiles,
         }
     }
 }
@@ -165,6 +177,9 @@ pub(super) enum ExtendedSlot {
     QueryExtraThreads,
     MemoryLimit,
     Cache,
+    LogFile,
+    LogFileMaxMib,
+    LogFiles,
 }
 
 /// The number of `shutdown.*` keys.
@@ -204,6 +219,26 @@ const BACKUP_ROOT: Location = (
     Some(BootstrapExtendedKey::StorageBackupRoot),
 );
 
+/// The keys of the `logging` table that say which file the log goes to and how much is kept.
+const LOG_FILE_LEAF: &str = "file";
+const LOG_FILE_MAX_LEAF: &str = "file_max_mib";
+const LOG_FILES_LEAF: &str = "files";
+const LOG_FILE: Location = (
+    BootstrapConfigKey::Logging,
+    Some(BootstrapExtendedKey::LoggingFile),
+);
+const LOG_FILE_MAX: Location = (
+    BootstrapConfigKey::Logging,
+    Some(BootstrapExtendedKey::LoggingFileMaxMib),
+);
+const LOG_FILES: Location = (
+    BootstrapConfigKey::Logging,
+    Some(BootstrapExtendedKey::LoggingFiles),
+);
+const LOG_FILE_MAX_RANGE: std::ops::RangeInclusive<i64> = 1..=4096;
+/// The file being written is one of them.
+const LOG_FILES_RANGE: std::ops::RangeInclusive<i64> = 2..=1000;
+
 /// The `shutdown` table's keys, in slot order.
 const SHUTDOWN_LEAVES: [(&str, BootstrapExtendedKey); SHUTDOWN_KEY_COUNT] = [
     (
@@ -222,7 +257,7 @@ const SHUTDOWN_LEAVES: [(&str, BootstrapExtendedKey); SHUTDOWN_KEY_COUNT] = [
 ];
 
 /// The one canonical order of the extended values.
-pub(super) const EXTENDED_VALUE_KEYS: [BootstrapExtendedKey; 8 + SHUTDOWN_KEY_COUNT] = [
+pub(super) const EXTENDED_VALUE_KEYS: [BootstrapExtendedKey; 11 + SHUTDOWN_KEY_COUNT] = [
     BootstrapExtendedKey::ServerGrpcListen,
     BootstrapExtendedKey::ShutdownReaderDrainMs,
     BootstrapExtendedKey::ShutdownTransportJoinMs,
@@ -235,6 +270,9 @@ pub(super) const EXTENDED_VALUE_KEYS: [BootstrapExtendedKey; 8 + SHUTDOWN_KEY_CO
     BootstrapExtendedKey::QueryExtraThreads,
     BootstrapExtendedKey::StorageMemoryLimitMib,
     BootstrapExtendedKey::StorageCacheMib,
+    BootstrapExtendedKey::LoggingFile,
+    BootstrapExtendedKey::LoggingFileMaxMib,
+    BootstrapExtendedKey::LoggingFiles,
 ];
 
 /// A schema location: the nearest [`BootstrapConfigKey`], and the extended key when there is one.
@@ -722,6 +760,9 @@ fn bounded_location(path: &[String]) -> Location {
         [root, leaf, ..] if root == "storage" && leaf == BACKUP_ROOT_LEAF => return BACKUP_ROOT,
         [root, leaf, ..] if root == "storage" && leaf == MEMORY_LIMIT_LEAF => return MEMORY_LIMIT,
         [root, leaf, ..] if root == "storage" && leaf == CACHE_LEAF => return CACHE,
+        [root, leaf, ..] if root == "logging" && leaf == LOG_FILE_LEAF => return LOG_FILE,
+        [root, leaf, ..] if root == "logging" && leaf == LOG_FILE_MAX_LEAF => return LOG_FILE_MAX,
+        [root, leaf, ..] if root == "logging" && leaf == LOG_FILES_LEAF => return LOG_FILES,
         [root, leaf, ..] if root == "database" && leaf == "path" => {
             BootstrapConfigKey::DatabasePath
         }
@@ -785,7 +826,14 @@ const ROOT_KEYS: [&str; 7] = [
 ];
 const SERVER_KEYS: [&str; 3] = ["listen", "grpc_listen", SLOW_CLIENT_TIMEOUT_LEAF];
 const DATABASE_KEYS: [&str; 1] = ["path"];
-const LOGGING_KEYS: [&str; 3] = ["filter", "format", "destination"];
+const LOGGING_KEYS: [&str; 6] = [
+    "filter",
+    "format",
+    "destination",
+    LOG_FILE_LEAF,
+    LOG_FILE_MAX_LEAF,
+    LOG_FILES_LEAF,
+];
 const QUERY_KEYS: [&str; 4] = [
     "default_deadline_ms",
     "max_deadline_ms",
@@ -874,8 +922,19 @@ fn validate_schema(table: &toml::Table) -> Result<(), BootstrapConfigError> {
             logging,
             "destination",
             BootstrapConfigKey::LoggingDestination,
-            &["stderr", "stdout"],
+            &["stderr", "stdout", "file"],
         )?;
+        if logging
+            .get(LOG_FILE_LEAF)
+            .is_some_and(|file| file.as_str().is_none())
+        {
+            return Err(BootstrapConfigError::at(
+                LOG_FILE,
+                BootstrapConfigErrorKind::InvalidType,
+            ));
+        }
+        validate_optional_within(logging, LOG_FILE_MAX_LEAF, LOG_FILE_MAX, LOG_FILE_MAX_RANGE)?;
+        validate_optional_within(logging, LOG_FILES_LEAF, LOG_FILES, LOG_FILES_RANGE)?;
     }
 
     if let Some(query) = query {
@@ -1109,7 +1168,10 @@ impl BootstrapIngress {
                 logging.filter,
                 logging.format.map(Into::into),
                 logging.destination.map(Into::into),
-            ),
+            )
+            .with_file(logging.file.map(PathBuf::from))
+            .with_file_max_mib(logging.file_max_mib)
+            .with_files(logging.files),
             BootstrapQueryLayer::new(query.default_deadline_ms, query.max_deadline_ms)
                 .with_threads(query.threads)
                 .with_extra_threads(query.extra_threads),
@@ -1151,6 +1213,9 @@ struct LoggingIngress {
     filter: Option<String>,
     format: Option<LogFormatIngress>,
     destination: Option<LogDestinationIngress>,
+    file: Option<String>,
+    file_max_mib: Option<u64>,
+    files: Option<u64>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -1174,6 +1239,7 @@ impl From<LogFormatIngress> for BootstrapLogFormat {
 enum LogDestinationIngress {
     Stderr,
     Stdout,
+    File,
 }
 
 impl From<LogDestinationIngress> for BootstrapLogDestination {
@@ -1181,6 +1247,7 @@ impl From<LogDestinationIngress> for BootstrapLogDestination {
         match value {
             LogDestinationIngress::Stderr => Self::Stderr,
             LogDestinationIngress::Stdout => Self::Stdout,
+            LogDestinationIngress::File => Self::File,
         }
     }
 }

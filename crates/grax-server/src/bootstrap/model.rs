@@ -91,6 +91,7 @@ pub struct BootstrapLoggingLayer {
     filter: Option<String>,
     format: Option<BootstrapLogFormat>,
     destination: Option<BootstrapLogDestination>,
+    pub(super) log_file: super::LogFileSettings,
 }
 
 impl BootstrapLoggingLayer {
@@ -104,7 +105,41 @@ impl BootstrapLoggingLayer {
             filter,
             format,
             destination,
+            log_file: super::LogFileSettings::default(),
         }
+    }
+
+    /// Name the file of a log with destination `file`.
+    pub fn with_file(mut self, value: Option<PathBuf>) -> Self {
+        self.log_file.file = value;
+        self
+    }
+
+    /// Set the size in MiB at which the log file is rotated.
+    pub fn with_file_max_mib(mut self, value: Option<u64>) -> Self {
+        self.log_file.max_mib = value;
+        self
+    }
+
+    /// Set how many log files are kept, the one being written included.
+    pub fn with_files(mut self, value: Option<u64>) -> Self {
+        self.log_file.files = value;
+        self
+    }
+
+    /// The log file as written, if supplied.
+    pub fn file(&self) -> Option<&Path> {
+        self.log_file.file.as_deref()
+    }
+
+    /// The log file's size limit in MiB, if supplied.
+    pub fn file_max_mib(&self) -> Option<u64> {
+        self.log_file.max_mib
+    }
+
+    /// The number of log files, if supplied.
+    pub fn files(&self) -> Option<u64> {
+        self.log_file.files
     }
 
     /// The selected explicit filter, if supplied.
@@ -129,6 +164,9 @@ impl fmt::Debug for BootstrapLoggingLayer {
             .field("filter", &RedactedPresence(self.filter.is_some()))
             .field("format", &self.format)
             .field("destination", &self.destination)
+            .field("file", &RedactedPresence(self.log_file.file.is_some()))
+            .field("file_max_mib", &self.log_file.max_mib)
+            .field("files", &self.log_file.files)
             .finish()
     }
 }
@@ -438,6 +476,7 @@ pub(crate) struct BootstrapConfig {
     pub(super) slow_client_timeout: Duration,
     /// As configured until validation, which replaces it with its resolved form.
     pub(super) backup_root: Option<PathBuf>,
+    pub(super) log_file: super::LogFileSettings,
     pub(super) logging: BootstrapLogging,
     pub(super) default_query_deadline: Duration,
     pub(super) max_query_deadline: Duration,
@@ -474,6 +513,7 @@ impl BootstrapConfig {
             close_time_limit: super::defaults::DEFAULT_CLOSE_TIME_LIMIT,
             slow_client_timeout: super::defaults::DEFAULT_SLOW_CLIENT_TIMEOUT,
             backup_root: None,
+            log_file: super::LogFileSettings::default(),
         }
     }
 

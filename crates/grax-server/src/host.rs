@@ -6,6 +6,9 @@ mod args;
 mod failure_matrix_tests;
 #[cfg(feature = "host-selectors")]
 mod holds;
+mod log_target;
+#[cfg(all(test, unix))]
+mod log_target_tests;
 mod logging;
 mod open;
 #[cfg(test)]
@@ -156,6 +159,29 @@ struct Probes {
     /// Stands in for the start of the watchdog, which then fails with this.
     #[cfg(all(test, unix))]
     refused_watchdog: Option<ErrorKind>,
+    /// Runs before each write to the log file, on the log's thread.
+    #[cfg(test)]
+    log_stall: Option<Box<dyn FnMut() + Send>>,
+}
+
+#[cfg(test)]
+impl Probes {
+    fn stall(&mut self, writer: &mut Box<dyn Write + Send>) {
+        struct Stalled(Box<dyn Write + Send>, Box<dyn FnMut() + Send>);
+        impl Write for Stalled {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                (self.1)();
+                self.0.write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.0.flush()
+            }
+        }
+        if let Some(stall) = self.log_stall.take() {
+            let inner = std::mem::replace(writer, Box::new(std::io::sink()));
+            *writer = Box::new(Stalled(inner, stall));
+        }
+    }
 }
 
 impl HostInput {
@@ -509,11 +535,24 @@ pub fn run_host(input: HostInput) -> HostRun {
         }
         #[cfg(feature = "host-selectors")]
         selected?;
-        let plan = configure(arguments, environment, invocation_directory.as_deref())?;
+        let (plan, selected_folder) =
+            configure(arguments, environment, invocation_directory.as_deref())?;
         let teardown = plan.shutdown_limits().runtime_teardown();
         diagnostics.watchdog.set_teardown(teardown);
         if stopped_in_start(&stop, &mut diagnostics) {
             return Ok(None);
+        }
+        // Before the database, so that a log file that cannot be used leaves no new one.
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut log_file = log_target::open(
+            &plan,
+            selected_folder.as_deref(),
+            invocation_directory.as_deref(),
+            &diagnostics,
+        )?;
+        #[cfg(test)]
+        if let Some(file) = &mut log_file {
+            probes.stall(&mut file.writer);
         }
         let state = open::acquire(&plan, &mut holder, &mut probes)?;
         if stopped_in_start(&stop, &mut diagnostics) {
@@ -523,8 +562,9 @@ pub fn run_host(input: HostInput) -> HostRun {
             .governor()
             .expect("an acquired database has its facade");
         let stream = &diagnostics.stream;
-        log = Some(logging::install(&plan, &governor, &output, stream)?);
-        diagnostics.required = Some(logging::RequiredLines::new(&plan, &output)?);
+        let (writer, required) = log_file.map(|file| (file.writer, file.required)).unzip();
+        log = Some(logging::install(&plan, &governor, &output, stream, writer)?);
+        diagnostics.required = Some(logging::RequiredLines::new(&plan, &output, required)?);
         diagnostics.startup_required_line("event=identity")?;
         diagnostics.startup_line(format_args!("database={state}"))?;
         report(&mut diagnostics, &plan)?;
@@ -1041,7 +1081,7 @@ fn configure(
     arguments: Vec<OsString>,
     environment: Vec<(OsString, OsString)>,
     invocation_directory: Option<&Path>,
-) -> Result<ValidatedBootstrapPlan, Failure> {
+) -> Result<(ValidatedBootstrapPlan, Option<PathBuf>), Failure> {
     let invocation =
         args::parse_arguments(arguments).map_err(|error| Failure::new("arguments", error))?;
     let environment = args::read_environment(environment)
@@ -1080,7 +1120,10 @@ fn configure(
         .iter()
         .map(|(key, value)| BootstrapOverride::new(key, value))
         .collect();
-    classify_bootstrap(context, &environment, &command_line).map_err(refused_bootstrap)
+    let plan =
+        classify_bootstrap(context, &environment, &command_line).map_err(refused_bootstrap)?;
+    let selected_folder = selected.and_then(|(path, _)| path.parent().map(Path::to_path_buf));
+    Ok((plan, selected_folder))
 }
 
 fn refused_bootstrap(refusal: BootstrapRefusal) -> Failure {
@@ -1201,6 +1244,19 @@ fn report(diagnostics: &mut Diagnostics, plan: &ValidatedBootstrapPlan) -> Resul
         setting(diagnostics, entry.key().label(), entry.source())?;
     }
     memory(diagnostics, &plan.memory_config())?;
+    // Read and checked, then left: the log goes to a stream.
+    if !plan.logs_to_file() {
+        let settings = plan.log_file();
+        for (name, set) in [
+            ("logging.file", settings.file.is_some()),
+            ("logging.file_max_mib", settings.max_mib.is_some()),
+            ("logging.files", settings.files.is_some()),
+        ] {
+            if set {
+                diagnostics.startup_line(format_args!("event=setting_unused key={name}"))?;
+            }
+        }
+    }
     query_threads(
         diagnostics,
         plan.query_threads(),

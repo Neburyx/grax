@@ -23,7 +23,7 @@ const DIRECTORY: &str = "GRAX_TEST_EXIT_DIRECTORY";
 
 /// The keys in the order they are reported, each with a valid value. `config_version` has none: only
 /// a file sets it.
-const KEYS: [(&str, Option<&str>); 20] = [
+const KEYS: [(&str, Option<&str>); 23] = [
     ("config_version", None),
     // Needs IPv6 loopback. Not the value the other runs take, so its digest differs.
     ("server.listen", Some("[::1]:0")),
@@ -46,6 +46,10 @@ const KEYS: [(&str, Option<&str>); 20] = [
     ("query.extra_threads", None),
     ("storage.memory_limit_mib", None),
     ("storage.cache_mib", None),
+    // With the log on a stream, as here, the file is named and not used.
+    ("logging.file", Some("server.log")),
+    ("logging.file_max_mib", None),
+    ("logging.files", None),
 ];
 
 struct Fixture {
@@ -443,7 +447,7 @@ fn a_default_run_creates_the_default_database_and_reports_every_key_and_the_dige
 
 #[test]
 fn each_environment_name_sets_its_own_key() {
-    let Some((fixture, mut cases)) = in_children("each_environment_name_sets_its_own_key", 13)
+    let Some((fixture, mut cases)) = in_children("each_environment_name_sets_its_own_key", 14)
     else {
         return;
     };

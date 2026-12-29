@@ -202,6 +202,16 @@ impl ValidatedBootstrapPlan {
         self.candidate.config().backup_root.as_deref()
     }
 
+    /// Whether the log goes to a file, which the tracing policy does not say.
+    pub(crate) fn logs_to_file(&self) -> bool {
+        self.candidate.config().logging().destination() == super::BootstrapLogDestination::File
+    }
+
+    /// The log file's settings, the path as configured.
+    pub(crate) fn log_file(&self) -> &super::LogFileSettings {
+        &self.candidate.config().log_file
+    }
+
     /// The memory the database is created or opened with: `storage.memory_limit_mib` and
     /// `storage.cache_mib`.
     pub fn memory_config(&self) -> MemoryConfig {

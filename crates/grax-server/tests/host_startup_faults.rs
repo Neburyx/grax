@@ -27,9 +27,9 @@ const SECRET: &str = "SECRET_STREAM_PAYLOAD";
 /// An interruption count no line rides out.
 const ALWAYS: u32 = u32::MAX;
 /// The lines of a clean run that sets one query thread and nothing else: the start, the identity, the database,
-/// twenty settings, the memory, the digest, the readiness, two addresses, nine shutdown steps, two listeners,
+/// twenty-three settings, the memory, the digest, the readiness, two addresses, nine shutdown steps, two listeners,
 /// the log, the writes, the release, the result and the startup report.
-const CLEAN_LINES: usize = 44;
+const CLEAN_LINES: usize = 47;
 const ONE_THREAD: &str = "config_version = 1\n[query]\nthreads = 1\n";
 /// What stands for the id of a run in the lines kept here: one run's differs from another's.
 const ID: &str = "00000000000000000000000000000000";

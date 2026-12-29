@@ -69,7 +69,7 @@ impl Drop for Fixture {
 }
 
 /// Every extended key in the order it is reported.
-const ORDER: [BootstrapExtendedKey; 12] = [
+const ORDER: [BootstrapExtendedKey; 15] = [
     EXTENDED,
     BootstrapExtendedKey::ShutdownReaderDrainMs,
     BootstrapExtendedKey::ShutdownTransportJoinMs,
@@ -82,6 +82,9 @@ const ORDER: [BootstrapExtendedKey; 12] = [
     BootstrapExtendedKey::QueryExtraThreads,
     BootstrapExtendedKey::StorageMemoryLimitMib,
     BootstrapExtendedKey::StorageCacheMib,
+    BootstrapExtendedKey::LoggingFile,
+    BootstrapExtendedKey::LoggingFileMaxMib,
+    BootstrapExtendedKey::LoggingFiles,
 ];
 
 /// The `shutdown` table's key names, their public keys and their default milliseconds.
@@ -220,6 +223,7 @@ fn one_layer_accepts_every_overrideable_key_at_once() {
         ("shutdown.runtime_teardown_ms", "103"),
         ("shutdown.log_join_ms", "104"),
         ("server.slow_client_timeout_ms", "1005"),
+        ("logging.file", "server.log"),
     ]
     .map(|(key, value)| BootstrapOverride::new(key, value));
     for (environment, cli) in [(&inputs[..], &[][..]), (&[][..], &inputs[..])] {
@@ -1276,4 +1280,81 @@ fn the_memory_settings_come_from_the_file_and_change_the_digest_only_when_set_ap
     assert_eq!(digest(""), digest("memory_limit_mib = 1024"));
     assert_ne!(digest(""), digest("memory_limit_mib = 2048"));
     assert_ne!(digest(""), digest("cache_mib = 256"));
+}
+
+#[test]
+fn the_log_file_is_named_in_every_layer_and_sized_in_the_file_only() {
+    let fixture = Fixture::new();
+    let plain = fixture.resolve(None, &[], &[]).unwrap();
+    let file = "config_version = 1\n[logging]\ndestination = \"file\"\nfile = \"a.log\"\n";
+    let sized = format!("{file}file_max_mib = 4096\nfiles = 1000\n");
+    let plan = fixture.resolve(Some(&sized), &[], &[]).unwrap();
+    for key in &ORDER[12..] {
+        assert_eq!(source_of(&plan, *key), BootstrapValueSource::SelectedFile);
+    }
+    assert!(
+        !plan.tracing_config().eq(plain.tracing_config()),
+        "no colour codes"
+    );
+
+    // The environment and the command line set the file and the destination.
+    let inputs = [
+        BootstrapOverride::new("logging.destination", "file"),
+        BootstrapOverride::new("logging.file", "b.log"),
+    ];
+    let from = [
+        (&inputs[..], &[][..], BootstrapValueSource::Environment),
+        (&[][..], &inputs[..], BootstrapValueSource::Cli),
+    ];
+    for (environment, cli, source) in from {
+        let plan = fixture.resolve(Some(&sized), environment, cli).unwrap();
+        assert_eq!(source_of(&plan, BootstrapExtendedKey::LoggingFile), source);
+    }
+    for name in ["logging.file_max_mib", "logging.files"] {
+        let cli = [BootstrapOverride::new(name, "2")];
+        let refused = fixture.resolve(None, &[], &cli);
+        assert!(matches!(
+            refused,
+            Err(BootstrapValidationError::Override(error))
+                if error.kind() == BootstrapOverrideErrorKind::NonAllowlistedKey
+        ));
+    }
+
+    let ranges = [
+        ("file_max_mib", [1, 4096], [0, 4097]),
+        ("files", [2, 1000], [1, 1001]),
+    ];
+    for (name, taken, refused) in ranges {
+        for value in taken {
+            let contents = format!("config_version = 1\n[logging]\n{name} = {value}\n");
+            fixture.resolve(Some(&contents), &[], &[]).unwrap();
+        }
+        for value in refused {
+            let contents = format!("config_version = 1\n[logging]\n{name} = {value}\n");
+            assert!(
+                fixture.resolve(Some(&contents), &[], &[]).is_err(),
+                "{name} {value}"
+            );
+        }
+    }
+
+    // Each of the three is part of what a restart is compared by.
+    let other = [
+        file.replace("a.log", "b.log") + "file_max_mib = 4096\nfiles = 1000\n",
+        format!("{file}file_max_mib = 4095\nfiles = 1000\n"),
+        format!("{file}file_max_mib = 4096\nfiles = 999\n"),
+    ];
+    let before = plan.effective_config();
+    for (contents, key) in other.iter().zip(&ORDER[12..]) {
+        let after = fixture
+            .resolve(Some(contents), &[], &[])
+            .unwrap()
+            .effective_config();
+        assert_ne!(before.digest(), after.digest(), "{key:?}");
+        let changed = compare_restart_required(&before, &after);
+        assert!(
+            format!("{changed:?}").contains(&format!("{key:?}")),
+            "{changed:?}"
+        );
+    }
 }

@@ -88,12 +88,14 @@ impl RequiredLines {
     pub(super) fn new(
         plan: &ValidatedBootstrapPlan,
         output: &SharedStream,
+        file: Option<Box<dyn Write + Send>>,
     ) -> Result<Self, Failure> {
         let mut bytes = [0_u8; 16];
         getrandom::getrandom(&mut bytes).map_err(|_| refused(format_args!("RunId")))?;
-        let destination = match plan.tracing_config().destination() {
-            TracingDestination::Stderr => None,
-            TracingDestination::Stdout => Some(output.clone()),
+        let destination = match (file, plan.tracing_config().destination()) {
+            (Some(file), _) => Some(SharedStream::new(file)),
+            (None, TracingDestination::Stderr) => None,
+            (None, TracingDestination::Stdout) => Some(output.clone()),
         };
         Ok(Self {
             run_id: format!("{:032x}", u128::from_ne_bytes(bytes)),
@@ -145,20 +147,22 @@ impl Logging {
     }
 }
 
-/// Install the process log over the stream the configuration names. A process takes one: a second
-/// installation is refused.
+/// Install the process log over `file`, or else the stream the configuration names. A process
+/// takes one: a second installation is refused.
 pub(super) fn install(
     plan: &ValidatedBootstrapPlan,
     governor: &MemoryGovernor,
     output: &SharedStream,
     error: &SharedStream,
+    file: Option<Box<dyn Write + Send>>,
 ) -> Result<Logging, Failure> {
     let closer = LogCloser::start().map_err(|error| refused(error.kind()))?;
-    let stream = match plan.tracing_config().destination() {
-        TracingDestination::Stderr => error,
-        TracingDestination::Stdout => output,
+    let stream = match (file, plan.tracing_config().destination()) {
+        (Some(file), _) => SharedStream::new(file),
+        (None, TracingDestination::Stderr) => error.clone(),
+        (None, TracingDestination::Stdout) => output.clone(),
     };
-    let (writer, monitor) = HostLogWriter::new(LogStream(stream.clone()));
+    let (writer, monitor) = HostLogWriter::new(LogStream(stream));
     let sink = init_tracing_explicit_with_writer(
         governor,
         LogConfig::default(),

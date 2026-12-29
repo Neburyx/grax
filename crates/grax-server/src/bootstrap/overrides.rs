@@ -110,6 +110,7 @@ pub(super) struct DecodedOverrides {
     pub(super) log_filter: Option<String>,
     pub(super) log_format: Option<BootstrapLogFormat>,
     pub(super) log_destination: Option<BootstrapLogDestination>,
+    pub(super) log_file: Option<PathBuf>,
     pub(super) default_deadline_ms: Option<u64>,
     pub(super) max_deadline_ms: Option<u64>,
     pub(super) shutdown_ms: [Option<u64>; SHUTDOWN_KEY_COUNT],
@@ -158,13 +159,16 @@ pub(super) fn decode_overrides(
                         decoded.slow_client_timeout_ms =
                             Some(input.value.parse().map_err(|_| invalid())?);
                     }
+                    ExtendedSlot::LogFile => decoded.log_file = Some(PathBuf::from(input.value)),
                     // Set in the file only, so no override name leads here.
                     ExtendedSlot::CloseTimeLimit
                     | ExtendedSlot::BackupRoot
                     | ExtendedSlot::QueryThreads
                     | ExtendedSlot::QueryExtraThreads
                     | ExtendedSlot::MemoryLimit
-                    | ExtendedSlot::Cache => {
+                    | ExtendedSlot::Cache
+                    | ExtendedSlot::LogFileMaxMib
+                    | ExtendedSlot::LogFiles => {
                         return Err(failure(BootstrapOverrideErrorKind::NonAllowlistedKey));
                     }
                 }
@@ -190,6 +194,7 @@ pub(super) fn decode_overrides(
                 decoded.log_destination = Some(match input.value {
                     "stderr" => BootstrapLogDestination::Stderr,
                     "stdout" => BootstrapLogDestination::Stdout,
+                    "file" => BootstrapLogDestination::File,
                     _ => return Err(invalid()),
                 });
             }
@@ -213,7 +218,7 @@ enum OverrideKey {
 
 /// Every name an override may have and the key it sets, at the position `decode_overrides` marks
 /// it as seen.
-const OVERRIDE_KEYS: [(&str, OverrideKey); 13] = {
+const OVERRIDE_KEYS: [(&str, OverrideKey); 14] = {
     use BootstrapConfigKey as Key;
     use BootstrapExtendedKey as Extended;
     use OverrideKey::{Extended as E, Schema as S};
@@ -223,6 +228,7 @@ const OVERRIDE_KEYS: [(&str, OverrideKey); 13] = {
         ("logging.filter", S(Key::LoggingFilter)),
         ("logging.format", S(Key::LoggingFormat)),
         ("logging.destination", S(Key::LoggingDestination)),
+        ("logging.file", E(BootstrapExtendedKey::LoggingFile)),
         ("query.default_deadline_ms", S(Key::QueryDefaultDeadlineMs)),
         ("query.max_deadline_ms", S(Key::QueryMaxDeadlineMs)),
         ("server.grpc_listen", E(Extended::ServerGrpcListen)),

@@ -11,16 +11,21 @@
 //! write left of it is cut off; where that fails too, the part stays and the next line starts anew.
 //! Nothing is synced to disk, so a loss of power can lose the last lines.
 //!
-//! Before each line the folder and the lock file at the path are compared with the ones held; where
-//! either is another, all is taken again as at the start. A change between that look and the use is
-//! not seen: the folder is the operator's. Two writers' reports may change places.
+//! At most once a second, before a rotation and before the file is opened again, the folder and the
+//! lock file at the path are compared with the ones held; where either is another, all is taken
+//! again as at the start. Until that look, lines can still go where they went before: the folder is
+//! the operator's. Two writers' reports may change places.
+//!
+//! The writer for the lines a caller waits for gives the other writer a bounded time to finish. If
+//! that is not enough, its line is left out of the file and counted.
 
-use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{self, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::fs::OFlags;
@@ -29,6 +34,10 @@ use crate::bootstrap::may_be_within;
 
 /// How often, at most, a failure is said again.
 const REPORT_EVERY: Duration = Duration::from_secs(60);
+/// How often, at most, the folder and the lock are looked at while the file is where it was.
+const LOOK_EVERY: Duration = Duration::from_secs(1);
+/// The longest a line that is waited for waits for the other writer.
+const REQUIRED_WAIT: Duration = Duration::from_millis(500);
 
 /// Where the log is written and how much of it is kept.
 #[derive(Clone, Debug)]
@@ -133,8 +142,8 @@ impl Place {
         }
         let (lock, _) = open_plain(&suffixed(&path, "lock"))?;
         lock.try_lock().map_err(|error| match error {
-            TryLockError::WouldBlock => LogFileError::InUse,
-            TryLockError::Error(error) => LogFileError::Io(error.kind()),
+            fs::TryLockError::WouldBlock => LogFileError::InUse,
+            fs::TryLockError::Error(error) => LogFileError::Io(error.kind()),
         })?;
         Ok(Self { path, folder, lock })
     }
@@ -179,6 +188,9 @@ struct State {
     /// A failure that no report has said yet.
     owed: Option<Failed>,
     report_every: Duration,
+    /// When the folder and the lock were last looked at.
+    looked: Option<Instant>,
+    look_every: Duration,
     lost: Arc<AtomicU64>,
     /// The bytes a full disk still takes.
     #[cfg(test)]
@@ -212,6 +224,7 @@ pub(crate) struct LogFileWriter {
 pub(crate) struct RequiredFileWriter {
     state: Arc<Mutex<State>>,
     report: Reports,
+    lost: Arc<AtomicU64>,
 }
 
 /// The lines that could not be written, so far.
@@ -219,6 +232,7 @@ pub(crate) struct RequiredFileWriter {
 pub(crate) struct LostLines(Arc<AtomicU64>);
 
 impl LostLines {
+    #[cfg_attr(not(test), expect(dead_code, reason = "no metric reads it yet"))]
     pub(crate) fn count(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
     }
@@ -249,6 +263,8 @@ pub(crate) fn open(
         announced: false,
         owed: None,
         report_every: REPORT_EVERY,
+        looked: None,
+        look_every: LOOK_EVERY,
         lost: Arc::clone(&lost),
         #[cfg(test)]
         room: None,
@@ -264,7 +280,11 @@ pub(crate) fn open(
         state: Arc::clone(&state),
         report: Arc::clone(&report),
     };
-    let required = RequiredFileWriter { state, report };
+    let required = RequiredFileWriter {
+        state,
+        report,
+        lost: Arc::clone(&lost),
+    };
     Ok((writer, required, LostLines(lost)))
 }
 
@@ -351,6 +371,15 @@ impl State {
     /// Have the file that is now at the path open, and give its length. A file or directory removed
     /// or replaced under the log is noticed here.
     fn hold(&mut self) -> io::Result<u64> {
+        if self.looked.is_some_and(|at| at.elapsed() < self.look_every) {
+            if let (Some(place), Some(held)) = (&self.place, &self.held) {
+                match fs::symlink_metadata(&place.path) {
+                    Ok(found) if identity(&found) == held.identity => return Ok(found.len()),
+                    _ => {}
+                }
+            }
+        }
+        self.looked = Some(Instant::now());
         let configured = &self.config.path;
         if !self.place.as_ref().is_some_and(|at| at.current(configured)) {
             // Let go first: the lock file may be the one held.
@@ -402,8 +431,16 @@ impl State {
     fn append(&mut self, line: &[u8]) -> Result<(), Failed> {
         let opening = |error: io::Error| (Step::Open, error.kind());
         let mut length = self.hold().map_err(opening)?;
-        let needed = line.len() as u64 + u64::from(self.torn);
-        if length > 0 && length.saturating_add(needed) > self.config.max_bytes {
+        let past = |state: &Self, length: u64| {
+            let needed = line.len() as u64 + u64::from(state.torn);
+            length > 0 && length.saturating_add(needed) > state.config.max_bytes
+        };
+        if past(self, length) {
+            // Nothing is renamed on an old look at the folder and the lock.
+            self.looked = None;
+            length = self.hold().map_err(opening)?;
+        }
+        if past(self, length) {
             self.rotate()?;
             length = self.hold().map_err(opening)?;
             // Renaming one name of a file to another of its names moves nothing.
@@ -513,12 +550,34 @@ impl State {
 
 /// Poisoned only by a panic while writing: the file is then opened and looked at again.
 fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
-    state.lock().unwrap_or_else(|poisoned| {
-        state.clear_poison();
-        let mut left = poisoned.into_inner();
-        left.held = None;
-        left
-    })
+    state
+        .lock()
+        .unwrap_or_else(|poisoned| recovered(state, poisoned))
+}
+
+fn recovered<'a>(
+    state: &Mutex<State>,
+    poisoned: PoisonError<MutexGuard<'a, State>>,
+) -> MutexGuard<'a, State> {
+    state.clear_poison();
+    let mut left = poisoned.into_inner();
+    left.held = None;
+    left
+}
+
+/// The state, unless another writer keeps it for longer than `wait`.
+fn lock_within(state: &Mutex<State>, wait: Duration) -> Option<MutexGuard<'_, State>> {
+    let until = Instant::now() + wait;
+    loop {
+        match state.try_lock() {
+            Ok(held) => return Some(held),
+            Err(TryLockError::Poisoned(poisoned)) => return Some(recovered(state, poisoned)),
+            Err(TryLockError::WouldBlock) if Instant::now() < until => {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(TryLockError::WouldBlock) => return None,
+        }
+    }
 }
 
 impl Write for LogFileWriter {
@@ -545,8 +604,26 @@ impl Write for LogFileWriter {
 
 impl Write for RequiredFileWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let (result, said) = lock(&self.state).line(bytes);
-        say(&self.report, said);
+        let Some(mut state) = lock_within(&self.state, REQUIRED_WAIT) else {
+            self.lost.fetch_add(1, Ordering::Relaxed);
+            return Ok(bytes.len());
+        };
+        let (result, said) = state.line(bytes);
+        drop(state);
+        // The other writer may be inside a report that blocks: this one's is then left.
+        match self.report.try_lock() {
+            Ok(mut report) => {
+                if let Some(said) = said {
+                    report(&said);
+                }
+            }
+            Err(TryLockError::Poisoned(poisoned)) => {
+                if let Some(said) = said {
+                    poisoned.into_inner()(&said);
+                }
+            }
+            Err(TryLockError::WouldBlock) => {}
+        }
         // Not as interrupted, which a caller answers by writing the line, counted already, again.
         result.map_err(|(_, kind)| match kind {
             ErrorKind::Interrupted => io::Error::from(ErrorKind::Other),

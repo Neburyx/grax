@@ -190,6 +190,7 @@ pub(super) struct EffectiveIdentity {
     shutdown: BootstrapShutdownLimits,
     close_time_limit: Duration,
     backup_root: Option<PathBuf>,
+    log_file: super::LogFileSettings,
     slow_client_timeout: Duration,
     query_threads: Option<u64>,
     query_extra_threads: Option<u64>,
@@ -228,6 +229,9 @@ impl EffectiveIdentity {
             ExtendedSlot::Shutdown(place) => self.shutdown.0[place] != other.shutdown.0[place],
             ExtendedSlot::CloseTimeLimit => self.close_time_limit != other.close_time_limit,
             ExtendedSlot::BackupRoot => self.backup_root != other.backup_root,
+            ExtendedSlot::LogFile => self.log_file.file != other.log_file.file,
+            ExtendedSlot::LogFileMaxMib => self.log_file.max_mib != other.log_file.max_mib,
+            ExtendedSlot::LogFiles => self.log_file.files != other.log_file.files,
             ExtendedSlot::SlowClientTimeout => {
                 self.slow_client_timeout != other.slow_client_timeout
             }
@@ -262,6 +266,7 @@ impl EffectiveIdentity {
                     digest.field(&[match self.logging_destination {
                         BootstrapLogDestination::Stderr => 1,
                         BootstrapLogDestination::Stdout => 2,
+                        BootstrapLogDestination::File => 3,
                     }]);
                 }
                 BootstrapConfigKey::QueryDefaultDeadlineMs => {
@@ -291,6 +296,9 @@ impl EffectiveIdentity {
                 ExtendedSlot::QueryExtraThreads => self.query_extra_threads.is_none(),
                 ExtendedSlot::MemoryLimit => self.memory_limit_mib == DEFAULT_MEMORY_LIMIT_MIB,
                 ExtendedSlot::Cache => self.cache_mib.is_none(),
+                ExtendedSlot::LogFile => self.log_file.file.is_none(),
+                ExtendedSlot::LogFileMaxMib => self.log_file.max_mib.is_none(),
+                ExtendedSlot::LogFiles => self.log_file.files.is_none(),
                 _ => false,
             };
             if unset {
@@ -323,6 +331,21 @@ impl EffectiveIdentity {
                         digest.os_field(root.as_os_str());
                     }
                 }
+                ExtendedSlot::LogFile => {
+                    if let Some(file) = &self.log_file.file {
+                        digest.os_field(file.as_os_str());
+                    }
+                }
+                ExtendedSlot::LogFileMaxMib => {
+                    if let Some(size) = self.log_file.max_mib {
+                        digest.field(&size.to_le_bytes());
+                    }
+                }
+                ExtendedSlot::LogFiles => {
+                    if let Some(files) = self.log_file.files {
+                        digest.field(&files.to_le_bytes());
+                    }
+                }
             }
         }
         BootstrapConfigDigest(digest.finish())
@@ -346,6 +369,7 @@ impl ValidatedBootstrapPlan {
             shutdown: config.shutdown,
             close_time_limit: config.close_time_limit,
             backup_root: config.backup_root.clone(),
+            log_file: config.log_file.clone(),
             slow_client_timeout: config.slow_client_timeout,
             query_threads: config.query_threads,
             query_extra_threads: config.query_extra_threads,
@@ -580,6 +604,7 @@ mod tests {
             ),
             close_time_limit: Duration::from_millis(30_000),
             backup_root: None,
+            log_file: Default::default(),
             slow_client_timeout: DEFAULT_SLOW_CLIENT_TIMEOUT,
             query_threads: None,
             query_extra_threads: None,

@@ -26,7 +26,7 @@ grax-server [--config <file>] [--set <key>=<value>]...
 No configuration file is looked for unless `--config` names one; a relative file name is taken from
 the directory the command was started in. Keys are the schema-v1 names, such as `server.listen`.
 The environment variables are `GRAX_SERVER_LISTEN`, `GRAX_SERVER_GRPC_LISTEN`, `GRAX_DATABASE_PATH`,
-`GRAX_LOGGING_FILTER`, `GRAX_LOGGING_FORMAT`, `GRAX_LOGGING_DESTINATION`,
+`GRAX_LOGGING_FILTER`, `GRAX_LOGGING_FORMAT`, `GRAX_LOGGING_DESTINATION`, `GRAX_LOGGING_FILE`,
 `GRAX_QUERY_DEFAULT_DEADLINE_MS`, `GRAX_QUERY_MAX_DEADLINE_MS`, `GRAX_SHUTDOWN_READER_DRAIN_MS`,
 `GRAX_SHUTDOWN_TRANSPORT_JOIN_MS`, `GRAX_SHUTDOWN_RUNTIME_TEARDOWN_MS`, `GRAX_SHUTDOWN_LOG_JOIN_MS`
 and `GRAX_SERVER_SLOW_CLIENT_TIMEOUT_MS`; any other name starting with `GRAX_SERVER_`,
@@ -40,10 +40,31 @@ The command line overrides the environment, which overrides the file.
 | `database.path` | `./grax.db` |
 | `logging.filter` | `info` |
 | `logging.format` | `compact` (or `json`) |
-| `logging.destination` | `stderr` (or `stdout`) |
+| `logging.destination` | `stderr` (or `stdout`, `file`) |
+| `logging.file` | none; needed with `file` |
+| `logging.file_max_mib` | 64, from 1 to 4096 |
+| `logging.files` | 8, from 2 to 1000 |
 | `query.default_deadline_ms` | 30000 |
 | `query.max_deadline_ms` | 300000 |
 | `server.slow_client_timeout_ms` | 30000 |
+
+With `logging.destination` set to `file`, the log goes to `logging.file`: 64 MiB a file, 8 files in
+all, so at most about 512 MiB. The file begins once the database is open, so look at standard error
+for a start that failed. The size and the number are set in the configuration file only, and all three
+keys are left unused, with a line saying so, where the log goes to a stream. A relative `logging.file`
+is taken from the configuration file's directory where that file names it, and from the directory the
+command was started in where the environment or the command line does. Its directory must exist and be
+outside the database directory. One server writes a log at a time. A file that cannot be used refuses
+the start before the database is created or opened.
+
+`<file>.1` is the newest rotated file and `<file>.<files - 1>` the oldest; plain files of these names
+and `<file>.lock` belong to the log. A line longer than the size goes whole into a file of its own,
+and a lowered `logging.files` leaves the higher numbers where they are. Rotation renames, so follow
+the file by name (`tail -F`). A line that cannot be written is dropped and counted, as is one that
+comes when the queue is full: no statement waits for the file. A line the server itself writes of its
+start or of a failure waits half a second at most for the file and can be missing from it then; it is
+still written to standard error. If the folder or the lock file at the path is replaced, lines can
+still go to the old one for up to a second. Nothing is synced to disk.
 
 The database directory, at `database.path`, belongs to Grax: keep nothing else in it. A file there
 whose name starts with `LOG` is taken for one of the storage engine's own logs and can be deleted.
@@ -244,12 +265,11 @@ while a refusal is being reported keeps the refusal's number. A service that was
 down after any failure, and the server does not exit before it has that shutdown's report. If the
 shutdown's coordinator panics twice, the server can exit with `7` without closing the log or the
 database, saying so on standard error; committed data is kept, and log lines still queued can be
-lost. Once the database is open the server installs its log, on the stream `logging.destination`
-names, and the service's shutdown closes it before the database, waiting at most
+lost. Once the database is open the server installs its log, where `logging.destination` says, and the service's shutdown closes it before the database, waiting at most
 `shutdown.log_join_ms`. The first line of the log is `event=identity`, with the engine's identity
 and a `run_id` of this run; it, the readiness line, the address lines, the startup report and a
 failure of the start after the first are written whatever `logging.filter` says, in
-`logging.format`, and also to standard error when the log goes to standard output. A log that cannot
+`logging.format`, and also to standard error when the log goes to standard output or to a file. A log that cannot
 be installed exits with `4`; a process takes one. The log reserves about 64 MiB from the database's
 memory budget, which the check of the memory settings counts. A run that would otherwise succeed
 exits with `7` if its log did not close cleanly and in time. A run that would otherwise exit with

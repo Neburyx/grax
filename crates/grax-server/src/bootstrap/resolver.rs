@@ -1,6 +1,6 @@
 use std::fmt;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::overrides::{decode_overrides, DecodedOverrides};
@@ -67,6 +67,34 @@ impl ResolvedBootstrapCandidate {
     /// Replace a configured backup root by the form validation resolved it to.
     pub(super) fn resolve_backup_root(&mut self, resolved: PathBuf) {
         self.config.backup_root = Some(resolved);
+    }
+
+    /// A relative log file is taken from the selected file's directory where that file names it,
+    /// and from the invocation directory otherwise. Its directory is made canonical where it can
+    /// be; the file itself is not followed.
+    pub(super) fn resolve_log_file(
+        &mut self,
+        selected_folder: Option<&Path>,
+        invocation_directory: Option<&Path>,
+    ) {
+        let base = if self.log_file_sources[0] == BootstrapValueSource::SelectedFile {
+            selected_folder
+        } else {
+            invocation_directory
+        };
+        let Some(file) = &mut self.config.log_file.file else {
+            return;
+        };
+        if file.as_os_str().is_empty() {
+            return;
+        }
+        let path = base.map_or_else(|| file.clone(), |base| base.join(&file));
+        let canonical = path
+            .parent()
+            .and_then(|folder| std::fs::canonicalize(folder).ok())
+            .zip(path.file_name())
+            .map(|(folder, name)| folder.join(name));
+        *file = canonical.unwrap_or(path);
     }
 
     pub(super) fn config(&self) -> &BootstrapConfig {

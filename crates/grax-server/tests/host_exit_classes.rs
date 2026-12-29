@@ -338,6 +338,15 @@ fn digest_of(fixture: &Fixture, pairs: &[(&str, &str)]) -> String {
     let any_ports = ANY_PORTS
         .iter()
         .filter(|(key, _)| !pairs.iter().any(|(given, _)| given == key));
+    // The host names the log file by its place before it takes the digest.
+    let place = std::fs::canonicalize(&fixture.root)
+        .unwrap()
+        .join("server.log");
+    let place = place.to_str().unwrap();
+    let pairs: Vec<_> = pairs
+        .iter()
+        .map(|&(key, value)| (key, if key == "logging.file" { place } else { value }))
+        .collect();
     let pairs: Vec<_> = pairs
         .iter()
         .chain(any_ports)

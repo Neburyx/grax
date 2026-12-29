@@ -187,6 +187,17 @@ impl ValidatedBootstrapPlan {
         self.candidate.extended_source_for(key)
     }
 
+    /// Replace a configured log file by the place it names, so that the digest and the comparison
+    /// across a restart see that place.
+    pub(crate) fn resolve_log_file(
+        &mut self,
+        selected_folder: Option<&Path>,
+        invocation_directory: Option<&Path>,
+    ) {
+        self.candidate
+            .resolve_log_file(selected_folder, invocation_directory);
+    }
+
     /// The validated time limits of an orderly shutdown.
     pub fn shutdown_limits(&self) -> BootstrapShutdownLimits {
         self.candidate.config().shutdown

@@ -114,8 +114,23 @@ fn filed() {
          [database]\npath = {database:?}\n"
     );
     fs::write(&config, text).unwrap();
-    let (run, lines) = run(&fixture, &["--config", config.to_str().unwrap()]);
+    let error = Captured::default();
+    let mut input = input(
+        &fixture.root,
+        &["--config", config.to_str().unwrap()],
+        &error,
+    );
+    // Whether the error stream has each such line by the time the file is given it.
+    let (seen, identity) = mpsc::channel();
+    let so_far = error.clone();
+    input.probes.required_watch = Some(Box::new(move || {
+        let has = |line: &String| line.ends_with("event=identity");
+        let _ = seen.send(so_far.lines().iter().any(has));
+    }));
+    let run = run_host(input);
+    let lines = error.lines();
     assert_eq!(run.exit_class(), ExitClass::Clean, "{lines:?}");
+    assert_eq!(identity.try_iter().next(), Some(true), "{lines:?}");
     let written = fs::read_to_string(folder.join("server.log")).unwrap();
     assert!(
         written.lines().next().unwrap().ends_with("event=identity"),
@@ -124,9 +139,29 @@ fn filed() {
     // An event of the log's own, from the server, beside the lines the host waits for.
     assert!(written.contains(" INFO "), "{written}");
     assert!(!written.contains('\u{1b}'), "{written:?}");
-    assert!(
-        lines.iter().any(|line| line.ends_with("event=identity")),
-        "{lines:?}"
+}
+
+#[test]
+fn a_relative_log_file_is_known_by_the_place_it_names() {
+    let fixture = Fixture::new("log-place");
+    let folder = fixture.root.join("etc");
+    fs::create_dir(&folder).unwrap();
+    let config = folder.join("server.toml");
+    fs::write(
+        &config,
+        "config_version = 1\n[logging]\nfile = \"server.log\"\n",
+    )
+    .unwrap();
+    let plan = |arguments: &[&str]| {
+        let mut all = vec!["--config".into(), config.clone().into_os_string()];
+        all.extend(arguments.iter().map(Into::into));
+        super::configure(all, Vec::new(), Some(&fixture.root)).unwrap_or_else(|_| panic!("refused"))
+    };
+    let from_the_file = plan(&[]);
+    let from_the_command_line = plan(&["--set", "logging.file=server.log"]);
+    assert_ne!(
+        from_the_file.effective_config().digest(),
+        from_the_command_line.effective_config().digest()
     );
 }
 

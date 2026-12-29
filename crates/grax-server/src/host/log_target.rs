@@ -1,15 +1,11 @@
 //! The log file a configuration names: where it is, and its opening before the database is.
 
 use std::io::Write;
-use std::path::Path;
 
 use super::{Diagnostics, ExitClass, Failure};
 use crate::bootstrap::ValidatedBootstrapPlan;
 #[cfg(unix)]
-use crate::{
-    bootstrap::{BootstrapExtendedKey, BootstrapValueSource},
-    log_file::{LogFileConfig, LogFileError},
-};
+use crate::log_file::{LogFileConfig, LogFileError};
 
 /// The two ends of an opened log file.
 pub(super) struct LogFile {
@@ -37,8 +33,6 @@ fn refused(class: ExitClass, reason: &str) -> Failure {
 /// directory the command was started in where the environment or the command line does.
 pub(super) fn open(
     plan: &ValidatedBootstrapPlan,
-    selected_folder: Option<&Path>,
-    invocation_directory: Option<&Path>,
     diagnostics: &Diagnostics,
 ) -> Result<Option<LogFile>, Failure> {
     let file = plan.log_file().file.as_deref();
@@ -53,18 +47,12 @@ pub(super) fn open(
     };
     #[cfg(not(unix))]
     {
-        let _ = (file, selected_folder, invocation_directory, diagnostics);
+        let _ = (file, diagnostics);
         Err(refused(ExitClass::ConfigurationInvalid, "file_unsupported"))
     }
     #[cfg(unix)]
     {
-        let source = plan.extended_source_for(BootstrapExtendedKey::LoggingFile);
-        let base = if source == BootstrapValueSource::SelectedFile {
-            selected_folder
-        } else {
-            invocation_directory
-        };
-        let path = base.map_or_else(|| file.to_path_buf(), |base| base.join(file));
+        let path = file.to_path_buf();
         if !path.is_absolute() {
             return Err(Failure::new(
                 "invocation_directory",

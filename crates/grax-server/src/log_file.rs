@@ -514,8 +514,9 @@ impl State {
             .is_some_and(|held| held.file.set_len(length).is_ok())
     }
 
-    /// One line, counted if it is lost, and what there is to say now.
-    fn line(&mut self, line: &[u8]) -> (Result<(), Failed>, Option<String>) {
+    /// One line, counted if it is lost, and what there is to say now. Where nothing can be said
+    /// now, what there is stays owed to a later line.
+    fn line(&mut self, line: &[u8], sayable: bool) -> (Result<(), Failed>, Option<String>) {
         let result = self.append(line);
         self.failing = result.is_err();
         if let Err(failed) = result {
@@ -523,7 +524,9 @@ impl State {
             self.lost.fetch_add(1, Ordering::Relaxed);
             self.owed = Some(failed);
         }
-        let said = if result.is_ok() && self.announced {
+        let said = if !sayable {
+            None
+        } else if result.is_ok() && self.announced {
             (self.announced, self.owed) = (false, None);
             let lost = std::mem::take(&mut self.unreported);
             Some(format!("event=log_file_recovered lost={lost}"))
@@ -583,7 +586,7 @@ fn lock_within(state: &Mutex<State>, wait: Duration) -> Option<MutexGuard<'_, St
 impl Write for LogFileWriter {
     /// Takes `bytes` as one line.
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let (_, said) = lock(&self.state).line(bytes);
+        let (_, said) = lock(&self.state).line(bytes, true);
         say(&self.report, said);
         Ok(bytes.len())
     }
@@ -608,21 +611,16 @@ impl Write for RequiredFileWriter {
             self.lost.fetch_add(1, Ordering::Relaxed);
             return Ok(bytes.len());
         };
-        let (result, said) = state.line(bytes);
+        // The other writer may be inside a report that blocks: this one's is then left owed.
+        let report = match self.report.try_lock() {
+            Ok(report) => Some(report),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        let (result, said) = state.line(bytes, report.is_some());
         drop(state);
-        // The other writer may be inside a report that blocks: this one's is then left.
-        match self.report.try_lock() {
-            Ok(mut report) => {
-                if let Some(said) = said {
-                    report(&said);
-                }
-            }
-            Err(TryLockError::Poisoned(poisoned)) => {
-                if let Some(said) = said {
-                    poisoned.into_inner()(&said);
-                }
-            }
-            Err(TryLockError::WouldBlock) => {}
+        if let (Some(mut report), Some(said)) = (report, said) {
+            report(&said);
         }
         // Not as interrupted, which a caller answers by writing the line, counted already, again.
         result.map_err(|(_, kind)| match kind {

@@ -346,12 +346,20 @@ fn a_rotation_that_fails_drops_lines_until_it_works() {
     assert!(log.writer.flush().is_ok());
 }
 
+/// The disk takes `room` more bytes, or all there are.
+fn full(log: &Log, room: Option<usize>) {
+    lock(&log.writer.state).room = room;
+}
+
+/// The report of a write to a full disk.
+fn failed(lost: u64) -> String {
+    format!("event=log_file_failed step=write kind=StorageFull lost={lost}")
+}
+
 #[test]
 fn a_failure_is_said_again_only_after_a_while() {
     let dir = Scratch::new();
     let mut log = Log::open(dir.at("grax.log"), 100, 2).unwrap();
-    let full = |log: &Log, room| lock(&log.writer.state).room = room;
-    let failed = |lost| format!("event=log_file_failed step=write kind=StorageFull lost={lost}");
     full(&log, Some(0));
     log.lines(0..3);
     assert_eq!(log.said(), [failed(1)]);
@@ -386,6 +394,40 @@ fn a_failure_is_said_again_only_after_a_while() {
     full(&log, None);
     log.required.write_all(b"required\n").unwrap();
     assert!(log.writer.flush().is_ok());
+}
+
+#[test]
+fn a_report_the_other_writer_keeps_out_is_said_by_a_later_line() {
+    let dir = Scratch::new();
+    let mut log = Log::open(dir.at("grax.log"), 1024, 3).unwrap();
+    full(&log, Some(0));
+    log.lines(0..1);
+    assert_eq!(log.said(), [failed(1)]);
+
+    full(&log, None);
+    let report = Arc::clone(&log.writer.report);
+    let kept = report.lock().unwrap();
+    log.required.write_all(b"required\n").unwrap();
+    drop(kept);
+    assert!(log.said().is_empty());
+    log.lines(1..2);
+    assert_eq!(log.said(), ["event=log_file_recovered lost=1"]);
+}
+
+#[test]
+fn a_report_is_made_with_the_state_free() {
+    let dir = Scratch::new();
+    let mut log = Log::open(dir.at("grax.log"), 1024, 3).unwrap();
+    let state = Arc::clone(&log.writer.state);
+    let (told, free) = std::sync::mpsc::channel();
+    *log.writer.report.lock().unwrap() = Box::new(move |_| {
+        told.send(state.try_lock().is_ok()).unwrap();
+    });
+    lock(&log.writer.state).report_every = Duration::ZERO;
+    full(&log, Some(0));
+    log.lines(0..1);
+    assert!(log.required.write_all(b"required\n").is_err());
+    assert_eq!(free.try_iter().collect::<Vec<_>>(), [true, true]);
 }
 
 #[test]

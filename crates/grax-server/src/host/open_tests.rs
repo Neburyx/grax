@@ -473,7 +473,7 @@ fn a_log_reservation_that_is_refused_ends_the_start() {
 
 fn open_report() {
     let fixture = Fixture::new("report");
-    let (plan, _) = configure(Vec::new(), Vec::new(), Some(&fixture.root))
+    let plan = configure(Vec::new(), Vec::new(), Some(&fixture.root))
         .unwrap_or_else(|_| panic!("the default configuration was refused"));
     for (state, reported) in [("created", false), ("opened", true)] {
         let mut holder = open::Holder::default();

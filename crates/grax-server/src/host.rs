@@ -162,11 +162,22 @@ struct Probes {
     /// Runs before each write to the log file, on the log's thread.
     #[cfg(test)]
     log_stall: Option<Box<dyn FnMut() + Send>>,
+    /// Runs before each write of a line the host waits for to the log file.
+    #[cfg(test)]
+    required_watch: Option<Box<dyn FnMut() + Send>>,
 }
 
 #[cfg(test)]
 impl Probes {
     fn stall(&mut self, writer: &mut Box<dyn Write + Send>) {
+        Self::before_writes(self.log_stall.take(), writer);
+    }
+
+    fn watch(&mut self, writer: &mut Box<dyn Write + Send>) {
+        Self::before_writes(self.required_watch.take(), writer);
+    }
+
+    fn before_writes(first: Option<Box<dyn FnMut() + Send>>, writer: &mut Box<dyn Write + Send>) {
         struct Stalled(Box<dyn Write + Send>, Box<dyn FnMut() + Send>);
         impl Write for Stalled {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -177,7 +188,7 @@ impl Probes {
                 self.0.flush()
             }
         }
-        if let Some(stall) = self.log_stall.take() {
+        if let Some(stall) = first {
             let inner = std::mem::replace(writer, Box::new(std::io::sink()));
             *writer = Box::new(Stalled(inner, stall));
         }
@@ -535,8 +546,7 @@ pub fn run_host(input: HostInput) -> HostRun {
         }
         #[cfg(feature = "host-selectors")]
         selected?;
-        let (plan, selected_folder) =
-            configure(arguments, environment, invocation_directory.as_deref())?;
+        let plan = configure(arguments, environment, invocation_directory.as_deref())?;
         let teardown = plan.shutdown_limits().runtime_teardown();
         diagnostics.watchdog.set_teardown(teardown);
         if stopped_in_start(&stop, &mut diagnostics) {
@@ -544,15 +554,11 @@ pub fn run_host(input: HostInput) -> HostRun {
         }
         // Before the database, so that a log file that cannot be used leaves no new one.
         #[cfg_attr(not(test), allow(unused_mut))]
-        let mut log_file = log_target::open(
-            &plan,
-            selected_folder.as_deref(),
-            invocation_directory.as_deref(),
-            &diagnostics,
-        )?;
+        let mut log_file = log_target::open(&plan, &diagnostics)?;
         #[cfg(test)]
         if let Some(file) = &mut log_file {
             probes.stall(&mut file.writer);
+            probes.watch(&mut file.required);
         }
         let state = open::acquire(&plan, &mut holder, &mut probes)?;
         if stopped_in_start(&stop, &mut diagnostics) {
@@ -977,11 +983,13 @@ impl Diagnostics {
             return self.write(format_args!("{fields}"));
         };
         let text = required.line(self.engine, fields);
+        // The error stream first: a destination that does not return then hides nothing.
+        let error = write_line(&self.stream, self.abandoned, &text);
         let first = required
             .destination
             .as_ref()
             .map_or(Ok(()), |stream| write_line(stream, false, &text));
-        match (first, write_line(&self.stream, self.abandoned, &text)) {
+        match (first, error) {
             (Err(panic @ WriteFault::Panic(_)), _) | (_, Err(panic @ WriteFault::Panic(_))) => {
                 Err(panic)
             }
@@ -1081,7 +1089,7 @@ fn configure(
     arguments: Vec<OsString>,
     environment: Vec<(OsString, OsString)>,
     invocation_directory: Option<&Path>,
-) -> Result<(ValidatedBootstrapPlan, Option<PathBuf>), Failure> {
+) -> Result<ValidatedBootstrapPlan, Failure> {
     let invocation =
         args::parse_arguments(arguments).map_err(|error| Failure::new("arguments", error))?;
     let environment = args::read_environment(environment)
@@ -1120,10 +1128,11 @@ fn configure(
         .iter()
         .map(|(key, value)| BootstrapOverride::new(key, value))
         .collect();
-    let plan =
+    let mut plan =
         classify_bootstrap(context, &environment, &command_line).map_err(refused_bootstrap)?;
     let selected_folder = selected.and_then(|(path, _)| path.parent().map(Path::to_path_buf));
-    Ok((plan, selected_folder))
+    plan.resolve_log_file(selected_folder.as_deref(), invocation_directory);
+    Ok(plan)
 }
 
 fn refused_bootstrap(refusal: BootstrapRefusal) -> Failure {

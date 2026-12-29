@@ -219,8 +219,9 @@ fn read_log(log: &str) -> Result<Tables, String> {
     })
 }
 
-/// The settings an options file states, and the flushes and compressions of `log`. Refuses
-/// settings under which the engine could have begun a new log within the run.
+/// The settings an options file states, and the flushes and compressions of `log`, which is the
+/// whole log of one open. Refuses a time at which the engine begins a new log; one begun because
+/// the last was full is refused where the log is read.
 pub fn records(log: &str, options: &str) -> Result<EngineRecords, String> {
     let mut database: BTreeMap<&str, &str> = BTreeMap::new();
     let mut families: Vec<(&str, BTreeMap<&str, &str>)> = Vec::new();
@@ -245,7 +246,7 @@ pub fn records(log: &str, options: &str) -> Result<EngineRecords, String> {
         let value = database.get(key).and_then(|value| value.parse().ok());
         value.ok_or_else(|| format!("the options state no {key}"))
     };
-    if number("max_log_file_size")? != 0 || number("log_file_time_to_roll")? != 0 {
+    if number("log_file_time_to_roll")? != 0 {
         return Err("the engine may begin a new log within a run".into());
     }
     let mut tables = read_log(log)?;
@@ -297,9 +298,9 @@ pub fn read(store: &Path) -> Result<EngineRecords, String> {
         }
     }
     let (_, options) = newest.ok_or("the store has no options file")?;
-    let log = fs::read(store.join("LOG")).map_err(failed)?;
+    let log = engine_log::whole_open(store)?;
     let options = fs::read_to_string(options).map_err(failed)?;
-    records(&String::from_utf8_lossy(&log), &options)
+    records(&log, &options)
 }
 
 #[cfg(test)]
@@ -340,7 +341,7 @@ mod tests {
   max_background_jobs=2
   max_background_flushes=-1
   max_background_compactions=-1
-  max_log_file_size=0
+  max_log_file_size=16777216
   log_file_time_to_roll=0
 [CFOptions \"edges\"]
   compression=kLZ4Compression
@@ -496,6 +497,40 @@ mod tests {
         assert_eq!(records.flush_jobs[&Cause::Close], 1);
     }
 
+    /// One open with a flush and a close, by the arm's own calls.
+    fn open_and_close(database: grax_storage::Database) {
+        let write = database.begin_write().unwrap();
+        write.create_node(Vec::new(), PropMap::new()).unwrap();
+        write.commit().unwrap();
+        arm::close(database, arm::CLOSE_LIMIT).unwrap();
+    }
+
+    #[test]
+    fn old_logs_of_earlier_opens_are_accepted_and_a_roll_within_the_run_is_refused() {
+        // redb keeps no log.
+        if arm::ARM == "redb" {
+            return;
+        }
+        let scratch = Scratch::new("engine-records-old-logs");
+        let path = scratch.0.join("store");
+        let settings = Requested::defaults(32 << 20);
+        open_and_close(arm::create(&path, &settings).unwrap());
+        for _ in 0..2 {
+            open_and_close(arm::open(&path, &settings).unwrap());
+        }
+        let old = fs::read_dir(&path).unwrap().filter(|entry| {
+            let name = entry.as_ref().unwrap().file_name();
+            name.to_string_lossy().starts_with("LOG.old.")
+        });
+        assert!(old.count() >= 2);
+        read(&path).unwrap();
+
+        // What a roll leaves: an earlier part with the header lines of this same open.
+        fs::copy(path.join("LOG"), path.join("LOG.old.1")).unwrap();
+        let why = read(&path).unwrap_err();
+        assert!(why.contains("rotated"), "{why}");
+    }
+
     fn without(line_holding: &str) -> String {
         let lines: Vec<_> = LOG.lines().filter(|l| !l.contains(line_holding)).collect();
         assert!(lines.len() < LOG.lines().count());
@@ -567,7 +602,6 @@ mod tests {
         // What the changes are made from is itself accepted.
         records(LOG, OPTIONS).unwrap();
         for options in [
-            OPTIONS.replace("max_log_file_size=0", "max_log_file_size=1024"),
             OPTIONS.replace("log_file_time_to_roll=0", "log_file_time_to_roll=60"),
             OPTIONS.replace("max_background_jobs=2", ""),
             OPTIONS.replace("[CFOptions \"edges\"]", "[CFOptions \"nodes\"]"),

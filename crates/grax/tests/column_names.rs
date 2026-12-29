@@ -144,6 +144,7 @@ fn a_function_is_named_in_any_case() {
         }
         // A lookup by id is planned as one.
         let by_id = plan(db, "EXPLAIN MATCH (n) WHERE ID(n) = 1 RETURN n");
+        assert!(by_id.contains("NodeByIdSeek"), "{by_id}");
         assert_eq!(
             by_id,
             plan(db, "EXPLAIN MATCH (n) WHERE id(n) = 1 RETURN n")
@@ -156,8 +157,9 @@ fn a_function_is_named_in_any_case() {
     });
 }
 
+/// Only the item's written text is checked; the plan still shows expressions, literals included.
 #[test]
-fn a_plan_holds_no_source_text() {
+fn an_items_written_text_is_not_in_the_plan() {
     with_db(|db| {
         for statement in [
             "EXPLAIN MATCH (n) RETURN id(n)   +  71",

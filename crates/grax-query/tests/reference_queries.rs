@@ -180,7 +180,7 @@ impl Session {
             rendered.sort();
         }
         self.lines.push(format!("outcome {kind}"));
-        let columns: Vec<&str> = columns.iter().map(|c| recorded_name(c)).collect();
+        let columns = recorded_headers(src, columns);
         self.lines.push(format!("columns {}", columns.join(",")));
         self.lines.push(format!(
             "compare {}",
@@ -202,17 +202,24 @@ impl Session {
 }
 
 /// The references of the `sum_avg` and `min_max_collect` rows were recorded when a column without
-/// an alias was named `f(...)` and not by its text. They stay as recorded, so those names are
-/// mapped back.
-fn recorded_name(column: &str) -> &str {
-    match column {
-        "sum(p.age)" | "sum(p.score)" => "sum(...)",
-        "avg(p.age)" | "avg(p.score)" => "avg(...)",
-        "min(p.age)" => "min(...)",
-        "max(p.age)" => "max(...)",
-        "collect(p.name)" => "collect(...)",
-        other => other,
-    }
+/// an alias was named `f(...)` and not by its text. They stay as recorded: the headers of those two
+/// statements must be the text names, in order, and are then mapped to the recorded ones.
+fn recorded_headers(src: &str, columns: Vec<String>) -> Vec<String> {
+    let (now, recorded) = if src.contains("sum(p.age)") {
+        (
+            "city,sum(p.age),avg(p.age),sum(p.score),avg(p.score)",
+            "city,sum(...),avg(...),sum(...),avg(...)",
+        )
+    } else if src.contains("collect(p.name)") {
+        (
+            "city,min(p.age),max(p.age),collect(p.name)",
+            "city,min(...),max(...),collect(...)",
+        )
+    } else {
+        return columns;
+    };
+    assert_eq!(columns, now.split(',').collect::<Vec<_>>(), "{src}");
+    recorded.split(',').map(str::to_owned).collect()
 }
 
 fn name<T>(found: Result<Option<T>, StorageError>) -> T {

@@ -212,7 +212,7 @@ Consequences stated as rules (each follows from the table):
   used is carried by nothing.
 - **List literal** `[e1, e2, ...]`, possibly empty; a trailing comma is an error. [oC]
 - **Function call** `name(args)`; any identifier but `case` (below) is a syntactically valid name and the argument list may be
-  empty; names are not resolved at parse time. A single argument `*` is accepted for **any** function name (only `count(*)` is meaningful; the name is checked later); `*` may not be mixed with other arguments and may not appear elsewhere in an expression. [Grax decision (§9.10)]
+  empty; names are not resolved at parse time, though a known function name, written in any case, is held in its own spelling (§5.10). A single argument `*` is accepted for **any** function name (only `count(*)` is meaningful; the name is checked later); `*` may not be mixed with other arguments and may not appear elsewhere in an expression. [Grax decision (§9.10)]
 - **Property access on a call result** `foo().bar` is a property access whose base is the call. [oC]
 - **Arithmetic and concatenation** `+` is numeric addition and the concatenation of strings and of
   lists; the grammar does not distinguish them. [oC]
@@ -517,7 +517,7 @@ All of this is [Grax decision (§9.14)] (openCypher defines no abstract syntax o
 
 - The scalar functions are `id`, `labels`, `type`, `keys`, `properties`, `coalesce` and `size`; the aggregates
   are `count`, `collect`, `sum`, `avg`, `min` and `max`. These names are matched ignoring ASCII case; another name is an
-  unknown-function error, reported as written, and `*` as the argument of any name but `count` is an invalid query. A scalar function other than `coalesce` given the wrong number of arguments yields
+  unknown-function error (the library's message shows it as written; over HTTP and gRPC the message is fixed), and `*` as the argument of any name but `count` is an invalid query. A scalar function other than `coalesce` given the wrong number of arguments yields
   `NULL`, except where a writing statement fails instead (`value-semantics.md` §2).
 - `size(list)` is the number of elements in a list, and `NULL` for `NULL`. A value of any other
   type, a string included, or the wrong number of arguments yields `NULL`, except where a writing

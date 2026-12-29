@@ -9,6 +9,7 @@ use grax_storage::QueryReadProduct;
 
 use crate::cell::ResultRow;
 use crate::error::TraverseError;
+use crate::exec::Pace;
 use crate::exec::{ExecCtx, OpId, Operator};
 use crate::frame::Frame;
 use crate::preflight::{cell_extra_bytes, hydrate_cell};
@@ -116,18 +117,18 @@ impl<'t, P: ProfileSink + 't, R: QueryReadProduct> MaterializeResults<'t, P, R> 
             size_of::<Vec<ResultCell>>()
                 .saturating_add(self.outputs.len().saturating_mul(size_of::<ResultCell>())),
         )?;
+        // A row of many cells looks at the control while it is counted and while it is read.
+        let mut pace = Pace::default();
         for &slot in &self.outputs {
-            reservation.try_grow(cell_extra_bytes(
-                self.frame.get(slot),
-                self.read,
-                self.db,
-                0,
-            )?)?;
+            let cell = self.frame.get(slot);
+            let mut step = || pace.turn(ctx);
+            reservation.try_grow(cell_extra_bytes(cell, self.read, self.db, 0, &mut step)?)?;
         }
         let mut row = Vec::with_capacity(self.outputs.len());
         for &slot in &self.outputs {
             let cell = self.frame.get(slot).clone();
-            row.push(hydrate_cell(cell, self.read, self.db, self.id, ctx, 0)?);
+            let cell = hydrate_cell(cell, self.read, self.db, self.id, ctx, 0, &mut pace)?;
+            row.push(cell);
         }
         ctx.profile().record_row(self.id);
         Ok(row)

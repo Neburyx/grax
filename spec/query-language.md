@@ -605,6 +605,9 @@ variable that `WITH` carries on under its own or another name is not another val
 gives is copied into the answer. Small amounts are not counted one by one, so small properties and
 intermediate values may be left out. A statement close to the budget can fail for it.
 
+A statement that is cancelled or past its deadline stops also while it works on one row, but one
+step over a very large value, such as copying it, searching it or ordering it, runs to its end first.
+
 Either limit is a resource limit error, and a writing statement then stores nothing. Over a server,
 one value of an answer is limited besides to 1 MiB as encoded.
 

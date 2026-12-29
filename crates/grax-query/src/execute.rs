@@ -44,13 +44,13 @@ use grax_storage::{
 use grax_topology::{StoreProductTopology, Topology};
 use grax_traverse::{
     map_write_error, AfterWrites, AggColumn, AggKind, Aggregate, AllNodesScan, AppliedSeekFn,
-    ApplySeek, ApplyUnwind, BoundSet, Caps, CellRef, CollectProfile, Create, CreateEdgeSpec,
-    CreateNodeSpec, Delete, Distinct, Eager, ExecCtx, Expand, ExpandInto, Filter, Frame,
-    GroupColumn, IndexSeek, IntoTarget, ItemFn, LabelRangeScan, LabelScan, Limit, ListItem,
-    MaterializeResults, NoProfile, NodesByIds, OpId, Operator, Parts, Predicate as KeepFn,
-    ProfileSink, Project, ProjectFn, Remove, RemoveItemSpec, ResultRow, ScopeMark, SeekCandidates,
-    SeekOpenFn, SetItemSpec, SetProp, SingleRow, Skip, Sort, SortColumn, StoredCount, Timed,
-    TotalFn, TraverseError, UnwindExpr, UnwindSource, VarLengthExpand, VarTarget, WriteClause,
+    ApplySeek, ApplyUnwind, BoundSet, Caps, CollectProfile, Create, CreateEdgeSpec, CreateNodeSpec,
+    Delete, Distinct, Eager, ExecCtx, Expand, ExpandInto, Filter, Frame, GroupColumn, IndexSeek,
+    IntoTarget, ItemFn, LabelRangeScan, LabelScan, Limit, ListItem, MaterializeResults, NoProfile,
+    NodesByIds, OpId, Operator, Parts, Predicate as KeepFn, ProfileSink, Project, ProjectFn,
+    Remove, RemoveItemSpec, ResultRow, ScopeMark, SeekCandidates, SeekOpenFn, SetItemSpec, SetProp,
+    SingleRow, Skip, Sort, SortColumn, StoredCount, Timed, TotalFn, TraverseError, UnwindExpr,
+    UnwindSource, VarLengthExpand, VarTarget, WriteClause,
 };
 
 use crate::ast::{case_parts, Expr, ExprKind};
@@ -60,8 +60,8 @@ use crate::bind::{
     NodeBinding, Slot,
 };
 use crate::eval::{
-    eval, eval_predicate, held_value, property_of, read_edge_prop, read_node_prop, walk_eq,
-    EvalCtx, InSets, ParameterSets, ValueLimits,
+    eval, eval_predicate, held_value, prop_matches, property_of, read_edge_prop, read_node_prop,
+    Control, EvalCtx, InSets, ParameterSets, ValueLimits,
 };
 use crate::explain::render_plan_with_caps;
 use crate::label_bitmap::LabelBitmaps;
@@ -3356,6 +3356,8 @@ where
     /// Whether the statement has a write clause, in any part.
     writing: bool,
     parameter_sets: ParameterSets,
+    /// The work inside rows that all closures count before they look at the control.
+    units: Rc<Cell<usize>>,
     cur_scope: &'t BTreeMap<String, Slot>,
     next_scope: Option<&'t BTreeMap<String, Slot>>,
     /// The sort keys of the projection being compiled that sort by the item written as they are.
@@ -3480,6 +3482,7 @@ where
             writes: Vec::new(),
             writing: false,
             parameter_sets: ParameterSets::default(),
+            units: Rc::default(),
             cur_scope: &EMPTY_SCOPE,
             next_scope: None,
             sorted_items: Vec::new(),
@@ -4664,6 +4667,12 @@ where
         )
     }
 
+    /// What stops one compiled closure's work inside a row.
+    fn control(&self) -> Control {
+        let cancel = self.cancel.clone();
+        Control::new(cancel, self.deadline, Rc::clone(&self.units))
+    }
+
     /// [`Compiler::carried_fn`] over the items of a written list.
     fn item_of(&self, items: Vec<Expr>) -> ItemFn<'t> {
         let view = self.view;
@@ -4674,6 +4683,7 @@ where
         let writing = self.writing;
         let in_sets = self.in_sets();
         let limits = self.value_limits();
+        let control = self.control();
         Box::new(move |index, frame: &Frame, admit| {
             let ectx = EvalCtx {
                 view,
@@ -4684,8 +4694,9 @@ where
                 strict: writing,
                 strict_properties: writing,
                 in_sets: Some(&in_sets),
-                limits,
+                limits: limits.under(&control),
             };
+            control.tick(1)?;
             // What is already held is admitted before it is copied.
             match held_value(&items[index], frame, &ectx) {
                 Some(held) => admit.admit(ListItem::Held(held)),
@@ -4735,6 +4746,7 @@ where
             .collect();
         let in_sets = self.in_sets();
         let limits = self.value_limits();
+        let control = self.control();
         Box::new(move |frame: &Frame| -> Result<bool, TraverseError> {
             let ectx = EvalCtx {
                 view,
@@ -4745,9 +4757,10 @@ where
                 strict: false,
                 strict_properties,
                 in_sets: Some(&in_sets),
-                limits,
+                limits: limits.under(&control),
             };
             for (c, (reads, told)) in checks.iter().zip(&read_anyway) {
+                control.tick(1)?;
                 let reads = *reads || told.as_ref().is_some_and(|told| told.get());
                 let ok = match c {
                     Check::Never => false,
@@ -4770,7 +4783,7 @@ where
                     Check::NodeProp { slot, prop, value } => {
                         let id = frame.node_at(*slot)?;
                         let actual = read_node_prop(id, *prop, view)?;
-                        prop_matches(&actual, value, frame, &ectx)?
+                        prop_matches(actual, value, frame, &ectx)?
                     }
                     Check::EdgeProp { slot, prop, value } => {
                         let eid = frame
@@ -4778,7 +4791,7 @@ where
                             .as_edge()
                             .ok_or(TraverseError::SlotNotNode(*slot))?;
                         let actual = read_edge_prop(eid, *prop, view)?;
-                        prop_matches(&actual, value, frame, &ectx)?
+                        prop_matches(actual, value, frame, &ectx)?
                     }
                     Check::Where { expr } => eval_predicate(expr, frame, &ectx)? == Trilean::True,
                 };
@@ -4799,6 +4812,7 @@ where
         let strict_properties = self.writing;
         let in_sets = self.in_sets();
         let limits = self.value_limits();
+        let control = self.control();
         Box::new(move |frame: &Frame| -> Result<bool, TraverseError> {
             let ectx = EvalCtx {
                 view,
@@ -4809,8 +4823,9 @@ where
                 strict: false,
                 strict_properties,
                 in_sets: Some(&in_sets),
-                limits,
+                limits: limits.under(&control),
             };
+            control.tick(1)?;
             Ok(eval_predicate(&predicate, frame, &ectx)? == Trilean::True)
         })
     }
@@ -4900,6 +4915,7 @@ where
         let strict_properties = self.writing;
         let in_sets = self.in_sets();
         let limits = self.value_limits();
+        let control = self.control();
         Box::new(move |frame: &Frame| {
             let ectx = EvalCtx {
                 view,
@@ -4910,8 +4926,9 @@ where
                 strict,
                 strict_properties,
                 in_sets: Some(&in_sets),
-                limits,
+                limits: limits.under(&control),
             };
+            control.tick(1)?;
             eval(&expr, frame, &ectx)
         })
     }
@@ -4928,6 +4945,7 @@ where
         let strict = self.writing && !self.terminal;
         let in_sets = self.in_sets();
         let limits = self.value_limits();
+        let control = self.control();
         Box::new(move |frame: &Frame| {
             let ectx = EvalCtx {
                 view,
@@ -4938,8 +4956,9 @@ where
                 strict,
                 strict_properties: true,
                 in_sets: Some(&in_sets),
-                limits,
+                limits: limits.under(&control),
             };
+            control.tick(1)?;
             eval(&expr, frame, &ectx)
         })
     }
@@ -5772,6 +5791,7 @@ where
     /// parameter — it cannot reference row variables, so an empty frame/scope suffices).
     fn const_u64(&self, expr: &Expr) -> Result<u64, ExecError> {
         let frame = Frame::new(0, 0);
+        let control = self.control();
         let ectx = EvalCtx {
             view: self.view,
             catalog: self.catalog,
@@ -5781,7 +5801,7 @@ where
             strict: false,
             strict_properties: self.writing,
             in_sets: None,
-            limits: self.value_limits(),
+            limits: self.value_limits().under(&control),
         };
         match eval(expr, &frame, &ectx)? {
             grax_traverse::EvalCell::Value(Value::Int(n)) if n >= 0 => Ok(n as u64),
@@ -5902,25 +5922,6 @@ fn is_projection_tail(plan: &PhysicalPlan) -> bool {
             | PhysicalPlan::Skip { .. }
             | PhysicalPlan::Limit { .. }
     )
-}
-
-/// `actual = eval(value)` under predicate equality — the residual test for an inline pattern
-/// property. A scalar or list value is compared as in `WHERE`; only an entity, path or map is a
-/// definite mismatch.
-fn prop_matches<R: QueryReadProduct>(
-    actual: &Value,
-    value: &Expr,
-    frame: &Frame,
-    ectx: &EvalCtx<'_, R>,
-) -> Result<bool, TraverseError> {
-    match eval(value, frame, ectx)? {
-        grax_traverse::EvalCell::Value(v) => Ok(cmp::pred_eq(actual, &v) == Trilean::True),
-        list @ grax_traverse::EvalCell::List(_) => {
-            let (actual, list) = (CellRef::Value(actual), CellRef::Cell(&list));
-            Ok(walk_eq(actual, list) == Trilean::True)
-        }
-        _ => Ok(false),
-    }
 }
 
 fn rel_ty(rt: &BoundRelType) -> Option<RelTypeId> {

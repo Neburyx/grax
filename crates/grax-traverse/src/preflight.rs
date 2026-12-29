@@ -15,6 +15,7 @@ use grax_storage::QueryReadProduct;
 
 use crate::cell::EvalCell;
 use crate::error::TraverseError;
+use crate::exec::Pace;
 use crate::exec::{ExecCtx, OpId};
 use crate::profile::ProfileSink;
 
@@ -48,7 +49,7 @@ pub fn preflight_rows_extra_bytes_product<R: QueryReadProduct>(
     for row in rows {
         total = total.saturating_add(row.len().saturating_mul(size_of::<ResultCell>()));
         for cell in row {
-            total = total.saturating_add(cell_extra_bytes(cell, read, db, 0)?);
+            total = total.saturating_add(cell_extra_bytes(cell, read, db, 0, &mut || Ok(()))?);
         }
     }
     Ok(total)
@@ -59,7 +60,9 @@ pub(crate) fn cell_extra_bytes<R: QueryReadProduct>(
     read: &R,
     db: DatabaseId,
     depth: usize,
+    step: &mut dyn FnMut() -> Result<(), TraverseError>,
 ) -> Result<usize, TraverseError> {
+    step()?;
     Ok(match cell {
         EvalCell::Empty => return Err(unbound()),
         EvalCell::Value(value) => {
@@ -79,7 +82,8 @@ pub(crate) fn cell_extra_bytes<R: QueryReadProduct>(
         EvalCell::List(items) => {
             let mut total = items.len().saturating_mul(size_of::<ResultCell>());
             for item in items {
-                total = total.saturating_add(cell_extra_bytes(item, read, db, deeper(depth)?)?);
+                let inner = cell_extra_bytes(item, read, db, deeper(depth)?, step)?;
+                total = total.saturating_add(inner);
             }
             total
         }
@@ -90,7 +94,7 @@ pub(crate) fn cell_extra_bytes<R: QueryReadProduct>(
                     .saturating_add(size_of::<String>())
                     .saturating_add(key.len())
                     .saturating_add(size_of::<ResultCell>())
-                    .saturating_add(cell_extra_bytes(value, read, db, deeper(depth)?)?);
+                    .saturating_add(cell_extra_bytes(value, read, db, deeper(depth)?, step)?);
             }
             total
         }
@@ -138,10 +142,11 @@ pub fn hydrate_reserved_rows_product<P: ProfileSink, R: QueryReadProduct>(
     ctx: &ExecCtx<'_, P>,
 ) -> Result<RowBatch, TraverseError> {
     let mut hydrated = Vec::with_capacity(rows.len());
+    let mut pace = Pace::default();
     for row in rows {
         let mut cells = Vec::with_capacity(row.len());
         for cell in row {
-            cells.push(hydrate_cell(cell, read, db, op, ctx, 0)?);
+            cells.push(hydrate_cell(cell, read, db, op, ctx, 0, &mut pace)?);
         }
         hydrated.push(cells);
     }
@@ -155,7 +160,9 @@ pub(crate) fn hydrate_cell<P: ProfileSink, R: QueryReadProduct>(
     op: OpId,
     ctx: &ExecCtx<'_, P>,
     depth: usize,
+    pace: &mut Pace,
 ) -> Result<ResultCell, TraverseError> {
+    pace.turn(ctx)?;
     Ok(match cell {
         EvalCell::Empty => return Err(unbound()),
         EvalCell::Value(value) => {
@@ -178,13 +185,14 @@ pub(crate) fn hydrate_cell<P: ProfileSink, R: QueryReadProduct>(
         EvalCell::List(items) => ResultCell::List(
             items
                 .into_iter()
-                .map(|item| hydrate_cell(item, read, db, op, ctx, deeper(depth)?))
+                .map(|item| hydrate_cell(item, read, db, op, ctx, deeper(depth)?, pace))
                 .collect::<Result<_, _>>()?,
         ),
         EvalCell::Map(map) => ResultCell::Map(
             map.into_iter()
                 .map(|(key, value)| {
-                    Ok((key, hydrate_cell(value, read, db, op, ctx, deeper(depth)?)?))
+                    let value = hydrate_cell(value, read, db, op, ctx, deeper(depth)?, pace)?;
+                    Ok((key, value))
                 })
                 .collect::<Result<BTreeMap<_, _>, TraverseError>>()?,
         ),
@@ -197,8 +205,8 @@ mod tests {
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
     use grax_core::{
-        EdgeId, ErrorCode, LabelId, MemoryGovernor, MemoryOwner, NodeId, PropKeyId, PropMap,
-        RelTypeId, RowBatch, Value,
+        CancellationToken, EdgeId, ErrorCode, LabelId, MemoryGovernor, MemoryOwner, NodeId,
+        PropKeyId, PropMap, RelTypeId, RowBatch, Value,
     };
     use grax_storage::Database;
     use grax_testkit::{
@@ -468,6 +476,32 @@ mod tests {
             vec![vec![wrapped_in_lists(64, EvalCell::NodeRef(f.bare))]],
         );
         assert!(hydrated.is_ok(), "a node without properties adds no level");
+    }
+
+    #[test]
+    fn hydrating_a_long_row_stops_when_cancelled() {
+        let f = fixture("hydrate-control");
+        let view = f.owned.handle().snapshot_read().expect("snapshot");
+        let governor = MemoryGovernor::new(1 << 20);
+        let token = CancellationToken::new();
+        token.cancel();
+        let ctx = ExecCtx::new(&NoProfile, &governor, Caps::default()).with_cancel(token);
+        let db = f.owned.handle().database_id();
+        for (len, stops) in [(10, false), (1000, true)] {
+            let cell = EvalCell::List(vec![EvalCell::Value(Value::Int(1)); len]);
+            let rows = vec![vec![cell]];
+            let bytes = preflight_rows_extra_bytes_product(&rows, &view, db).expect("size");
+            let reservation = governor
+                .try_reserve(MemoryOwner::OutputChannel, bytes)
+                .expect("room");
+            let got = hydrate_reserved_rows_product(rows, reservation, &view, db, OpId(1), &ctx);
+            if stops {
+                assert!(matches!(got, Err(TraverseError::Cancelled)), "{len}");
+            } else {
+                got.expect("a short row is not looked at");
+            }
+        }
+        assert_eq!(governor.in_use(), 0);
     }
 
     fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {

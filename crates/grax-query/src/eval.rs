@@ -26,7 +26,7 @@
 //! treated as `NULL` defensively, not as a user-visible error.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -40,7 +40,9 @@ use grax_core::{
     NodeId, PropKeyId, Reservation, Value,
 };
 use grax_storage::{Catalog, QueryReadProduct};
-use grax_traverse::{cell_size, value_limit, CellRef, EvalCell, Frame, TraverseError, View};
+use grax_traverse::{
+    cell_size, check_control, value_limit, CellRef, EvalCell, Frame, TraverseError, View,
+};
 
 use crate::ast::{BinaryOp, Expr, ExprKind, UnaryOp};
 use crate::bind::Slot;
@@ -71,6 +73,59 @@ pub struct EvalCtx<'a, R: QueryReadProduct> {
 pub struct ValueLimits<'a> {
     max_bytes: usize,
     governor: Option<&'a MemoryGovernor>,
+    control: Option<&'a Control>,
+}
+
+/// The units of work inside rows between two looks at the statement's token and deadline. A unit
+/// is one operand, argument, item, label or compared pair, or one byte of a text that is
+/// compared, searched or joined.
+const CHECK_UNITS: usize = 4096;
+
+/// Stops a statement whose work inside a row runs long. The closures of one compiled part of a
+/// statement share the count, so many short evaluations are checked as one long one is. Each
+/// worker compiles for itself and counts alone.
+#[derive(Clone, Default)]
+pub(crate) struct Control {
+    cancel: Option<CancellationToken>,
+    deadline: Option<Deadline>,
+    units: Rc<Cell<usize>>,
+}
+
+impl Control {
+    pub(crate) fn new(
+        cancel: Option<CancellationToken>,
+        deadline: Option<Deadline>,
+        units: Rc<Cell<usize>>,
+    ) -> Self {
+        Self {
+            cancel,
+            deadline,
+            units,
+        }
+    }
+
+    /// Counts `units` of work and, when a check is due, returns what it finds.
+    pub(crate) fn tick(&self, units: usize) -> Result<(), TraverseError> {
+        let sum = self.units.get().saturating_add(units);
+        if sum < CHECK_UNITS {
+            self.units.set(sum);
+            return Ok(());
+        }
+        self.units.set(0);
+        #[cfg(test)]
+        if let Some(token) = CANCEL_WHEN_DUE.with(Cell::take) {
+            token.cancel();
+        }
+        check_control(self.cancel.as_ref(), self.deadline)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Cancelled by the next check that work inside a row makes due.
+    pub(crate) static CANCEL_WHEN_DUE: Cell<Option<CancellationToken>> = const { Cell::new(None) };
+    /// The calls of [`eval`], each of which makes a value.
+    static EVALS: Cell<usize> = const { Cell::new(0) };
 }
 
 impl<'a> ValueLimits<'a> {
@@ -78,6 +133,7 @@ impl<'a> ValueLimits<'a> {
     pub const NONE: Self = Self {
         max_bytes: usize::MAX,
         governor: None,
+        control: None,
     };
 
     /// The limits of a statement that runs under `governor`.
@@ -85,7 +141,24 @@ impl<'a> ValueLimits<'a> {
         Self {
             max_bytes: value_limit(governor),
             governor: Some(governor),
+            control: None,
         }
+    }
+
+    /// These limits, for work that `control` can stop.
+    pub(crate) fn under<'c>(self, control: &'c Control) -> ValueLimits<'c>
+    where
+        'a: 'c,
+    {
+        ValueLimits {
+            control: Some(control),
+            ..self
+        }
+    }
+
+    /// Counts `units` of work against the control, if there is one.
+    pub(crate) fn tick(self, units: usize) -> Result<(), TraverseError> {
+        self.control.map_or(Ok(()), |control| control.tick(units))
     }
 
     /// Refuses a value of `bytes` that is over the limit, before it is built.
@@ -148,6 +221,8 @@ pub fn eval<R: QueryReadProduct>(
     frame: &Frame,
     ctx: &EvalCtx<'_, R>,
 ) -> Result<EvalCell, TraverseError> {
+    #[cfg(test)]
+    EVALS.with(|n| n.set(n.get() + 1));
     match &expr.kind {
         ExprKind::Literal(v) => Ok(EvalCell::Value(v.clone())),
         ExprKind::Parameter(name) => Ok(EvalCell::Value(
@@ -195,6 +270,7 @@ pub fn eval<R: QueryReadProduct>(
             let mut admit = |held: usize| {
                 size = size.saturating_add(size_of::<EvalCell>().saturating_add(held));
                 ctx.limits.admit(size)?;
+                ctx.limits.tick(1)?;
                 if held > 0 {
                     working.add(held)?;
                 }
@@ -227,8 +303,7 @@ pub fn eval<R: QueryReadProduct>(
         ExprKind::Unary { op, expr } => eval_unary(*op, expr, frame, ctx),
         ExprKind::Binary { op, lhs, rhs } => eval_binary(*op, lhs, rhs, frame, ctx),
         ExprKind::IsNull { expr, negated } => {
-            let v = eval(expr, frame, ctx)?;
-            let is_null = is_null_cell(&v);
+            let is_null = is_null_ref(operand(expr, frame, ctx)?.get());
             Ok(bool_cell(is_null != *negated))
         }
         ExprKind::InList { expr, list } => eval_in_list(expr, list, frame, ctx),
@@ -269,6 +344,59 @@ pub(crate) fn held_value<'v, R: QueryReadProduct>(
     })
 }
 
+/// An operand: read where it is held, or made for this evaluation.
+pub(crate) enum Operand<'v> {
+    Held(CellRef<'v>),
+    Made(EvalCell),
+}
+
+impl<'v> Operand<'v> {
+    pub(crate) fn get(&self) -> CellRef<'_> {
+        match self {
+            Operand::Held(held) => *held,
+            Operand::Made(cell) => CellRef::Cell(cell),
+        }
+    }
+
+    /// Charges a value that was made, for as long as the result is kept. A held one is no copy.
+    fn hold<'a>(&self, limits: ValueLimits<'a>) -> Result<Option<Working<'a>>, TraverseError> {
+        match self {
+            Operand::Held(_) => Ok(None),
+            Operand::Made(cell) => limits.hold(cell).map(Some),
+        }
+    }
+}
+
+pub(crate) fn operand<'v, R: QueryReadProduct>(
+    expr: &'v Expr,
+    frame: &'v Frame,
+    ctx: &EvalCtx<'v, R>,
+) -> Result<Operand<'v>, TraverseError> {
+    Ok(match held_value(expr, frame, ctx) {
+        Some(held) => Operand::Held(held),
+        None => Operand::Made(eval(expr, frame, ctx)?),
+    })
+}
+
+/// An inline pattern property test, `actual = value` as in `WHERE`. `actual` is a copy from the
+/// record, so it is charged while `value` is computed.
+pub(crate) fn prop_matches<R: QueryReadProduct>(
+    actual: Value,
+    value: &Expr,
+    frame: &Frame,
+    ctx: &EvalCtx<'_, R>,
+) -> Result<bool, TraverseError> {
+    let actual = EvalCell::Value(actual);
+    let (_held, value) = match held_value(value, frame, ctx) {
+        Some(held) => (None, Operand::Held(held)),
+        None => {
+            let charge = ctx.limits.hold(&actual)?;
+            (Some(charge), Operand::Made(eval(value, frame, ctx)?))
+        }
+    };
+    Ok(pred_eq(CellRef::Cell(&actual), value.get(), ctx.limits)? == Trilean::True)
+}
+
 /// `CASE`: the `WHEN`s in the order written until one matches, then its `THEN`; if none does, the
 /// `ELSE`, or null. Nothing else is evaluated. An operand is evaluated once, and a `WHEN` matches
 /// it as `=` does; with no operand each `WHEN` is a predicate.
@@ -279,16 +407,19 @@ fn eval_case<R: QueryReadProduct>(
     frame: &Frame,
     ctx: &EvalCtx<'_, R>,
 ) -> Result<EvalCell, TraverseError> {
-    let operand = operand.map(|e| eval(e, frame, ctx)).transpose()?;
-    let _held = operand
-        .as_ref()
-        .map(|cell| ctx.limits.hold(cell))
-        .transpose()?;
+    let subject = operand.map(|e| self::operand(e, frame, ctx)).transpose()?;
+    let _held = match &subject {
+        Some(subject) => subject.hold(ctx.limits)?,
+        None => None,
+    };
     for (when, then) in branches {
-        let value = eval(when, frame, ctx)?;
-        let matched = match &operand {
-            Some(operand) => pred_eq_cell(operand, &value),
-            None => boolean(&value, "CASE WHEN", ctx)?,
+        ctx.limits.tick(1)?;
+        let matched = match &subject {
+            Some(subject) => {
+                let value = self::operand(when, frame, ctx)?;
+                pred_eq(subject.get(), value.get(), ctx.limits)?
+            }
+            None => boolean(&eval(when, frame, ctx)?, "CASE WHEN", ctx)?,
         };
         if matched == Trilean::True {
             return eval(then, frame, ctx);
@@ -537,6 +668,7 @@ fn eval_label_test<R: QueryReadProduct>(
         EvalCell::NodeRef(id) => {
             let dangling = || TraverseError::DanglingNode(*id);
             for name in labels {
+                ctx.limits.tick(1)?;
                 // An un-interned label name cannot be carried by anything → the conjunction fails,
                 // for a node that is there.
                 let Some(lid) = ctx.catalog.label_id(name)? else {
@@ -556,6 +688,7 @@ fn eval_label_test<R: QueryReadProduct>(
                 .edge(*id, ctx.db)?
                 .ok_or(TraverseError::DanglingEdge(*id))?;
             for name in labels {
+                ctx.limits.tick(1)?;
                 if ctx.catalog.reltype_id(name)? != Some(snap.ty) {
                     return Ok(bool_cell(false));
                 }
@@ -594,6 +727,7 @@ fn eval_function<R: QueryReadProduct>(
                         .ok_or(TraverseError::DanglingNode(n))?;
                     let mut out = Vec::with_capacity(snap.labels.len());
                     for l in &snap.labels {
+                        ctx.limits.tick(1)?;
                         if let Some(name) = ctx.catalog.label_name(*l)? {
                             out.push(Value::Str(name));
                         }
@@ -642,6 +776,7 @@ fn eval_function<R: QueryReadProduct>(
             };
             let mut out = Vec::with_capacity(keys.len());
             for k in keys {
+                ctx.limits.tick(1)?;
                 if let Some(name) = ctx.catalog.propkey_name(k)? {
                     out.push(Value::Str(name));
                 }
@@ -670,6 +805,7 @@ fn eval_function<R: QueryReadProduct>(
             };
             let mut out = BTreeMap::new();
             for (k, v) in props {
+                ctx.limits.tick(1)?;
                 if let Some(name) = ctx.catalog.propkey_name(k)? {
                     out.insert(name, v);
                 }
@@ -678,6 +814,7 @@ fn eval_function<R: QueryReadProduct>(
         }
         "coalesce" => {
             for a in args {
+                ctx.limits.tick(1)?;
                 let c = eval(a, frame, ctx)?;
                 if !is_null_cell(&c) {
                     return Ok(c);
@@ -718,7 +855,7 @@ fn eval_unary<R: QueryReadProduct>(
     let v = eval(expr, frame, ctx)?;
     match op {
         UnaryOp::Not => Ok(from_trilean(not3(boolean(&v, "NOT", ctx)?))),
-        UnaryOp::Neg => match scalar(&v) {
+        UnaryOp::Neg => match scalar(CellRef::Cell(&v)) {
             Some(Value::Int(i)) => match i.checked_neg() {
                 Some(n) => Ok(EvalCell::Value(Value::Int(n))),
                 None => uncomputable(Some(TraverseError::Arithmetic("negation")), ctx),
@@ -748,6 +885,7 @@ fn eval_binary<R: QueryReadProduct>(
     frame: &Frame,
     ctx: &EvalCtx<'_, R>,
 ) -> Result<EvalCell, TraverseError> {
+    ctx.limits.tick(1)?;
     // AND/OR short-circuit in 3-valued logic, so evaluate operands lazily for them.
     match op {
         BinaryOp::And => {
@@ -768,24 +906,33 @@ fn eval_binary<R: QueryReadProduct>(
         }
         _ => {}
     }
-    let a = eval(lhs, frame, ctx)?;
-    let _held = ctx.limits.hold(&a)?;
-    let b = eval(rhs, frame, ctx)?;
+    let a = operand(lhs, frame, ctx)?;
+    let _held = a.hold(ctx.limits)?;
+    let b = operand(rhs, frame, ctx)?;
+    let (a, b) = (a.get(), b.get());
+    if matches!(
+        op,
+        BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte
+    ) {
+        if let (Some(x), Some(y)) = (scalar(a), scalar(b)) {
+            tick_texts(x, y, ctx.limits)?;
+        }
+    }
     Ok(match op {
-        BinaryOp::Eq => from_trilean(pred_eq_cell(&a, &b)),
-        BinaryOp::Neq => from_trilean(not3(pred_eq_cell(&a, &b))),
-        BinaryOp::Lt => from_trilean(order_cmp(&a, &b, |o| o.is_lt())),
-        BinaryOp::Lte => from_trilean(order_cmp(&a, &b, |o| o.is_le())),
-        BinaryOp::Gt => from_trilean(order_cmp(&a, &b, |o| o.is_gt())),
-        BinaryOp::Gte => from_trilean(order_cmp(&a, &b, |o| o.is_ge())),
-        BinaryOp::Add => arith_add(&a, &b, ctx)?,
-        BinaryOp::Sub => arith_num(&a, &b, ("-", i64::checked_sub, |x, y| x - y), ctx)?,
-        BinaryOp::Mul => arith_num(&a, &b, ("*", i64::checked_mul, |x, y| x * y), ctx)?,
-        BinaryOp::Div => arith_num(&a, &b, ("/", i64::checked_div, |x, y| x / y), ctx)?,
-        BinaryOp::Mod => arith_num(&a, &b, ("%", checked_remainder, |x, y| x % y), ctx)?,
-        BinaryOp::StartsWith => str_test(&a, &b, |h, n| h.starts_with(n)),
-        BinaryOp::EndsWith => str_test(&a, &b, |h, n| h.ends_with(n)),
-        BinaryOp::Contains => str_test(&a, &b, |h, n| h.contains(n)),
+        BinaryOp::Eq => from_trilean(pred_eq(a, b, ctx.limits)?),
+        BinaryOp::Neq => from_trilean(not3(pred_eq(a, b, ctx.limits)?)),
+        BinaryOp::Lt => from_trilean(order_cmp(a, b, |o| o.is_lt())),
+        BinaryOp::Lte => from_trilean(order_cmp(a, b, |o| o.is_le())),
+        BinaryOp::Gt => from_trilean(order_cmp(a, b, |o| o.is_gt())),
+        BinaryOp::Gte => from_trilean(order_cmp(a, b, |o| o.is_ge())),
+        BinaryOp::Add => arith_add(a, b, ctx)?,
+        BinaryOp::Sub => arith_num(a, b, ("-", i64::checked_sub, |x, y| x - y), ctx)?,
+        BinaryOp::Mul => arith_num(a, b, ("*", i64::checked_mul, |x, y| x * y), ctx)?,
+        BinaryOp::Div => arith_num(a, b, ("/", i64::checked_div, |x, y| x / y), ctx)?,
+        BinaryOp::Mod => arith_num(a, b, ("%", checked_remainder, |x, y| x % y), ctx)?,
+        BinaryOp::StartsWith => str_test(a, b, ctx.limits, |h, n| h.starts_with(n))?,
+        BinaryOp::EndsWith => str_test(a, b, ctx.limits, |h, n| h.ends_with(n))?,
+        BinaryOp::Contains => str_test(a, b, ctx.limits, |h, n| h.contains(n))?,
         BinaryOp::And | BinaryOp::Or => unreachable!("handled above"),
     })
 }
@@ -796,15 +943,16 @@ fn eval_in_list<R: QueryReadProduct>(
     frame: &Frame,
     ctx: &EvalCtx<'_, R>,
 ) -> Result<EvalCell, TraverseError> {
-    let needle = eval(expr, frame, ctx)?;
+    let needle = operand(expr, frame, ctx)?;
+    let _held = needle.hold(ctx.limits)?;
+    let needle = needle.get();
     if let Some(sets) = ctx.in_sets {
-        if let Some(answer) = sets.answer(list, &needle, ctx.params)? {
+        if let Some(answer) = sets.answer(list, needle, ctx.params)? {
             return Ok(answer);
         }
     }
-    let _held = ctx.limits.hold(&needle)?;
     if let ExprKind::ListLiteral(items) = &list.kind {
-        return in_written_list(&needle, items, frame, ctx);
+        return in_written_list(needle, items, frame, ctx);
     }
     let made;
     let hay = match held_value(list, frame, ctx) {
@@ -814,17 +962,17 @@ fn eval_in_list<R: QueryReadProduct>(
             CellRef::Cell(&made)
         }
     };
-    Ok(match hay.view() {
-        View::List(items) => in_items(&needle, (0..items.len()).map(|i| items.get(i))),
-        View::Scalar(Value::Null) => null(), // `x IN null` → null
-        _ => bool_cell(false),               // non-list right side
-    })
+    match hay.view() {
+        View::List(items) => in_items(needle, (0..items.len()).map(|i| items.get(i)), ctx.limits),
+        View::Scalar(Value::Null) => Ok(null()), // `x IN null` → null
+        _ => Ok(bool_cell(false)),               // non-list right side
+    }
 }
 
-/// `needle IN [..]`: each item is evaluated, compared and dropped, so no list is built. As for a
+/// `needle IN [..]`: each item is read or computed, compared and dropped, so no list is built. As for a
 /// list, every item is evaluated, and one nested too deep to be in a list is refused.
 fn in_written_list<R: QueryReadProduct>(
-    needle: &EvalCell,
+    needle: CellRef<'_>,
     items: &[Expr],
     frame: &Frame,
     ctx: &EvalCtx<'_, R>,
@@ -833,10 +981,15 @@ fn in_written_list<R: QueryReadProduct>(
     let mut found = false;
     let mut any_unknown = false;
     for item in items {
-        let item = eval(item, frame, ctx)?;
-        nesting = nesting.and_then(|()| within_depth(&item, deeper(0)?));
+        ctx.limits.tick(1)?;
+        let item = operand(item, frame, ctx)?;
+        let item = item.get();
+        nesting = nesting.and_then(|()| match item {
+            CellRef::Cell(cell) => within_depth(cell, deeper(0)?),
+            CellRef::Value(value) => value_within_depth(value, deeper(0)?),
+        });
         if nesting.is_ok() && !found {
-            match pred_eq_cell(needle, &item) {
+            match pred_eq(needle, item, ctx.limits)? {
                 Trilean::True => found = true,
                 Trilean::Unknown => any_unknown = true,
                 Trilean::False => {}
@@ -851,26 +1004,25 @@ fn in_written_list<R: QueryReadProduct>(
     })
 }
 
-fn in_items<'a>(needle: &EvalCell, items: impl Iterator<Item = CellRef<'a>>) -> EvalCell {
+fn in_items<'a>(
+    needle: CellRef<'_>,
+    items: impl Iterator<Item = CellRef<'a>>,
+    limits: ValueLimits<'_>,
+) -> Result<EvalCell, TraverseError> {
     let mut any_unknown = false;
     for item in items {
-        let answer = match (needle, item) {
-            (EvalCell::Value(x), CellRef::Value(y) | CellRef::Cell(EvalCell::Value(y))) => {
-                cmp::pred_eq(x, y)
-            }
-            _ => walk_eq(CellRef::Cell(needle), item),
-        };
-        match answer {
-            Trilean::True => return bool_cell(true),
+        limits.tick(1)?;
+        match pred_eq(needle, item, limits)? {
+            Trilean::True => return Ok(bool_cell(true)),
             Trilean::Unknown => any_unknown = true,
             Trilean::False => {}
         }
     }
-    if any_unknown {
+    Ok(if any_unknown {
         null()
     } else {
         bool_cell(false)
-    }
+    })
 }
 
 #[cfg(test)]
@@ -928,7 +1080,7 @@ impl InSets {
     fn answer(
         &self,
         list: &Expr,
-        needle: &EvalCell,
+        needle: CellRef<'_>,
         params: &HashMap<String, Value>,
     ) -> Result<Option<EvalCell>, TraverseError> {
         let mut lists = self.lists.borrow_mut();
@@ -941,7 +1093,7 @@ impl InSets {
         if set.is_some() {
             SET_USE.with(|u| u.set((u.get().0, u.get().1 + 1)));
         }
-        Ok(set.as_ref().map(|set| set.answer(needle)))
+        Ok(set.as_ref().map(|set| set.answer(scalar(needle))))
     }
 
     fn set_of(
@@ -963,22 +1115,32 @@ impl InSets {
         Ok(set)
     }
 
+    /// Looks at the control before every 1024th item of a loop over a list.
+    fn look(&self, index: usize) -> Result<(), TraverseError> {
+        if index.is_multiple_of(1024) {
+            return check_control(self.cancel.as_ref(), self.deadline);
+        }
+        Ok(())
+    }
+
     fn hash(
         &self,
         list: &Expr,
         params: &HashMap<String, Value>,
     ) -> Result<Option<InSet>, TraverseError> {
-        let Some(items) = constant_items(list, params) else {
+        let Some(items) = constant_items(list, params, |index| self.look(index))? else {
             return Ok(None);
         };
-        let bytes = items.iter().fold(0usize, |sum, item| {
+        let mut bytes = 0usize;
+        for (index, item) in items.iter().enumerate() {
+            self.look(index)?;
             let held = match item {
                 Value::Str(s) => s.len(),
                 Value::Bytes(b) => b.len(),
                 _ => 0,
             };
-            sum.saturating_add(held).saturating_add(SET_ITEM_BYTES)
-        });
+            bytes = bytes.saturating_add(held).saturating_add(SET_ITEM_BYTES);
+        }
         // No room for the set is not a refusal: the list is walked, as before.
         let Ok(charge) = self.governor.try_reserve(MemoryOwner::Query, bytes) else {
             return Ok(None);
@@ -988,14 +1150,7 @@ impl InSets {
             ..InSet::default()
         };
         for (index, item) in items.into_iter().enumerate() {
-            if index % 1024 == 0 {
-                if self.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
-                    return Err(TraverseError::Cancelled);
-                }
-                if self.deadline.is_some_and(|d| d.is_expired()) {
-                    return Err(TraverseError::DeadlineExceeded);
-                }
-            }
+            self.look(index)?;
             if !set.add(item) {
                 return Ok(None);
             }
@@ -1013,23 +1168,34 @@ impl InSets {
 /// What one item of a hashed list is charged, besides the bytes of its text.
 const SET_ITEM_BYTES: usize = 64;
 
-/// The items of a list that is written out or passed as a parameter.
+/// The items of a written or passed list; `look` is called with the place of each.
 fn constant_items<'v>(
     list: &'v Expr,
     params: &'v HashMap<String, Value>,
-) -> Option<Vec<&'v Value>> {
+    look: impl Fn(usize) -> Result<(), TraverseError>,
+) -> Result<Option<Vec<&'v Value>>, TraverseError> {
     let value = |expr: &'v Expr| match &expr.kind {
         ExprKind::Literal(value) => Some(value),
         ExprKind::Parameter(name) => Some(params.get(name).unwrap_or(&Value::Null)),
         _ => None,
     };
-    match &list.kind {
-        ExprKind::ListLiteral(items) => items.iter().map(value).collect(),
-        _ => match value(list)? {
-            Value::List(items) => Some(items.iter().collect()),
-            _ => None,
+    let (written, passed): (&[Expr], &[Value]) = match &list.kind {
+        ExprKind::ListLiteral(items) => (items, &[]),
+        _ => match value(list) {
+            Some(Value::List(items)) => (&[], items),
+            _ => return Ok(None),
         },
+    };
+    let mut held = Vec::with_capacity(written.len() + passed.len());
+    let items = written.iter().map(value).chain(passed.iter().map(Some));
+    for (index, item) in items.enumerate() {
+        look(index)?;
+        let Some(item) = item else {
+            return Ok(None);
+        };
+        held.push(item);
     }
+    Ok(Some(held))
 }
 
 /// A list of scalars, held so that equal values meet as `=` has them: an integral float with the
@@ -1044,6 +1210,8 @@ pub(crate) struct InSet {
     floats: HashSet<u64>,
     strings: HashSet<String>,
     bytes: HashSet<Vec<u8>>,
+    /// The bytes of the texts and byte strings held.
+    text: usize,
     _charge: Option<Reservation>,
 }
 
@@ -1072,10 +1240,14 @@ impl InSet {
                 }
             },
             Value::Str(s) => {
-                self.strings.insert(s.clone());
+                if self.strings.insert(s.clone()) {
+                    self.text += s.len();
+                }
             }
             Value::Bytes(b) => {
-                self.bytes.insert(b.clone());
+                if self.bytes.insert(b.clone()) {
+                    self.text += b.len();
+                }
             }
             Value::List(_) | Value::Map(_) => return false,
         }
@@ -1085,25 +1257,24 @@ impl InSet {
     /// The charge for what the set holds.
     fn held_bytes(&self) -> usize {
         let scalars = self.ints.len() + self.floats.len() + self.strings.len() + self.bytes.len();
-        let text: usize = self.strings.iter().map(String::len).sum();
-        let bytes: usize = self.bytes.iter().map(Vec::len).sum();
-        scalars * SET_ITEM_BYTES + text + bytes
+        scalars * SET_ITEM_BYTES + self.text
     }
 
     /// As [`in_items`] over the list's own items. A node, list or map equals none of them.
-    fn answer(&self, needle: &EvalCell) -> EvalCell {
+    /// The answer for a needle; `None` is one that is no plain value, which no set holds.
+    fn answer(&self, needle: Option<&Value>) -> EvalCell {
         let found = match needle {
-            EvalCell::Value(Value::Bool(b)) => self.bools[usize::from(*b)],
-            EvalCell::Value(Value::Int(i)) => self.ints.contains(i),
-            EvalCell::Value(Value::Float(f)) => match integral(*f) {
+            Some(Value::Bool(b)) => self.bools[usize::from(*b)],
+            Some(Value::Int(i)) => self.ints.contains(i),
+            Some(Value::Float(f)) => match integral(*f) {
                 Some(i) => self.ints.contains(&i),
                 None => self.floats.contains(&f.to_bits()),
             },
-            EvalCell::Value(Value::Str(s)) => self.strings.contains(s),
-            EvalCell::Value(Value::Bytes(b)) => self.bytes.contains(b),
+            Some(Value::Str(s)) => self.strings.contains(s),
+            Some(Value::Bytes(b)) => self.bytes.contains(b),
             _ => false,
         };
-        let unknown = matches!(needle, EvalCell::Value(Value::Null)) && self.len > 0;
+        let unknown = matches!(needle, Some(Value::Null)) && self.len > 0;
         if found {
             bool_cell(true)
         } else if self.null || unknown {
@@ -1146,56 +1317,84 @@ fn or3(a: Trilean, b: Trilean) -> Trilean {
 // Comparison over cells (identity for entities, `grax_core::cmp` for values).
 // --------------------------------------------------------------------------------------------
 
-pub(crate) fn pred_eq_cell(a: &EvalCell, b: &EvalCell) -> Trilean {
-    match (a, b) {
-        (EvalCell::Value(x), EvalCell::Value(y)) => cmp::pred_eq(x, y), // covers NULL→Unknown, NaN→False, 1==1.0, lists/maps
-        _ => walk_eq(CellRef::Cell(a), CellRef::Cell(b)),
+/// `a = b`. A list or map is compared entry by entry, whether each side is stored or computed, and
+/// nothing is copied.
+pub(crate) fn pred_eq(
+    a: CellRef<'_>,
+    b: CellRef<'_>,
+    limits: ValueLimits<'_>,
+) -> Result<Trilean, TraverseError> {
+    match (scalar(a), scalar(b)) {
+        (Some(x), Some(y)) if !matches!(x, Value::List(_) | Value::Map(_)) => {
+            scalar_eq(x, y, limits)
+        }
+        _ => walk_eq(a, b, limits),
     }
 }
 
-/// [`pred_eq_cell`] of values where they are: a list or map is compared entry by entry, whether
-/// each side is stored or computed, and nothing is copied.
-pub(crate) fn walk_eq(a: CellRef<'_>, b: CellRef<'_>) -> Trilean {
-    match (a.view(), b.view()) {
-        (View::Scalar(x), View::Scalar(y)) => cmp::pred_eq(x, y),
+/// `x = y` where one of them is no list or map: NULL→Unknown, NaN→False and 1==1.0.
+fn scalar_eq(x: &Value, y: &Value, limits: ValueLimits<'_>) -> Result<Trilean, TraverseError> {
+    tick_texts(x, y, limits)?;
+    Ok(cmp::pred_eq(x, y))
+}
+
+/// Counts the bytes that comparing two texts may read.
+fn tick_texts(x: &Value, y: &Value, limits: ValueLimits<'_>) -> Result<(), TraverseError> {
+    match (x, y) {
+        (Value::Str(s), Value::Str(t)) => limits.tick(s.len().min(t.len())),
+        _ => Ok(()),
+    }
+}
+
+fn walk_eq(
+    a: CellRef<'_>,
+    b: CellRef<'_>,
+    limits: ValueLimits<'_>,
+) -> Result<Trilean, TraverseError> {
+    Ok(match (a.view(), b.view()) {
+        (View::Scalar(x), View::Scalar(y)) => scalar_eq(x, y, limits)?,
         // A null operand against an entity or a container is still Unknown.
         (View::Scalar(Value::Null), _) | (_, View::Scalar(Value::Null)) => Trilean::Unknown,
         (View::Node(x), View::Node(y)) => tri(x == y),
         (View::Edge(x), View::Edge(y)) => tri(x == y),
         (View::Path(n, e), View::Path(m, f)) => tri(n == m && e == f),
-        (View::List(x), View::List(y)) if x.len() == y.len() => {
-            all_of((0..x.len()).map(|i| walk_eq(x.get(i), y.get(i))))
-        }
+        (View::List(x), View::List(y)) if x.len() == y.len() => all_of((0..x.len()).map(|i| {
+            limits.tick(1)?;
+            walk_eq(x.get(i), y.get(i), limits)
+        }))?,
         // Both are in key order, so equal maps meet key for key.
         (View::Map(x), View::Map(y)) if x.len() == y.len() => {
             all_of(x.entries().zip(y.entries()).map(|((k, v), (l, w))| {
+                limits.tick(1)?;
                 if k == l {
-                    walk_eq(v, w)
+                    walk_eq(v, w, limits)
                 } else {
-                    Trilean::False
+                    Ok(Trilean::False)
                 }
-            }))
+            }))?
         }
         // entity vs scalar, node vs edge, lengths that differ, etc. — definite mismatch.
         _ => Trilean::False,
-    }
+    })
 }
 
 /// Kleene `AND` over `parts`, stopping at the first that is false.
-fn all_of(parts: impl Iterator<Item = Trilean>) -> Trilean {
+fn all_of(
+    parts: impl Iterator<Item = Result<Trilean, TraverseError>>,
+) -> Result<Trilean, TraverseError> {
     let mut any_unknown = false;
     for part in parts {
-        match part {
-            Trilean::False => return Trilean::False,
+        match part? {
+            Trilean::False => return Ok(Trilean::False),
             Trilean::Unknown => any_unknown = true,
             Trilean::True => {}
         }
     }
-    if any_unknown {
+    Ok(if any_unknown {
         Trilean::Unknown
     } else {
         Trilean::True
-    }
+    })
 }
 
 /// 3-valued ordering comparison (`<`/`<=`/`>`/`>=`): `NULL` operand → `Unknown`; any `NaN` operand →
@@ -1203,7 +1402,7 @@ fn all_of(parts: impl Iterator<Item = Trilean>) -> Trilean {
 /// value and strings by bytes (reusing the total order, valid because both operands are the same
 /// comparable kind); every other combination (entities, mixed types, containers) → `Unknown` (Cypher
 /// returns `NULL` for an order comparison it cannot make).
-fn order_cmp(a: &EvalCell, b: &EvalCell, keep: impl Fn(std::cmp::Ordering) -> bool) -> Trilean {
+fn order_cmp(a: CellRef<'_>, b: CellRef<'_>, keep: impl Fn(std::cmp::Ordering) -> bool) -> Trilean {
     let (x, y) = match (scalar(a), scalar(b)) {
         (Some(x), Some(y)) => (x, y),
         _ => return Trilean::Unknown,
@@ -1230,11 +1429,15 @@ fn is_nan(v: &Value) -> bool {
 }
 
 /// The underlying scalar/stored `Value` of a cell, if it is one (entities/refs → `None`).
-fn scalar(c: &EvalCell) -> Option<&Value> {
+fn scalar(c: CellRef<'_>) -> Option<&Value> {
     match c {
-        EvalCell::Value(v) => Some(v),
-        _ => None,
+        CellRef::Value(v) | CellRef::Cell(EvalCell::Value(v)) => Some(v),
+        CellRef::Cell(_) => None,
     }
+}
+
+fn is_null_ref(c: CellRef<'_>) -> bool {
+    matches!(scalar(c), Some(Value::Null))
 }
 
 // --------------------------------------------------------------------------------------------
@@ -1245,8 +1448,8 @@ fn scalar(c: &EvalCell) -> Option<&Value> {
 /// concatenation if either side is a string (Cypher's overloaded `+`). A `NULL` operand gives
 /// `NULL`; any other combination, or `Int` overflow, cannot be computed.
 fn arith_add<R: QueryReadProduct>(
-    a: &EvalCell,
-    b: &EvalCell,
+    a: CellRef<'_>,
+    b: CellRef<'_>,
     ctx: &EvalCtx<'_, R>,
 ) -> Result<EvalCell, TraverseError> {
     if let (Some(x), Some(y)) = (scalar(a), scalar(b)) {
@@ -1255,6 +1458,7 @@ fn arith_add<R: QueryReadProduct>(
             if let (Some(sx), Some(sy)) = (text_of(x), text_of(y)) {
                 let bytes = sx.len().saturating_add(sy.len());
                 ctx.limits.admit(bytes)?;
+                ctx.limits.tick(bytes)?;
                 let mut joined = String::with_capacity(bytes);
                 joined.push_str(&sx);
                 joined.push_str(&sy);
@@ -1281,12 +1485,12 @@ type NumericOp = (
 /// A numeric binary op with exact `Int`/`Float` promotion. A `NULL` operand gives `NULL`; a
 /// non-numeric operand, or an `Int` pair that overflows / divides by zero, cannot be computed.
 fn arith_num<R: QueryReadProduct>(
-    a: &EvalCell,
-    b: &EvalCell,
+    a: CellRef<'_>,
+    b: CellRef<'_>,
     (name, int_op, float_op): NumericOp,
     ctx: &EvalCtx<'_, R>,
 ) -> Result<EvalCell, TraverseError> {
-    if is_null_cell(a) || is_null_cell(b) {
+    if is_null_ref(a) || is_null_ref(b) {
         return Ok(null());
     }
     match (scalar(a), scalar(b)) {
@@ -1329,17 +1533,34 @@ fn text_of(v: &Value) -> Option<Cow<'_, str>> {
 
 /// `STARTS WITH`/`ENDS WITH`/`CONTAINS`: both operands must be strings; `NULL` → `Unknown`; any
 /// non-string (including a non-null type mismatch) → `Unknown` (Cypher yields `NULL`).
-fn str_test(a: &EvalCell, b: &EvalCell, test: impl Fn(&str, &str) -> bool) -> EvalCell {
-    match (scalar(a), scalar(b)) {
-        (Some(Value::Str(h)), Some(Value::Str(n))) => bool_cell(test(h, n)),
+fn str_test(
+    a: CellRef<'_>,
+    b: CellRef<'_>,
+    limits: ValueLimits<'_>,
+    test: impl Fn(&str, &str) -> bool,
+) -> Result<EvalCell, TraverseError> {
+    Ok(match (scalar(a), scalar(b)) {
+        (Some(Value::Str(h)), Some(Value::Str(n))) => {
+            limits.tick(h.len().saturating_add(n.len()))?;
+            bool_cell(test(h, n))
+        }
         _ => null(),
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use grax_storage::{Database, RefCatalog};
+    use grax_testkit::{
+        OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
+    };
+
+    use grax_topology::StoreProductTopology;
+    use grax_traverse::Caps;
+
     use super::*;
     use crate::span::Span;
+    use crate::{execute_write, parse_statement, prepare_statement, ExecError};
 
     fn parameter() -> Expr {
         Expr {
@@ -1355,6 +1576,10 @@ mod tests {
             None,
             ParameterSets::default(),
         )
+    }
+
+    fn pred_eq_cell(a: &EvalCell, b: &EvalCell) -> Trilean {
+        pred_eq(CellRef::Cell(a), CellRef::Cell(b), ValueLimits::NONE).unwrap()
     }
 
     /// Scalars, entities, and lists and maps both as stored values and as computed cells.
@@ -1542,10 +1767,18 @@ mod tests {
             let cells: Vec<EvalCell> = items.iter().cloned().map(EvalCell::Value).collect();
             let sets = sets(1 << 20);
             for needle in &needles {
-                let hashed = sets.answer(&list, needle, &params).unwrap().unwrap();
+                let hashed = sets
+                    .answer(&list, CellRef::Cell(needle), &params)
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(
                     format!("{hashed:?}"),
-                    format!("{:?}", in_items(needle, cells.iter().map(CellRef::Cell))),
+                    {
+                        let cells = cells.iter().map(CellRef::Cell);
+                        let needle = CellRef::Cell(needle);
+                        let walked = in_items(needle, cells, ValueLimits::NONE);
+                        format!("{:?}", walked.unwrap())
+                    },
                     "{needle:?} IN {items:?}"
                 );
             }
@@ -1563,11 +1796,16 @@ mod tests {
             Value::List(vec![Value::Map(BTreeMap::new())]),
         ] {
             let params = HashMap::from([("list".to_string(), value.clone())]);
-            let answer = sets(1 << 20).answer(&list, &needle, &params).unwrap();
+            let answer = sets(1 << 20)
+                .answer(&list, CellRef::Cell(&needle), &params)
+                .unwrap();
             assert!(answer.is_none(), "{value:?}");
         }
         let params = HashMap::from([("list".to_string(), Value::List(vec![Value::Int(1)]))]);
-        assert!(sets(1).answer(&list, &needle, &params).unwrap().is_none());
+        assert!(sets(1)
+            .answer(&list, CellRef::Cell(&needle), &params)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -1576,7 +1814,8 @@ mod tests {
         let sets = InSets::new(governor.clone(), None, None, ParameterSets::default());
         let params = HashMap::from([("list".into(), Value::List(vec![Value::Int(1); 3000]))]);
         let needle = EvalCell::Value(Value::Int(1));
-        sets.answer(&parameter(), &needle, &params).unwrap();
+        sets.answer(&parameter(), CellRef::Cell(&needle), &params)
+            .unwrap();
         assert_eq!(governor.in_use(), SET_ITEM_BYTES);
     }
 
@@ -1596,7 +1835,10 @@ mod tests {
             None,
             ParameterSets::default(),
         );
-        assert!(sets.answer(&list, &needle, &params).unwrap().is_some());
+        assert!(sets
+            .answer(&list, CellRef::Cell(&needle), &params)
+            .unwrap()
+            .is_some());
         assert_eq!(governor.in_use(), 3000 * SET_ITEM_BYTES);
         drop(sets);
         assert_eq!(governor.in_use(), 0);
@@ -1608,9 +1850,288 @@ mod tests {
             ParameterSets::default(),
         );
         assert!(matches!(
-            sets.answer(&list, &needle, &params),
+            sets.answer(&list, CellRef::Cell(&needle), &params),
             Err(TraverseError::Cancelled)
         ));
         assert_eq!(governor.in_use(), 0);
+        // Neither a set nor a note that the list has none is kept.
+        assert!(sets.lists.borrow().is_empty());
+        assert!(sets.parameters.shared().is_empty());
+        // Without room for a set, the loops that come before the reservation look too.
+        let token = CancellationToken::new();
+        token.cancel();
+        let sets = InSets::new(
+            MemoryGovernor::new(1),
+            Some(token),
+            None,
+            ParameterSets::default(),
+        );
+        assert!(matches!(
+            sets.answer(&list, CellRef::Cell(&needle), &params),
+            Err(TraverseError::Cancelled)
+        ));
+    }
+
+    /// The parameters of [`stopped`]: lists and texts on either side of [`CHECK_UNITS`].
+    fn long_and_short() -> HashMap<String, Value> {
+        let list = |len| Value::List(vec![Value::Int(1); len]);
+        let text = |len| Value::Str("a".repeat(len));
+        HashMap::from([
+            ("many".to_string(), list(CHECK_UNITS)),
+            ("few".to_string(), list(100)),
+            ("long".to_string(), text(CHECK_UNITS)),
+            ("short".to_string(), text(100)),
+            ("big".to_string(), text(UNCHARGED_BYTES + 1)),
+        ])
+    }
+
+    /// Runs `test` with an evaluation of expressions, which read no row, under `limits` and a
+    /// control of the given token and deadline that has counted nothing.
+    fn stopped(
+        cancel: Option<CancellationToken>,
+        deadline: Option<Deadline>,
+        limits: ValueLimits<'_>,
+        test: impl FnOnce(&dyn Fn(&Expr) -> Result<EvalCell, TraverseError>),
+    ) {
+        let target = TemporaryDatabaseTarget::reserve("eval-control").unwrap();
+        let authority = TemporaryCleanupAuthority::new(target);
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        let borrowed = owned.borrow();
+        let db = borrowed.handle();
+        let view = db.snapshot_read().unwrap();
+        let catalog = RefCatalog::new(&view);
+        let (params, scope) = (long_and_short(), BTreeMap::new());
+        let control = Control::new(cancel, deadline, Rc::default());
+        let ctx = EvalCtx {
+            view: &view,
+            catalog: &catalog,
+            params: &params,
+            scope: &scope,
+            db: db.database_id(),
+            strict: false,
+            strict_properties: false,
+            in_sets: None,
+            limits: limits.under(&control),
+        };
+        let frame = Frame::new(0, 0);
+        test(&|expr| eval(expr, &frame, &ctx));
+    }
+
+    fn expr(kind: ExprKind) -> Expr {
+        Expr {
+            kind,
+            span: Span::new(0, 0),
+        }
+    }
+
+    fn named(name: &str) -> Expr {
+        expr(ExprKind::Parameter(name.into()))
+    }
+
+    fn one() -> Expr {
+        expr(ExprKind::Literal(Value::Int(1)))
+    }
+
+    fn binary(op: BinaryOp, lhs: Expr, rhs: Expr) -> Expr {
+        expr(ExprKind::Binary {
+            op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        })
+    }
+
+    /// One expression of each kind of loop or text that works on `len` items or bytes.
+    fn working_on(len: usize, list: &str, text: &str) -> Vec<Expr> {
+        let written = || vec![one(); len];
+        let absent = || Box::new(expr(ExprKind::Literal(Value::Int(2))));
+        let is_in = |list| {
+            expr(ExprKind::InList {
+                expr: absent(),
+                list: Box::new(list),
+            })
+        };
+        let part = expr(ExprKind::Literal(Value::Str("b".into())));
+        vec![
+            expr(ExprKind::ListLiteral(written())),
+            is_in(named(list)),
+            is_in(expr(ExprKind::ListLiteral(written()))),
+            binary(BinaryOp::Eq, named(list), named(list)),
+            binary(BinaryOp::Contains, named(text), part.clone()),
+            binary(BinaryOp::Add, named(text), part),
+            expr(ExprKind::Case {
+                operand: Some(absent()),
+                branches: vec![(one(), one()); len],
+                otherwise: None,
+            }),
+        ]
+    }
+
+    #[test]
+    fn a_long_evaluation_inside_a_row_stops() {
+        let expired = Deadline::at_instant(std::time::Instant::now());
+        let loops = [
+            binary(BinaryOp::Lt, named("long"), named("long")),
+            expr(ExprKind::FunctionCall {
+                name: "coalesce".to_string(),
+                args: vec![named("none"); CHECK_UNITS],
+            }),
+        ];
+        for long in working_on(CHECK_UNITS, "many", "long")
+            .into_iter()
+            .chain(loops)
+        {
+            stopped(None, Some(expired), ValueLimits::NONE, |eval| {
+                let got = eval(&long);
+                let stopped = matches!(got, Err(TraverseError::DeadlineExceeded));
+                assert!(stopped, "{long:?}");
+            });
+        }
+        // Short work never looks.
+        for short in working_on(100, "few", "short") {
+            stopped(None, Some(expired), ValueLimits::NONE, |eval| {
+                eval(&short).unwrap();
+            });
+        }
+    }
+
+    #[test]
+    fn an_operand_that_is_held_already_is_not_charged() {
+        let governor = MemoryGovernor::new(UNCHARGED_BYTES / 2);
+        let big = || named("big");
+        let exprs = [
+            binary(BinaryOp::Eq, big(), big()),
+            binary(BinaryOp::Lte, big(), big()),
+            binary(BinaryOp::StartsWith, big(), big()),
+            expr(ExprKind::InList {
+                expr: Box::new(big()),
+                list: Box::new(named("few")),
+            }),
+            expr(ExprKind::Case {
+                operand: Some(Box::new(big())),
+                branches: vec![(big(), one())],
+                otherwise: None,
+            }),
+        ];
+        stopped(None, None, ValueLimits::new(&governor), |eval| {
+            for held in &exprs {
+                eval(held).unwrap();
+            }
+            // The same text made for the comparison is a copy, which does not fit.
+            let made = binary(BinaryOp::Add, big(), one());
+            let made = binary(BinaryOp::Eq, made, big());
+            assert!(matches!(eval(&made), Err(TraverseError::Resource(_))));
+        });
+    }
+
+    #[test]
+    fn a_written_list_reads_every_item_without_copying_it() {
+        let refused = expr(ExprKind::LabelTest(Box::new(one()), vec!["L".to_string()]));
+        let deep = (0..MAX_VALUE_NESTING).fold(Value::Int(1), |inner, _| Value::List(vec![inner]));
+        let deep = expr(ExprKind::Literal(deep));
+        stopped(None, None, ValueLimits::NONE, |eval| {
+            let one_in = |items| {
+                let list = Box::new(expr(ExprKind::ListLiteral(items)));
+                let needle = Box::new(one());
+                eval(&expr(ExprKind::InList { expr: needle, list }))
+            };
+            // The list and its needle: no item.
+            EVALS.set(0);
+            one_in(vec![named("short"), named("few")]).unwrap();
+            assert_eq!(EVALS.get(), 1);
+            // Refused after the answer is known.
+            let got = one_in(vec![one(), deep.clone()]);
+            assert!(matches!(got, Err(TraverseError::Cap(_))), "{got:?}");
+            // Evaluated after a match, and after an item nested too deep, whose error waits.
+            for first in [one(), deep.clone()] {
+                let got = one_in(vec![first, refused.clone()]);
+                assert!(matches!(got, Err(TraverseError::OperandType(_))), "{got:?}");
+            }
+        });
+    }
+
+    /// The rows of `src`, committed if it succeeds; `armed`, the first check due in a row cancels.
+    fn statement(db: &Database, src: &str, memory: usize, armed: bool) -> Result<usize, ExecError> {
+        let list = |len| Value::List(vec![Value::Int(1); len]);
+        let params = HashMap::from([
+            ("many".to_string(), list(2 * CHECK_UNITS)),
+            ("half".to_string(), list(CHECK_UNITS * 3 / 5)),
+            (
+                "big".to_string(),
+                Value::Str("a".repeat(UNCHARGED_BYTES + 1)),
+            ),
+        ]);
+        let write = db.begin_write().unwrap();
+        let read = write.local_read();
+        let prepared = prepare_statement(&parse_statement(src).unwrap(), &read).unwrap();
+        let token = CancellationToken::new();
+        let governor = MemoryGovernor::new(memory);
+        CANCEL_WHEN_DUE.set(armed.then(|| token.clone()));
+        let result = execute_write(
+            &prepared.physical,
+            &prepared.scopes,
+            &StoreProductTopology::new(write.local_read()),
+            &write.catalog(),
+            &write,
+            &params,
+            db.database_id(),
+            &governor,
+            Caps::default(),
+            Some(&token),
+            None,
+        );
+        CANCEL_WHEN_DUE.set(None);
+        let rows = result.map(|result| result.rows.len());
+        assert_eq!(governor.in_use(), 0, "{src}");
+        let rows = rows?;
+        write.commit().unwrap();
+        Ok(rows)
+    }
+
+    #[test]
+    fn a_statement_stops_inside_a_row_and_stores_nothing() {
+        let target = TemporaryDatabaseTarget::reserve("eval-statement").unwrap();
+        let authority = TemporaryCleanupAuthority::new(target);
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        let borrowed = owned.borrow();
+        let (db, ample) = (borrowed.handle(), 1 << 24);
+        statement(db, "CREATE (:L {v: 1, big: $big})", ample, false).unwrap();
+        let labels = ":L".repeat(CHECK_UNITS);
+        let checks = vec!["v: 1"; CHECK_UNITS].join(", ");
+        for src in [
+            "UNWIND [1] AS a RETURN $many = $many AS same".to_string(),
+            // The first node is staged before the second is cancelled.
+            "CREATE (:L), (:L {same: $many = $many})".to_string(),
+            // Neither closure counts enough for a check by itself.
+            "UNWIND [1] AS a WITH a WHERE $half = $half RETURN $half = $half AS same".to_string(),
+            format!("MATCH (n) RETURN n{labels} AS all"),
+            format!("MATCH (n {{{checks}}}) RETURN 1 AS one"),
+        ] {
+            let got = statement(db, &src, ample, true);
+            let stopped = matches!(got, Err(ExecError::Traverse(TraverseError::Cancelled)));
+            assert!(stopped, "{src:.60}: {got:?}");
+        }
+        // The stopped `CREATE` stored nothing.
+        let nodes = statement(db, "MATCH (n) RETURN 1", ample, false).unwrap();
+        assert_eq!(nodes, 1);
+        // A property read from the record is charged while the other side is computed.
+        let small = UNCHARGED_BYTES / 2;
+        statement(db, "MATCH (n {big: 1}) RETURN 1 AS one", small, false).unwrap();
+        // So is a computed needle, before the list is hashed.
+        for src in [
+            "MATCH (n {big: 1 + 1}) RETURN 1 AS one",
+            "RETURN ($big + '') IN [1] AS hit",
+        ] {
+            let got = statement(db, src, small, false);
+            let refused = matches!(got, Err(ExecError::Traverse(TraverseError::Resource(_))));
+            assert!(refused, "{src}: {got:?}");
+        }
+        let wide: Vec<_> = (0..CHECK_UNITS).map(|i| format!("k{i}: 1")).collect();
+        let create = format!("CREATE (:K {{{}}})", wide.join(", "));
+        statement(db, &create, ample, false).unwrap();
+        let got = statement(db, "MATCH (n:K) RETURN keys(n) AS keys", ample, true);
+        let stopped = matches!(got, Err(ExecError::Traverse(TraverseError::Cancelled)));
+        assert!(stopped, "{got:?}");
     }
 }

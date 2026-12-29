@@ -218,6 +218,11 @@ button.graph-chip .more {
   color: var(--text);
 }
 
+.graph-zoom button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
 .graph-zoom button[aria-disabled="true"] {
   background: transparent;
   color: var(--text-2);
@@ -346,11 +351,27 @@ button.graph-chip .more {
   color: var(--text-2);
 }
 
+/* The labels, or what the chosen one is, and at the end of the first line its menu. */
+.graph-who {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.graph-tags {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  column-gap: 14px;
+  min-width: 0;
+}
+
 .graph-tag {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  margin: 4px 8px 0 0;
+  min-height: 28px;
   font-weight: 600;
   overflow-wrap: anywhere;
 }
@@ -362,19 +383,24 @@ button.graph-chip .more {
   border-radius: 50%;
 }
 
+/* One name column for all the rows: as wide as its names, to a little over half the panel. */
 .graph-panel dl {
+  display: grid;
+  grid-template-columns: fit-content(55%) minmax(0, 1fr);
+  column-gap: 8px;
   margin: 10px 0;
 }
 
 .graph-panel dl div {
   display: grid;
-  grid-template-columns: 76px 1fr;
-  gap: 8px;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
   padding: 5px 0;
   border-bottom: 1px solid var(--line);
 }
 
 .graph-panel dt {
+  min-width: 68px;
   color: var(--text-2);
   overflow-wrap: anywhere;
 }
@@ -418,6 +444,18 @@ button.graph-chip .more {
     max-width: none;
     /* Clear of the box of buttons, which stands at the lower right. */
     margin: 8px 48px 8px 8px;
+  }
+}
+
+/*
+ * In a short window the buttons stand in two columns: the way out stays in sight, and they stay
+ * clear of the button above them that opens the details.
+ */
+@media (max-height: 360px) {
+  .graph-zoom {
+    display: grid;
+    grid-auto-flow: column;
+    grid-template-rows: repeat(4, auto);
   }
 }
 
@@ -476,8 +514,27 @@ button.graph-chip .more {
   font-size: 11px;
 }
 
+/* As the button that closes, and under it. */
 .graph-more {
-  margin-top: 6px;
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+}
+
+.graph-more:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.graph-more svg {
+  width: 16px;
+  height: 16px;
 }
 
 .graph-copy {

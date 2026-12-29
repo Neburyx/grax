@@ -279,6 +279,7 @@ export function apart(
   positions: Position[],
   radii: number[],
   fixed: ReadonlySet<number>,
+  off = OFF,
 ): Position[] {
   const points = positions.map((at) => ({ ...at }));
   for (let round = 0; round < PARTING; round++) {
@@ -286,7 +287,7 @@ export function apart(
     for (const [i, a] of points.entries()) {
       for (let j = i + 1; j < points.length; j++) {
         const b = points[j] as Position;
-        const far = (radii[i] ?? RADIUS) + (radii[j] ?? RADIUS) + OFF;
+        const far = (radii[i] ?? RADIUS) + (radii[j] ?? RADIUS) + off;
         const distance = Math.hypot(b.x - a.x, b.y - a.y);
         if (distance >= far - 0.5 || (fixed.has(i) && fixed.has(j))) continue;
         const [dx, dy] = distance

@@ -2,6 +2,7 @@ import { type KeyboardEvent, useState, useSyncExternalStore } from 'react';
 import { clear as clearHistory } from '../state/history.ts';
 import { clearStyles } from '../state/label-colours.ts';
 import { clear as clearSaved, get, type Saved, subscribe } from '../state/saved.ts';
+import { highlighting, physics } from '../state/switches.ts';
 import { choose, current } from '../state/theme.ts';
 import { Dialog } from './dialog.tsx';
 
@@ -28,6 +29,8 @@ export function clearLocalData(): string {
   // Tells this tab's drawer, which hears no `storage` event of its own writes.
   if (!clearSaved()) done = false;
   if (!clearStyles()) done = false;
+  if (!highlighting.clear()) done = false;
+  if (!physics.clear()) done = false;
   return done ? CLEARED : NOT_CLEARED;
 }
 

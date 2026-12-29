@@ -73,7 +73,7 @@ describe('nodes spread into their room', () => {
     expect(looks).toBeLessThan(4_000_000);
   });
 
-  it('are left where the layout has them when there are too many', () => {
+  it('are arranged another way when there are too many', () => {
     const settled = (count: number) => {
       const nodes = seeds(count).map((at, index) => ({ id: `${index}`, ...at }));
       let last: LayoutStep | undefined;
@@ -82,7 +82,7 @@ describe('nodes spread into their room', () => {
       });
       return last?.positions;
     };
-    expect(settled(SPREAD_MOST + 1)).toEqual(seeds(SPREAD_MOST + 1));
+    expect(settled(SPREAD_MOST + 1)).toHaveLength(SPREAD_MOST + 1);
     expect(settled(SPREAD_MOST)).not.toEqual(seeds(SPREAD_MOST));
   });
 });

@@ -128,7 +128,9 @@ const token = (page: Page, name: string) =>
 
 /** The number of pixels of the colour in the drawing, and their middle. Decoded on a page of its own. */
 async function seen(browser: Browser, page: Page, colour: string) {
-  const image = await stage(page).screenshot({ scale: 'css' });
+  // Without the buttons on the drawing, whose pressed ones are near a node's colour.
+  const mask = [page.locator('.graph-zoom')];
+  const image = await stage(page).screenshot({ scale: 'css', mask });
   const decoder = await browser.newPage();
   try {
     return await decoder.evaluate(

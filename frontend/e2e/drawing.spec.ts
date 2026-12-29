@@ -27,6 +27,9 @@ async function inward(page: Page, at: Point): Promise<Point> {
   return { x: BY.x, y: at.y < height / 2 ? BY.y : -BY.y };
 }
 
+// What one node alone does: the nodes near it are told not to give way.
+app.beforeEach(({ page }) => page.addInitScript(() => localStorage.setItem('physics', 'off')));
+
 app('a drag moves one node; a shorter one chooses it', async ({ page, app: _ }) => {
   await drawn(page);
   const first = await all(page);

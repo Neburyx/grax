@@ -74,6 +74,13 @@ const ICONS = {
   center: <path d="M8 2v3M8 11v3M2 8h3M11 8h3M8 6.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3z" />,
   copy: <path d="M5.5 5.5h8v8h-8zM10.5 3v-.5h-8v8H3" />,
   minus: <path d="M3.5 8h9" />,
+  dots: (
+    <g fill="currentColor" stroke="none">
+      <circle cx="3" cy="8" r="1.5" />
+      <circle cx="8" cy="8" r="1.5" />
+      <circle cx="13" cy="8" r="1.5" />
+    </g>
+  ),
   // A frame with all that is in it: not corners, which mean the full window.
   fit: (
     <>
@@ -85,6 +92,17 @@ const ICONS = {
   reset: <path d="M5.5 2.5L2.5 5.5l3 3M2.5 5.5h7a4 4 0 0 1 0 8H6" />,
   fill: <path d="M2.5 5.5v-3h3M10.5 2.5h3v3M13.5 10.5v3h-3M5.5 13.5h-3v-3" />,
   unfill: <path d="M5.5 2.5v3h-3M13.5 5.5h-3v-3M10.5 13.5v-3h3M2.5 10.5h3v3" />,
+  // A node with what is joined to it.
+  links: (
+    <>
+      <circle cx="8" cy="8" r="2.6" fill="currentColor" />
+      <circle cx="3" cy="3.5" r="1.4" />
+      <circle cx="13" cy="4" r="1.4" />
+      <circle cx="8.5" cy="14" r="1.4" />
+      <path d="M4.1 4.5L6 6.3M11.9 4.9L10 6.4M8.3 10.6l.1 2" />
+    </>
+  ),
+  spring: <path d="M1.5 8H3l1.5-4 2.3 8 2.4-8 2.3 8L13 8h1.5" />,
   params: (
     <path d="M10.5 4.8C9.8 3.8 8.8 3.5 8 3.5c-1.5 0-2.5.8-2.5 2 0 2.8 5 1.7 5 4.5 0 1.3-1.1 2-2.5 2-1.2 0-2.2-.5-2.8-1.5M8 2v12" />
   ),

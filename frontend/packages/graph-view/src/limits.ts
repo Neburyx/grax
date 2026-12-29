@@ -1,4 +1,5 @@
 /** What of a graph is drawn: so many nodes and edges at most, and how many are left out. */
+import type { Styled } from './draw.ts';
 import type { EdgeCell, Graph, GraphEdge, GraphNode, NodeCell } from './model.ts';
 
 export const MAX_NODES = 1_000;
@@ -74,3 +75,11 @@ export function drawnGraph(graph: Graph, caption: Caption): Drawn {
     pathsOnly: graph.hasPath && !full,
   };
 }
+
+/** What a node is called wherever it is named to the reader: what stands in its circle, whole. */
+export const shownName = (node: { id: string; whole?: string }, styled?: Styled) =>
+  styled?.nodes.get(node.id)?.whole ?? node.whole ?? node.id;
+
+/** What stands on a relationship's line. */
+export const shownLine = (edge: { id: string; caption?: string }, styled?: Styled) =>
+  styled?.edges.get(edge.id)?.text ?? edge.caption ?? edge.id;

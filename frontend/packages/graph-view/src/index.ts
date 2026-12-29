@@ -11,6 +11,8 @@ export {
   drawnGraph,
   MAX_EDGES,
   MAX_NODES,
+  shownLine,
+  shownName,
   type Tally,
 } from './limits.ts';
 export {

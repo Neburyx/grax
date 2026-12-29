@@ -29,12 +29,14 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from 'react';
 import { cellJson, type Table } from '../format/json.ts';
 import { bounded, pieces } from '../format/text.ts';
 import { cellText } from '../format/value.ts';
 import { middle } from '../shorten.ts';
 import { type Kind, labelSlot, type Styles, styles } from '../state/label-colours.ts';
+import { highlighting, physics } from '../state/switches.ts';
 import { subscribe } from '../state/theme.ts';
 import { type Chosen, GraphDetails } from './graph-details.tsx';
 import { goneOf, type Hidden, hanging, hiddenCount, hide, NOTHING, only } from './graph-hide.ts';
@@ -75,6 +77,8 @@ const CONTROLS: { name: string; keys: string[]; icon: IconName; act: (view: View
 const WHOLE = 'The whole graph is in view';
 const RESET = 'Reset the drawing';
 const UNCHANGED = 'Nothing has been changed';
+const HIGHLIGHT = 'Highlight connections';
+const PHYSICS = 'Move nearby nodes';
 const FILL = 'Fill the window';
 const LEAVE = 'Leave the full window';
 
@@ -532,12 +536,17 @@ export function GraphView({ id, table, count, head }: Props) {
   const [hidden, setHidden] = useState(() => hiddenOf.get(table) ?? NOTHING);
   /** What was last done to the drawing, read out. */
   const [told, setTold] = useState('');
-  const [menu, setMenu] = useState<{ target: Picked | undefined; at: { x: number; y: number } }>();
+  const [menu, setMenu] = useState<{
+    target: Picked | undefined;
+    at: { x: number; y: number };
+    /** The button that asked, which the focus goes back to; the drawing where there is none. */
+    from?: HTMLElement;
+  }>();
   const gone = useMemo(() => drawn && goneOf(drawn, hidden), [drawn, hidden]);
   const counts = useMemo(() => drawn && gone && shownCounts(drawn, gone), [drawn, gone]);
   const hiddenNow = drawn ? hiddenCount(drawn, hidden) : 0;
-  const ask = (target: Picked | undefined, x: number, y: number) =>
-    setMenu({ target, at: { x, y } });
+  const ask = (target: Picked | undefined, x: number, y: number, from?: HTMLElement) =>
+    setMenu({ target, at: { x, y }, ...(from && { from }) });
   const asker = useRef(ask);
   asker.current = ask;
   /** Takes `next` for what is hidden, and says what became of the drawing. */
@@ -624,6 +633,15 @@ export function GraphView({ id, table, count, head }: Props) {
       ...copies,
     ];
   };
+  const marking = useSyncExternalStore(highlighting.subscribe, highlighting.on, highlighting.on);
+  const giving = useSyncExternalStore(physics.subscribe, physics.on, physics.on);
+  // `name` is there while there is a drawing.
+  useEffect(() => {
+    if (name) shown.current?.highlight(marking);
+  }, [name, marking]);
+  useEffect(() => {
+    if (name) shown.current?.physics(giving);
+  }, [name, giving]);
   const chosen = useStyles();
   const styled = useMemo(() => drawn && styledBy(drawn, chosen), [drawn, chosen]);
   // `name` is there while there is a drawing.
@@ -748,6 +766,8 @@ export function GraphView({ id, table, count, head }: Props) {
           () => setMoved(placed.size > 0),
         );
         view.style(styledBy(drawn, styles()));
+        view.highlight(highlighting.on());
+        view.physics(physics.on());
         view.choose(chosenOf.get(table));
         view.hide(goneOf(drawn, hiddenOf.get(table) ?? NOTHING));
         shown.current = view;
@@ -954,7 +974,15 @@ export function GraphView({ id, table, count, head }: Props) {
           items={itemsOf(menu.target)}
           onClose={(held) => {
             setMenu(undefined);
-            if (held) stage.current?.focus({ preventScroll: true });
+            if (!held) return;
+            const back = menu.from?.isConnected ? menu.from : stage.current;
+            back?.focus({ preventScroll: true });
+            // What was chosen from the menu may take that button away.
+            requestAnimationFrame(() => {
+              if (menu.from && !menu.from.isConnected && document.activeElement === document.body) {
+                stage.current?.focus({ preventScroll: true });
+              }
+            });
           }}
         />
       )}
@@ -1034,6 +1062,26 @@ export function GraphView({ id, table, count, head }: Props) {
                   <Icon name="reset" />
                 </button>
                 <button
+                  type="button"
+                  aria-label={`${HIGHLIGHT}: result ${id}`}
+                  aria-pressed={marking}
+                  title={`${HIGHLIGHT} (${marking ? 'on' : 'off'})`}
+                  aria-disabled={!name}
+                  onClick={() => name && highlighting.set(!marking)}
+                >
+                  <Icon name="links" />
+                </button>
+                <button
+                  type="button"
+                  aria-label={`${PHYSICS}: result ${id}`}
+                  aria-pressed={giving}
+                  title={`${PHYSICS} (${giving ? 'on' : 'off'})`}
+                  aria-disabled={!name}
+                  onClick={() => name && physics.set(!giving)}
+                >
+                  <Icon name="spring" />
+                </button>
+                <button
                   ref={filler}
                   type="button"
                   aria-label={`${full ? LEAVE : FILL}: result ${id}`}
@@ -1062,6 +1110,7 @@ export function GraphView({ id, table, count, head }: Props) {
               <GraphDetails
                 id={id}
                 chosen={chosenIn(drawn, picked)}
+                styled={styled}
                 labels={counts.labels}
                 types={counts.types}
                 idOnly={counts.idOnly}
@@ -1069,7 +1118,7 @@ export function GraphView({ id, table, count, head }: Props) {
                 onStyle={restyle}
                 onMore={(button) => {
                   const box = button.getBoundingClientRect();
-                  ask(picked, box.left, box.bottom + 2);
+                  ask(picked, box.left, box.bottom + 2, button);
                 }}
                 onClose={() => {
                   pick(undefined);

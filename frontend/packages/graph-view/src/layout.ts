@@ -2,6 +2,7 @@
 import { MultiDirectedGraph } from 'graphology';
 import forceAtlas2 from 'graphology-layout-forceatlas2';
 import type { Position } from './graph.ts';
+import { arrangeLarge } from './large.ts';
 import { type Room, SPREAD_MOST, spread, type Written } from './spread.ts';
 
 export type { Room };
@@ -69,6 +70,15 @@ export function arrange(request: LayoutRequest, post: (step: LayoutStep) => void
     request.room && request.nodes.length <= SPREAD_MOST
       ? spread(positions, ends, request.room)
       : positions;
+  // A large drawing is laid out by its structure, in one step that goes by nothing but that.
+  if (request.nodes.length > SPREAD_MOST) {
+    post({
+      positions: arrangeLarge(request.nodes.length, ends, request.room, request.room?.radii),
+      done: ITERATIONS,
+      final: true,
+    });
+    return;
+  }
   // One that was stopped at its last step still has to be spread.
   if (final && request.room) post({ positions: finished(before), done, final });
   while (!final) {

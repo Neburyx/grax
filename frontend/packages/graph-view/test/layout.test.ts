@@ -11,6 +11,7 @@ import {
 } from '../src/layout.ts';
 import type { Drawn } from '../src/limits.ts';
 import { type Arrangement, type LayoutWorker, startLayout } from '../src/run.ts';
+import { SPREAD_MOST } from '../src/spread.ts';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -196,9 +197,14 @@ describe('arrange, on shapes that are hard on a layout', () => {
       edges: pairs.map(([source, target]) => [`${source}`, `${target}`]),
       done: 0,
     });
-    const [previous, last] = steps.slice(-2) as [LayoutStep, LayoutStep];
-    expect(last.done).toBeLessThan(ITERATIONS);
-    expect(movement(previous.positions, last.positions)).toBeLessThan(SETTLED);
+    const [previous, step] = steps.slice(-2) as [LayoutStep, LayoutStep];
+    const last = step ?? (previous as LayoutStep);
+    // A large drawing is arranged in one step.
+    if (order > SPREAD_MOST) expect(steps).toHaveLength(1);
+    else {
+      expect(last.done).toBeLessThan(ITERATIONS);
+      expect(movement(previous.positions, last.positions)).toBeLessThan(SETTLED);
+    }
     const at = last.positions;
     expect(at).toHaveLength(order);
     expect(at.flatMap(({ x, y }) => [x, y]).every(Number.isFinite)).toBe(true);

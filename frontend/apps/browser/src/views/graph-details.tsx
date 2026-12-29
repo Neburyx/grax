@@ -1,4 +1,5 @@
 /** The panel beside a drawing: what it holds, or what one chosen node or relationship is. */
+import { type Styled, shownLine, shownName } from '@grax/graph-view';
 import type { Cell } from '@grax/wire';
 import { useRef, useState } from 'react';
 import { cellShown, cellText } from '../format/value.ts';
@@ -6,6 +7,7 @@ import { middle, shorten } from '../shorten.ts';
 import { type Kind, labelSlot, type Styles } from '../state/label-colours.ts';
 import { DbText, DrawnJson, DrawnText } from './db-text.tsx';
 import { Details } from './details.tsx';
+import { Icon } from './icon.tsx';
 import { tinted, useStyles } from './style-panel.tsx';
 
 /** A name, a label, a type or a key draws no more than this, and a panel no more rows or chips. */
@@ -18,6 +20,9 @@ export type Tally = { drawn: number; all: number };
 
 interface Named {
   id: string;
+  /** A node's name, whole; a relationship's type. */
+  whole?: string;
+  caption?: string;
   entity: {
     labels?: string[];
     relationshipType?: string;
@@ -35,6 +40,8 @@ export interface Chosen {
 interface Props {
   id: number;
   chosen: Chosen | undefined;
+  /** What the reader has chosen to stand in circles and on lines. */
+  styled?: Styled | undefined;
   labels: Map<string | undefined, Tally>;
   types: Map<string, Tally>;
   /** Nodes and relationships known by their id alone. */
@@ -54,11 +61,6 @@ const count = ({ drawn, all }: Tally) =>
   drawn === all
     ? all.toLocaleString('en-US')
     : `${drawn.toLocaleString('en-US')} of ${all.toLocaleString('en-US')}`;
-
-const nameOf = ({ id, entity }: Named) => {
-  const name = entity?.props.get('name');
-  return typeof name === 'string' && name.trim() !== '' ? name : id;
-};
 
 interface ChipsProps<K> {
   entries: [K, Tally][];
@@ -248,10 +250,15 @@ function Fact({ name, value, also }: { name: string; value: string; also?: strin
 }
 
 export function GraphDetails(props: Props) {
-  const { id, chosen, labels, types, idOnly, onClose, onMore } = props;
+  const { id, chosen, styled, labels, types, idOnly, onClose, onMore } = props;
   const { node, edge } = chosen ?? {};
   const item = node ?? edge;
   const styles = useStyles();
+  /** An end's name, beside its id: nothing where the name says no more than that. */
+  const beside = (end: Named) => {
+    const name = shownName(end, styled);
+    return name === `id ${end.id}` ? undefined : name;
+  };
   return (
     <aside
       className="graph-panel"
@@ -262,9 +269,7 @@ export function GraphDetails(props: Props) {
       <header>
         <h3 aria-live="polite">
           <DbText
-            text={
-              node ? nameOf(node) : edge ? (edge.entity?.relationshipType ?? edge.id) : 'Overview'
-            }
+            text={node ? shownName(node, styled) : edge ? shownLine(edge, styled) : 'Overview'}
             limit={HEADING}
           />
         </h3>
@@ -287,33 +292,38 @@ export function GraphDetails(props: Props) {
         />
       )}
       {item && (
-        <button
-          type="button"
-          className="graph-more"
-          aria-haspopup="menu"
-          aria-label={`More for the chosen one: result ${id}`}
-          onClick={(event) => onMore(event.currentTarget)}
-        >
-          More
-        </button>
+        <div className="graph-who">
+          <div className="graph-tags">
+            {node?.entity?.labels?.slice(0, MOST).map((label) => (
+              <span key={label} className="graph-tag">
+                <span
+                  ref={tinted(styles.label.get(label)?.colour)}
+                  className={`graph-dot graph-n${labelSlot(label)}`}
+                  aria-hidden="true"
+                />
+                <Cut name={label} />
+              </span>
+            ))}
+            {edge && <span className="graph-tag">Relationship</span>}
+          </div>
+          <button
+            type="button"
+            className="graph-more"
+            aria-haspopup="menu"
+            aria-label={`More for the chosen one: result ${id}`}
+            title="More"
+            onClick={(event) => onMore(event.currentTarget)}
+          >
+            <Icon name="dots" />
+          </button>
+        </div>
       )}
-      {node?.entity?.labels?.slice(0, MOST).map((label) => (
-        <span key={label} className="graph-tag">
-          <span
-            ref={tinted(styles.label.get(label)?.colour)}
-            className={`graph-dot graph-n${labelSlot(label)}`}
-            aria-hidden="true"
-          />
-          <Cut name={label} />
-        </span>
-      ))}
       {(node?.entity?.labels?.length ?? 0) > MOST && (
         <p className="graph-quiet">
           and {((node?.entity?.labels?.length ?? 0) - MOST).toLocaleString('en-US')} more labels:
           the Table view holds them
         </p>
       )}
-      {edge && <span className="graph-tag">Relationship</span>}
       {item && !item.entity && (
         <p className="graph-quiet">
           The statement did not return this {node ? 'node' : 'relationship'}: only its id is in the
@@ -325,8 +335,8 @@ export function GraphDetails(props: Props) {
           <Fact name="id" value={item.id} />
           {edge && (
             <>
-              <Fact name="from" value={edge.source.id} also={nameOf(edge.source)} />
-              <Fact name="to" value={edge.target.id} also={nameOf(edge.target)} />
+              <Fact name="from" value={edge.source.id} also={beside(edge.source)} />
+              <Fact name="to" value={edge.target.id} also={beside(edge.target)} />
             </>
           )}
         </dl>

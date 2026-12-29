@@ -423,3 +423,17 @@ fn value_of(cell: WireCell) -> Result<Value, WireError> {
         | WireCell::Path(_) => Err(WireError::InvalidEntity),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Document;
+
+    #[test]
+    fn a_document_is_built_without_a_panic_or_a_loop_whether_or_not_its_text_is_well_formed() {
+        // One well-formed text, then a comma or closing bracket with nothing open and strings
+        // that do not end.
+        for text in ["[1,2]", ",", "]", "}", "\"open", "[\"open", "\"\\"] {
+            assert!(Document::new(text).is_ok(), "{text}");
+        }
+    }
+}

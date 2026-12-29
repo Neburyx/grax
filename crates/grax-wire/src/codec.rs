@@ -1011,7 +1011,8 @@ mod tests {
     fn every_marker_maps_back_to_its_own_variant_only() {
         for (i, (marker, error)) in MARKERS.iter().enumerate() {
             for (other, other_error) in &MARKERS[..i] {
-                assert!(marker != other && error != other_error, "{marker}");
+                assert_ne!(marker, other, "{marker}");
+                assert_ne!(error, other_error, "{marker}");
             }
             assert_eq!(serde_message(error.clone()), *marker);
             assert_eq!(through_serde(marker), *error);

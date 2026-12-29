@@ -391,6 +391,16 @@ fn sizes_are_held_to_the_same_limits() {
     assert!(same_json(&body(&format!("{{\"p\":{}}}", text(MAX_VALUE_BYTES))), 0).is_ok());
 }
 
+#[test]
+fn a_long_envelope_whose_short_tag_is_no_string_is_refused_as_too_large() {
+    let long = format!("\"{}\"", "x".repeat(MAX_VALUE_BYTES / 2));
+    for tag in ["1", "[\"map\"]"] {
+        // The payload takes the envelope over the value limit; the tag stays far below it.
+        let span = format!("{{\"$grax\":{tag},\"v\":[{long},{long}]}}");
+        assert_eq!(same_span(&span), Err(WireError::ValueTooLarge), "{tag}");
+    }
+}
+
 fn pick(choices: &'static [&'static str]) -> impl Strategy<Value = String> {
     proptest::sample::select(choices).prop_map(str::to_owned)
 }

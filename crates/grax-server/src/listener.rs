@@ -402,6 +402,7 @@ fn build_http_graceful(
         limit: service.slow_client_timeout(),
         listeners: service.listener_control().clone(),
         stopping_limit: service.stopping_limit(),
+        connections: service.connections(),
     };
     let router = router_of(service, cfg);
     let served = axum::serve(
@@ -451,6 +452,7 @@ fn build_http_graceful_observed(
         limit: service.slow_client_timeout(),
         listeners: service.listener_control().clone(),
         stopping_limit: service.stopping_limit(),
+        connections: service.connections(),
     };
     let router = router_of(service, cfg);
     let served = axum::serve(

@@ -475,7 +475,7 @@ impl Paced {
     pub(crate) fn new(
         body: tonic::body::Body,
         progress: Arc<Progress>,
-        call: Option<Call>,
+        call: Option<Arc<Call>>,
     ) -> Self {
         // The server's part is done until the body is polled, which hyper does before it reserves
         // capacity for what it gets.
@@ -491,7 +491,7 @@ impl Paced {
         Self {
             response,
             progress,
-            call: call.map(Arc::new),
+            call,
         }
     }
 }

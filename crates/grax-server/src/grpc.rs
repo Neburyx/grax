@@ -2048,13 +2048,26 @@ where
             let request_id = unanswered.request_id.clone();
             let (rpc, start) = (unanswered.rpc, unanswered.start);
             let (mut parts, body) = req.into_parts();
-            let call = parts
-                .extensions
-                .get::<ConnectionHandle>()
-                .map(|connection| {
+            let call = match parts.extensions.get::<ConnectionHandle>() {
+                Some(connection) => {
                     connection.multiplexed();
-                    connection.call()
-                });
+                    let Some(call) = connection.call() else {
+                        // The connection is being closed, so nothing is run.
+                        let code = Code::Unavailable;
+                        emit_access_event(&request_id, rpc, "none", code, None, start);
+                        unanswered.disarm();
+                        let mut closing = Status::unavailable("the connection is being closed");
+                        if let Ok(id) = MetadataValue::try_from(request_id.as_str()) {
+                            closing.metadata_mut().insert(REQUEST_ID_METADATA_KEY, id);
+                        }
+                        return Ok(closing.into_http());
+                    };
+                    Some(Arc::new(call))
+                }
+                None => None,
+            };
+            let progress = Progress::grpc(call.as_deref().map(Call::turn));
+            let body_progress = Arc::clone(&progress);
 
             // Whatever returns from this block has written the call's line or passed it on with the
             // response. Nothing here waits between that and the end of the block.
@@ -2113,8 +2126,7 @@ where
                 // Reconstruct the request by replaying the peeked prefix ahead of the streamed remainder, and
                 // delegate to the generated server. Its own max-decoding-message-size is the actual-size
                 // defense in depth beneath this preflight.
-                let progress = Progress::grpc(call.as_ref().map(Call::turn));
-                parts.extensions.insert(Arc::clone(&progress));
+                parts.extensions.insert(Arc::clone(&body_progress));
                 let inner_req =
                     http::Request::from_parts(parts, tonic::body::Body::new(reconstructed));
                 let response = match inner.call(inner_req).await {
@@ -2138,11 +2150,17 @@ where
 
                 // (4) Correlate the response; a handler-reached request already logged its own event.
                 let response = correlate_response(response, &request_id, rpc, start);
-                Ok(response.map(|body| tonic::body::Body::new(Paced::new(body, progress, call))))
+                Ok::<_, Infallible>(response)
             }
             .await;
             unanswered.disarm();
-            answered
+            // Every answer of the block, an early one too, takes the call with it.
+            answered.map(|mut response| {
+                if let Some(call) = &call {
+                    response.extensions_mut().insert(Arc::clone(call));
+                }
+                response.map(|body| tonic::body::Body::new(Paced::new(body, progress, call)))
+            })
         })
     }
 }
@@ -2321,6 +2339,7 @@ fn build_grpc_graceful(
         limit: checks.slow_client_timeout(),
         listeners: checks.listener_control().clone(),
         stopping_limit: checks.stopping_limit(),
+        connections: checks.connections(),
     }
     .incoming();
 

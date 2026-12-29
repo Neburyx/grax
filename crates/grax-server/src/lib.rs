@@ -12,6 +12,7 @@ mod backup;
 mod bootstrap;
 mod capabilities;
 mod config;
+mod connections;
 mod failing_work;
 mod grpc;
 mod host;

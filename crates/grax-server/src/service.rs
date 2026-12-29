@@ -36,6 +36,7 @@ use tokio::sync::oneshot;
 use crate::backup::{self, Backed, BackupError};
 use crate::capabilities::{production_capability_snapshot_state, CapabilitySnapshotState};
 use crate::config::NormalizedQueryDeadline;
+use crate::connections::{Connections, DEFAULT_MAX_CONNECTIONS};
 use crate::host_log::{HostLog, HostedLogs};
 use crate::hosted::ShutdownDeadlines;
 use crate::hosted::{
@@ -563,6 +564,8 @@ pub struct ExecutionService {
     operator: Arc<Operator>,
     /// The directory a hosted service's backups go under, once its host has given one.
     backup_root: OnceLock<PathBuf>,
+    /// The connections kept by every listener of this service, made when the first of them binds.
+    connections: OnceLock<Arc<Connections>>,
     /// The service's one explicit shutdown owner (Phase 5 Slice 20.2-S3a): the S2 coordinator that
     /// drives the real, now-complete nine-step D7 shutdown (Phase 5 Slice 20.2-S3s) — every action slot
     /// has landed, live or deliberately permanent-no-op. [`ExecutionService::shutdown`] (Phase 5 Slice
@@ -605,6 +608,11 @@ pub struct ExecutionService {
 /// and any future gRPC transport share ONE opaque id space. Cross-restart/process uniqueness remains
 /// an explicit v1 non-goal (ADR-028 permits an opaque string).
 static REQUEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// The next id of [`ExecutionService::next_request_id`], for what has no service at hand.
+pub(crate) fn request_id() -> String {
+    format!("{:016x}", REQUEST_SEQ.fetch_add(1, Ordering::Relaxed))
+}
 
 impl ExecutionService {
     /// The default S2 shutdown scaffold (Phase 5 Slice 20.2-S3a; extracted as its own helper in
@@ -1078,6 +1086,7 @@ impl ExecutionService {
             sampler,
             operator,
             backup_root: OnceLock::new(),
+            connections: OnceLock::new(),
             shutdown_coordinator,
             lifecycle,
             listener_control,
@@ -1406,7 +1415,7 @@ impl ExecutionService {
     /// ids are unique across concurrent services too (not just within one), so a correlation join is
     /// never ambiguous when multiple services run in one process.
     pub fn next_request_id(&self) -> String {
-        format!("{:016x}", REQUEST_SEQ.fetch_add(1, Ordering::Relaxed))
+        request_id()
     }
 
     pub(crate) fn register_query(
@@ -1581,6 +1590,21 @@ impl ExecutionService {
     /// publish through (Phase 5 Slice 20.2-S3m).
     pub(crate) fn listener_control(&self) -> &StopListeners {
         &self.listener_control
+    }
+
+    /// What the listeners of this service count their connections in: one count for all of them.
+    pub(crate) fn connections(&self) -> Arc<Connections> {
+        let made = || Connections::within_file_limit(DEFAULT_MAX_CONNECTIONS);
+        Arc::clone(self.connections.get_or_init(made))
+    }
+
+    /// Have the listeners bound from here on count in `connections`.
+    #[cfg(test)]
+    pub(crate) fn adopt_connections(&self, connections: Arc<Connections>) {
+        assert!(
+            self.connections.set(connections).is_ok(),
+            "a listener is bound"
+        );
     }
 
     /// Take the database handle a hosted shutdown kept, so that the host can close it once whatever

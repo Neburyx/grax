@@ -15,6 +15,9 @@
 //! that the server is still working on, on which nothing moves. An HTTP/2 connection, on either
 //! listener, is failed at any time when it has calls, all of them wait for its client, and none of
 //! them is taken from for the limit: it holds their answers, and the socket has nothing to write.
+//!
+//! How many connections are kept is [`crate::connections`]'s to say; what is accepted here takes its
+//! slot from it.
 
 use std::future::Future;
 use std::io;
@@ -22,7 +25,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::extract::connect_info::{ConnectInfo, Connected};
@@ -32,6 +35,7 @@ use axum::middleware::Next;
 use axum::response::Response;
 use axum::serve::IncomingStream;
 use bytes::Bytes;
+use grax_core::ErrorCode;
 use http_body::{Frame, SizeHint};
 use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -40,6 +44,10 @@ use tokio::time::{Instant, Sleep};
 use tokio_stream::wrappers::TcpListenerStream;
 use tokio_stream::{Stream, StreamExt as _};
 
+use crate::connections::{
+    pause_after, Admitted, Connections, Gate, Slot, CLOSE_GRACE, CLOSE_PAUSE,
+};
+use crate::http::{finalize_with_correlation, HttpAdapterError};
 use crate::listener_control::StopListeners;
 use crate::stall_guard::PIECE;
 
@@ -57,8 +65,10 @@ pub(crate) struct ConnectionHandle(Arc<Connection>);
 
 #[derive(Default)]
 struct Connection {
-    /// Calls not yet over.
-    calls: AtomicUsize,
+    /// The calls not yet over, and whether the connection is closing.
+    gate: Arc<Gate>,
+    /// Given back when the last holder of this record has gone.
+    _slot: Option<Slot>,
     /// Calls the server is working on, rather than waiting for the client to take.
     serving: AtomicUsize,
     /// Set for an HTTP/2 connection, where a connection whose every call waits for its client is
@@ -68,13 +78,30 @@ struct Connection {
     last_write: Mutex<Option<Instant>>,
     /// Set once the connection has seen its listener stopping: only then does it look at its calls.
     stopping: AtomicBool,
-    /// The task driving the connection.
-    task: Mutex<Option<Waker>>,
 }
 
 impl ConnectionHandle {
-    /// A call on the connection, which the server is working on until it says otherwise.
-    pub(crate) fn call(&self) -> Call {
+    /// Start closing the connection, as is done to make room for another.
+    #[cfg(test)]
+    pub(crate) fn close_for_test(&self) -> bool {
+        self.0.gate.close_if_idle()
+    }
+
+    /// Who has the connection's record: its socket and its requests.
+    #[cfg(test)]
+    pub(crate) fn holders(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+
+    /// The requests counted in and not out.
+    #[cfg(test)]
+    pub(crate) fn calls(&self) -> usize {
+        self.0.gate.calls()
+    }
+
+    /// A call on the connection, which the server is working on until it says otherwise. `None` if
+    /// the connection is being closed: the request must then not be run.
+    pub(crate) fn call(&self) -> Option<Call> {
         let turn = Arc::new(CallTurn {
             connection: self.clone(),
             serving: Mutex::new(Some(false)),
@@ -83,26 +110,16 @@ impl ConnectionHandle {
         // Stamped before the call is counted: a connection that sees the call before it is being
         // served must not measure it from the call before.
         *lock(&self.0.last_served) = Some(Instant::now());
-        self.0.calls.fetch_add(1, Ordering::SeqCst);
+        if !self.0.gate.enter() {
+            return None;
+        }
         turn.set_serving(true);
-        Call(turn)
+        Some(Call(turn))
     }
 
     /// When the socket last took bytes.
     pub(crate) fn last_write(&self) -> Option<Instant> {
         *lock(&self.0.last_write)
-    }
-
-    fn wake(&self) {
-        let task = lock(&self.0.task).take();
-        if let Some(task) = task {
-            task.wake();
-        }
-    }
-
-    /// Note the task to wake when the last call leaves the server's turn.
-    fn watch(&self, cx: &Context<'_>) {
-        *lock(&self.0.task) = Some(cx.waker().clone());
     }
 
     /// The connection carries many calls, so one whose every call waits for its client is failed
@@ -163,7 +180,7 @@ impl CallTurn {
             && (connection.stopping.load(Ordering::SeqCst)
                 || connection.multiplexed.load(Ordering::SeqCst))
         {
-            self.connection.wake();
+            self.connection.0.gate.wake();
         }
     }
 }
@@ -180,7 +197,7 @@ impl Call {
 impl Drop for Call {
     fn drop(&mut self) {
         self.0.end();
-        self.0.connection.0.calls.fetch_sub(1, Ordering::SeqCst);
+        self.0.connection.0.gate.leave();
     }
 }
 
@@ -198,11 +215,24 @@ pub(crate) async fn count_call(mut request: Request, next: Next) -> Response {
     if multiplexed {
         connection.multiplexed();
     }
-    let call = Arc::new(connection.call());
+    let Some(call) = connection.call() else {
+        // The connection is being closed, so nothing is run.
+        return finalize_with_correlation(
+            &crate::service::request_id(),
+            "connection closing",
+            "none",
+            std::time::Instant::now(),
+            Err(HttpAdapterError::Control(ErrorCode::ResourceLimit)),
+        );
+    };
+    let call = Arc::new(call);
     if multiplexed {
         request.extensions_mut().insert(call.turn());
     }
-    let response = next.run(request).await;
+    let mut response = next.run(request).await;
+    // The head holds the call until the transport takes it: a body with nothing to send, or one the
+    // router drops, may be gone before that.
+    response.extensions_mut().insert(Arc::clone(&call));
     let piece = if multiplexed { PIECE } else { usize::MAX };
     response.map(|body| axum::body::Body::new(Answer::new(body, call, piece)))
 }
@@ -325,6 +355,8 @@ pub(crate) struct WriteLimitedListener {
     pub(crate) listeners: StopListeners,
     /// The bound on a blocked write once the listener is stopping.
     pub(crate) stopping_limit: Duration,
+    /// What is kept at most, with every listener that shares it.
+    pub(crate) connections: Arc<Connections>,
 }
 
 /// An accepted connection of either listener.
@@ -333,8 +365,10 @@ fn limited(
     limit: Duration,
     stopping: Stop,
     stopping_limit: Duration,
+    (slot, admitted): (Slot, Admitted),
 ) -> WriteLimited {
     WriteLimited::new(stream, limit)
+        .admitted(slot, admitted)
         .closing_on(stopping, stopping_limit)
         .counting_calls()
 }
@@ -347,11 +381,35 @@ impl WriteLimitedListener {
             limit,
             listeners,
             stopping_limit,
+            connections,
         } = self;
-        TcpListenerStream::new(listener).map(move |stream| {
-            let stopping = stop(&listeners);
-            stream.map(|stream| limited(stream, limit, stopping, stopping_limit))
-        })
+        TcpListenerStream::new(listener)
+            .then(move |accepted| {
+                let connections = Arc::clone(&connections);
+                let stopping = stop(&listeners);
+                async move {
+                    let stream = match accepted {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            pause_after(&error).await;
+                            return Some(Err(error));
+                        }
+                    };
+                    // A refused one is dropped here, with nothing read or written.
+                    let Some(admitted) = connections.admit() else {
+                        tokio::task::yield_now().await;
+                        return None;
+                    };
+                    let waits = admitted.1.waits();
+                    let limited = limited(stream, limit, stopping, stopping_limit, admitted);
+                    if waits {
+                        // Lets the connection closed for it end before the next one is taken.
+                        tokio::task::yield_now().await;
+                    }
+                    Some(Ok(limited))
+                }
+            })
+            .filter_map(|accepted| accepted)
     }
 }
 
@@ -360,13 +418,22 @@ impl axum::serve::Listener for WriteLimitedListener {
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        // axum's own accept, which waits out the errors that pass.
-        let (stream, addr) = axum::serve::Listener::accept(&mut self.listener).await;
-        let stopping = stop(&self.listeners);
-        (
-            limited(stream, self.limit, stopping, self.stopping_limit),
-            addr,
-        )
+        loop {
+            // axum's own accept, which waits out the errors that pass.
+            let (stream, addr) = axum::serve::Listener::accept(&mut self.listener).await;
+            let Some(admitted) = self.connections.admit() else {
+                tokio::task::yield_now().await;
+                continue;
+            };
+            let waits = admitted.1.waits();
+            let stopping = stop(&self.listeners);
+            let limited = limited(stream, self.limit, stopping, self.stopping_limit, admitted);
+            if waits {
+                // Lets the connection closed for it end before the next one is taken.
+                tokio::task::yield_now().await;
+            }
+            return (limited, addr);
+        }
     }
 
     fn local_addr(&self) -> io::Result<Self::Addr> {
@@ -404,6 +471,14 @@ pub(crate) struct WriteLimited {
     counts_calls: bool,
     /// When to look for a quiet connection next.
     quiet: Option<Pin<Box<Sleep>>>,
+    /// Whether the connection may be used at all.
+    usable: Admitted,
+    /// Wakes a closing connection at its next step.
+    closing: Option<Pin<Box<Sleep>>>,
+    /// Set once a closing connection has had a read after its pause.
+    end_due: bool,
+    /// Set by a write, cleared by a read of a closing connection.
+    wrote: bool,
 }
 
 impl WriteLimited {
@@ -411,10 +486,15 @@ impl WriteLimited {
         // The small last piece of an answer must not wait for the client to acknowledge the one
         // before it. A socket that refuses the option is served all the same.
         let _ = stream.set_nodelay(true);
+        let usable = Admitted::default();
+        let connection = ConnectionHandle(Arc::new(Connection {
+            gate: usable.gate(),
+            ..Connection::default()
+        }));
         Self {
             stream,
             limit,
-            connection: ConnectionHandle::default(),
+            connection,
             stalled: None,
             last_moved: Instant::now(),
             stop: None,
@@ -422,7 +502,23 @@ impl WriteLimited {
             stopping_limit: limit,
             counts_calls: false,
             quiet: None,
+            usable,
+            closing: None,
+            end_due: false,
+            wrote: false,
         }
+    }
+
+    /// The connection holds `slot` for as long as anything of it lasts, and is used as `usable`
+    /// says.
+    fn admitted(mut self, slot: Slot, usable: Admitted) -> Self {
+        self.connection = ConnectionHandle(Arc::new(Connection {
+            gate: usable.gate(),
+            _slot: Some(slot),
+            ..Connection::default()
+        }));
+        self.usable = usable;
+        self
     }
 
     /// Once `stop` has resolved, give a blocked write no longer than `stopping_limit`.
@@ -467,6 +563,44 @@ impl WriteLimited {
         }
     }
 
+    /// Ready once the socket may be read and written. A connection that still waits for its place
+    /// when the listener stops is closed.
+    fn poll_usable(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.notice_stop(cx);
+        if self.usable.waits() && self.stopped_at.is_some() {
+            return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+        }
+        self.usable.poll(cx)
+    }
+
+    /// Whether a closing connection is still in its pause, `None` if it is not closing, with a wake
+    /// set for the end of the step it is in. An error once its grace is over.
+    fn poll_closing(&mut self, cx: &mut Context<'_>) -> io::Result<Option<bool>> {
+        let Some(closed) = self.connection.0.gate.closed_at() else {
+            return Ok(None);
+        };
+        // A stop leaves no step longer than the stopping limit.
+        let stop_due = self.stopped_at.map(|at| at + self.stopping_limit);
+        let end = |step| stop_due.map_or(closed + step, |stop| stop.min(closed + step));
+        let (pause_end, grace_end) = (end(CLOSE_PAUSE), end(CLOSE_GRACE));
+        loop {
+            let now = Instant::now();
+            if now >= grace_end {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            let paused = now < pause_end;
+            let due = if paused { pause_end } else { grace_end };
+            let timer = self
+                .closing
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(due)));
+            timer.as_mut().reset(due);
+            // Ready already if the step has ended meanwhile: then look again.
+            if timer.as_mut().poll(cx).is_pending() {
+                return Ok(Some(paused));
+            }
+        }
+    }
+
     fn check_quiet(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
         let stopping = self.stopped_at.is_some();
         let multiplexed = self.connection.0.multiplexed.load(Ordering::SeqCst);
@@ -479,7 +613,7 @@ impl WriteLimited {
             if self.connection.0.serving.load(Ordering::SeqCst) > 0 {
                 return Ok(());
             }
-            let waiting = multiplexed && self.connection.0.calls.load(Ordering::SeqCst) > 0;
+            let waiting = multiplexed && self.connection.0.gate.calls() > 0;
             if !stopping && !waiting {
                 return Ok(());
             }
@@ -513,7 +647,8 @@ impl WriteLimited {
         write: impl FnOnce(Pin<&mut TcpStream>, &mut Context<'_>) -> Poll<io::Result<usize>>,
         send: impl Fn(SockRef<'_>) -> io::Result<usize>,
     ) -> Poll<io::Result<usize>> {
-        self.notice_stop(cx);
+        std::task::ready!(self.poll_usable(cx))?;
+        let closing = self.poll_closing(cx)?.is_some();
         let (pause, limit, stopped_at) = (self.pause(), self.current_limit(), self.stopped_at);
         let mut polled = write(Pin::new(&mut self.stream), cx);
         if polled.is_pending() {
@@ -537,9 +672,18 @@ impl WriteLimited {
                 }
             }
         }
+        self.connection
+            .0
+            .gate
+            .set_write_stalled(polled.is_pending());
         if let Poll::Ready(written) = &polled {
-            self.stalled = None;
+            // A closing connection held its input back while this waited, and nothing else asks
+            // for it again.
+            if self.stalled.take().is_some() && closing {
+                cx.waker().wake_by_ref();
+            }
             if matches!(written, Ok(1..)) {
+                self.wrote = true;
                 self.last_moved = Instant::now();
                 *lock(&self.connection.0.last_write) = Some(self.last_moved);
             }
@@ -554,9 +698,26 @@ impl AsyncRead for WriteLimited {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        self.connection.watch(cx);
-        self.notice_stop(cx);
+        std::task::ready!(self.poll_usable(cx))?;
         self.check_quiet(cx)?;
+        if let Some(paused) = self.poll_closing(cx)? {
+            // Nothing is taken from the socket.
+            if paused {
+                return Poll::Pending;
+            }
+            // h2 writes what it has queued after a read that gives nothing, and drops it on the
+            // end of the input. So the end waits for a turn in which nothing was written.
+            let first = !std::mem::replace(&mut self.end_due, true);
+            let wrote = std::mem::take(&mut self.wrote);
+            if self.stalled.is_some() {
+                return Poll::Pending;
+            }
+            if first || wrote {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            return Poll::Ready(Ok(()));
+        }
         let before = buf.filled().len();
         let polled = Pin::new(&mut self.stream).poll_read(cx, buf);
         if buf.filled().len() > before {
@@ -628,8 +789,8 @@ mod tests {
         let idle = tokio::time::timeout(LIMIT * 4, server.read(&mut byte)).await;
         assert!(idle.is_err(), "a connection with no call was failed");
 
-        let waiting = server.connection.call();
-        let served = server.connection.call();
+        let waiting = server.connection.call().expect("open");
+        let served = server.connection.call().expect("open");
         waiting.turn().set_serving(false);
         let kept = tokio::time::timeout(LIMIT * 4, server.read(&mut byte)).await;
         assert!(
@@ -654,7 +815,7 @@ mod tests {
         let mut server = WriteLimited::new(stream, LIMIT * 100)
             .closing_on(Box::pin(std::future::ready(())), LIMIT)
             .counting_calls();
-        let call = server.connection.call();
+        let call = server.connection.call().expect("open");
         let mut byte = [0];
 
         let kept = tokio::time::timeout(LIMIT * 4, server.read(&mut byte)).await;
@@ -681,6 +842,7 @@ mod tests {
             limit: Duration::from_secs(30),
             listeners: StopListeners::new(),
             stopping_limit: Duration::from_secs(30),
+            connections: Connections::new(1),
         };
         (listener, client)
     }
@@ -698,6 +860,34 @@ mod tests {
         let mut incoming = std::pin::pin!(listener.incoming());
         let server = incoming.next().await.expect("open").expect("accept");
         assert!(server.stream.nodelay().expect("the option"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_waiting_for_its_place_is_closed_when_the_listener_stops() {
+        let connections = Connections::new(1);
+        let _idle = connections.admit().expect("room");
+        let admitted = connections.admit().expect("the first is idle");
+        let (listener, _client) = accepting().await;
+        let (stream, _) = listener.listener.accept().await.expect("accept");
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let stopped = Box::pin(async move { drop(stopped.await) });
+        let limit = Duration::from_secs(30);
+        let mut server = limited(stream, limit, stopped, limit, admitted);
+        let mut byte = [0; 1];
+        let mut read = async |server: &mut WriteLimited| {
+            std::future::poll_fn(|cx| {
+                let mut buffer = ReadBuf::new(&mut byte);
+                Poll::Ready(Pin::new(&mut *server).poll_read(cx, &mut buffer))
+            })
+            .await
+        };
+
+        assert!(read(&mut server).await.is_pending());
+        stop.send(()).expect("watched");
+        let Poll::Ready(Err(error)) = read(&mut server).await else {
+            panic!("it waits on");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
     }
 
     /// A counting connection over a pair of sockets, and the client's end of them.
@@ -786,12 +976,23 @@ mod tests {
         .await;
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_closing_connection_is_given_nothing_to_read_for_its_pause() {
+        let (mut server, _client) = connection(Duration::from_secs(30)).await;
+        assert!(server.connection.close_for_test());
+        let mut byte = [0];
+        let almost = CLOSE_PAUSE - Duration::from_millis(1);
+        let early = tokio::time::timeout(almost, server.read(&mut byte)).await;
+        assert!(early.is_err(), "the end came within the pause");
+        assert_eq!(server.read(&mut byte).await.expect("the end"), 0);
+    }
+
     #[tokio::test]
     async fn an_http2_connection_is_kept_while_its_client_takes_what_is_queued() {
         const LIMIT: Duration = Duration::from_millis(200);
         let (mut server, _client) = connection(LIMIT).await;
         tokio::time::pause();
-        let call = Arc::new(server.connection.call());
+        let call = Arc::new(server.connection.call().expect("open"));
         let pieces: Vec<Piece> = (0..4)
             .map(|_| Piece {
                 bytes: Bytes::new(),
@@ -818,7 +1019,7 @@ mod tests {
         let (server, _client) = connection(LIMIT * 100).await;
         tokio::time::pause();
         let mut server = server.closing_on(Box::pin(std::future::ready(())), LIMIT);
-        let call = server.connection.call();
+        let call = server.connection.call().expect("open");
         call.turn().set_serving(false);
         tokio::time::sleep(LIMIT * 2).await;
 

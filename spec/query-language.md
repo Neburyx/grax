@@ -259,13 +259,16 @@ error (6.3). [Grax decision (§9.15)]
 
 ```
 node_pattern := '(' [ident] ( ':' ident )* [ '{' [ key ':' expr ( ',' key ':' expr )* ] '}' ] ')'
-rel_pattern  := ['<'] '-' '[' [ident] [ ':' ident ] [ '*' [int] [ '..' [int] ] ] [ prop_map ] ']' '-' ['>']
+rel_pattern  := ['<'] '-' [ rel_detail ] '-' ['>']
+rel_detail   := '[' [ident] [ ':' ident ] [ '*' [int] [ '..' [int] ] ] [ prop_map ] ']'
 path         := node_pattern ( rel_pattern node_pattern )*
 ```
 
 - A node pattern has an optional variable, zero or more labels and an optional property map. [oC]
 - A relationship pattern has an optional variable, at most one type, an optional variable-length range and
-  an optional property map, always inside brackets. [oC, subset Grax decision (§9.4)]
+  an optional property map, all inside brackets. [oC, subset Grax decision (§9.4)]
+- `-->`, `<--` and `--` mean the same as `-[]->`, `<-[]-` and `-[]-`. White space may stand between the signs.
+  [oC]
 - Direction comes from the arrowheads: `-[..]->` outgoing, `<-[..]-` incoming, `-[..]-` either (no
   arrowhead). [oC] Both heads (`<-[..]->`) are rejected in Grax v1. [Grax decision (§9.3)]
 - One variable-length relationship covers at most 64 relationships. A written maximum or minimum above 64 is
@@ -278,8 +281,8 @@ path         := node_pattern ( rel_pattern node_pattern )*
 - A range whose minimum is 0 matches its start node as the end node with no relationship, also when the store holds no
   relationship of the type named. [Grax decision]
 - The property-map values are full expressions. [oC]
-- Named paths (`p = (a)-->(b)`), bracket-less relationships (`-->`, `--`, `<--`), type alternatives
-  (`[:A|B]`) and `$params` as a pattern property map are not parsed. [Grax decision (§9.4, §9.11)]
+- Named paths (`p = (a)-->(b)`), type alternatives (`[:A|B]`) and `$params` as a pattern property map are
+  not parsed. [Grax decision (§9.4, §9.11)]
 
 ## 5. Statements
 
@@ -648,9 +651,9 @@ not on a single token (`parser.rs:863-905`, error return at 897-903). Decision: 
 direction nobody meant), and fix the rule: kind *unexpected token*, position the whole relationship
 pattern `<-[:R]->`.
 
-**9.4. Relationship pattern subset.** openCypher also allows bracket-less `-->`, `--`, `<--`, type
-alternatives `[:A|B]`, and named paths. Code requires the bracket form and one type
-(`parser.rs:863-905`). Decision: keep as a v1 subset; the spec lists them as unsupported.
+**9.4. Relationship pattern subset.** openCypher also allows type alternatives `[:A|B]` and named paths.
+Code requires at most one type. Decision: keep as a v1 subset; the spec lists them as unsupported. The bracket-less
+forms `-->`, `--`, `<--` are accepted (section 4).
 
 **9.5. Identifier rules.** openCypher: Unicode identifiers, backtick quoting, and any word usable as a
 schema name. Code: ASCII only, no backticks, and a keyword cannot be a label, key or type

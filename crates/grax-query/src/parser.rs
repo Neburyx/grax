@@ -1094,32 +1094,32 @@ impl<'t> Parser<'t> {
         })
     }
 
-    /// `(<-|-) [ variable? (:Type)? (*var_length)? propMap? ] (->|-)`. Direction comes from which
-    /// arrowhead(s), if any, were present; `<-[...]->}` (both) is a clean parse error, not a
-    /// silently-picked direction.
+    /// `(<-|-) [ variable? (:Type)? (*var_length)? propMap? ] (->|-)`, or `-->`, `<--`, `--` for
+    /// empty brackets. Direction comes from which arrowhead(s), if any, were present; `<-[...]->}`
+    /// (both) is a clean parse error, not a silently-picked direction.
     fn parse_rel_pattern(&mut self) -> Result<RelPattern, ParseError> {
         let start = self.peek_span().start;
         let has_incoming_arrow = self.eat(&TokenKind::Lt);
         self.expect_kind(&TokenKind::Minus)?;
-        self.expect_kind(&TokenKind::LBracket)?;
-        let variable = self.eat_ident_if_present();
-        let rel_type = if self.eat(&TokenKind::Colon) {
-            let (name, _) = self.expect_ident()?;
-            Some(name)
-        } else {
-            None
-        };
-        let var_length = if self.eat(&TokenKind::Star) {
-            Some(self.parse_var_length()?)
-        } else {
-            None
-        };
-        let props = if matches!(self.peek(), TokenKind::LBrace) {
-            self.parse_prop_map()?
-        } else {
-            Vec::new()
-        };
-        self.expect_kind(&TokenKind::RBracket)?;
+        let mut variable = None;
+        let mut rel_type = None;
+        let mut var_length = None;
+        let mut props = Vec::new();
+        // A second `-` at once is the short form, the same as empty brackets.
+        if !matches!(self.peek(), TokenKind::Minus) {
+            self.expect_kind(&TokenKind::LBracket)?;
+            variable = self.eat_ident_if_present();
+            if self.eat(&TokenKind::Colon) {
+                rel_type = Some(self.expect_ident()?.0);
+            }
+            if self.eat(&TokenKind::Star) {
+                var_length = Some(self.parse_var_length()?);
+            }
+            if matches!(self.peek(), TokenKind::LBrace) {
+                props = self.parse_prop_map()?;
+            }
+            self.expect_kind(&TokenKind::RBracket)?;
+        }
         let minus_span = self.expect_kind(&TokenKind::Minus)?;
         let mut end = minus_span.end;
         let has_outgoing_arrow = matches!(self.peek(), TokenKind::Gt);

@@ -404,6 +404,29 @@ fn create_untyped_relationship_is_unsupported() {
 }
 
 #[test]
+fn create_with_a_short_arrow_is_refused_as_with_empty_brackets_and_stores_nothing() {
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("create-short").unwrap());
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    let _s = schema(db);
+    for (short, long) in [("-->", "-[]->"), ("<--", "<-[]-"), ("--", "-[]-")] {
+        let refusal = |rel: &str| {
+            let src = format!("CREATE (a:Person){rel}(b:Person)");
+            match run_write_res(db, &src).unwrap_err() {
+                ExecError::Unsupported(text) => text.to_string(),
+                other => panic!("{src}: expected Unsupported, got {other:?}"),
+            }
+        };
+        assert_eq!(refusal(short), refusal(long), "{short}");
+    }
+    assert!(run(db, "MATCH (n) RETURN n").rows.is_empty());
+    drop(borrowed);
+    owned.close().unwrap();
+}
+
+#[test]
 fn plain_execute_rejects_a_write_statement() {
     // The read-only `execute` entry point must not silently run a write clause -- it has no
     // WriteTxn, so a Create/SetProp/Remove/Delete plan node must cleanly deflect, never panic.

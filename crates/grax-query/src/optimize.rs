@@ -764,7 +764,9 @@ fn returns_few_rows(seek: &Winner, index: &impl Index) -> bool {
             .values(values)
             .filter(|items| items.len() as u64 <= ID_LOOKUP_KEPT_SEEK_MAX_ROWS);
         short.is_some_and(|items| {
-            let mut rows = items.iter().map(|item| at_most(Some(item)));
+            let mut rows = sought_keys(items.iter())
+                .into_iter()
+                .map(|item| at_most(Some(item)));
             rows.try_fold(0, |sum: u64, rows| Some(sum + rows?).filter(few))
                 .is_some()
         })
@@ -1979,9 +1981,7 @@ impl ListPrice {
         let Some(items) = list.values(params) else {
             return Self::Unknown(list.len(params).unwrap_or(UNKNOWN_LIST_LEN));
         };
-        let mut sought: Vec<&Value> = items.iter().filter(|item| can_equal(item)).collect();
-        sought.sort_unstable_by(|a, b| grax_core::cmp::total_cmp(a, b));
-        sought.dedup_by(|a, b| grax_core::cmp::total_cmp(a, b).is_eq());
+        let sought = sought_keys(items.iter());
         let counted = sought.len().min(COUNTED_VALUES);
         Self::Known {
             sample: (0..counted)
@@ -1991,6 +1991,14 @@ impl ListPrice {
             distinct: sought.len() as u64,
         }
     }
+}
+
+/// The values of a list that a seek looks up, each key once: `1` and `1.0` are one key.
+fn sought_keys<'a>(items: impl Iterator<Item = &'a Value>) -> Vec<&'a Value> {
+    let mut sought: Vec<&Value> = items.filter(|item| can_equal(item)).collect();
+    sought.sort_unstable_by(|a, b| grax_core::cmp::total_cmp(a, b));
+    sought.dedup_by(|a, b| grax_core::cmp::total_cmp(a, b).is_eq());
+    sought
 }
 
 fn fits_an_index(value: &Value) -> bool {

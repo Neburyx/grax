@@ -335,6 +335,7 @@ fn sixteen_rows_are_few_and_seventeen_are_not() {
             ("n.kind = 'seventeen'", false),
             ("n.kind IN ['nine', 'seven']", true),
             ("n.kind IN ['nine', 'eight']", false),
+            ("n.kind IN ['nine', 'nine']", true),
         ] {
             let src = format!("MATCH (n:C) WHERE {condition} AND id(n) = 1 RETURN id(n)");
             assert_eq!(

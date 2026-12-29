@@ -83,6 +83,8 @@ pub enum Action {
     /// No count of this run is below the committed record.
     TestCounts,
     FeaturePolicy,
+    /// Every part of the shipped programs has its licence and notices.
+    Notices,
     WireContract,
     /// The release server holds none of the listed seam texts.
     ProductionBinary,
@@ -110,6 +112,10 @@ pub fn stages(release: bool) -> Vec<Stage> {
         Stage {
             name: "fmt",
             action: Action::Cargo(vec!["fmt", "--all", "--check"]),
+        },
+        Stage {
+            name: "notices",
+            action: Action::Notices,
         },
         Stage {
             name: "build",
@@ -634,6 +640,7 @@ impl Runner for SystemRunner {
                 Err(error) => reported(Err(error)),
             },
             Action::FeaturePolicy => crate::feature_policy::run(),
+            Action::Notices => crate::notices::run(&["check".into()]) == 0,
             Action::WireContract => crate::wire_contract::run(),
             Action::ProductionBinary => crate::production_binary::run(),
             Action::WireCorpusClean => reported(corpus_is_clean(&workspace_root(), CORPUS_DIR)),
@@ -787,6 +794,7 @@ mod tests {
             [
                 "census",
                 "fmt",
+                "notices",
                 "build",
                 "build-examples",
                 "targets",
@@ -816,7 +824,7 @@ mod tests {
         );
         assert_eq!(stages(false)[0].action, Action::Census);
         assert_eq!(
-            stages(false)[2].action,
+            stages(false)[3].action,
             Action::Cargo(vec!["build", "--locked", "--workspace"])
         );
     }

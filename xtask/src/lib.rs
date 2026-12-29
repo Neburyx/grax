@@ -7,6 +7,7 @@ pub mod coverage_diff;
 pub mod coverage_qualifier;
 pub mod feature_policy;
 pub mod gate;
+pub mod notices;
 pub mod perf_gate;
 pub mod production_binary;
 pub mod release;

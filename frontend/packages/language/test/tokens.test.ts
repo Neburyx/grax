@@ -32,8 +32,8 @@ describe('the tokens', () => {
     [`'one\nMATCH\n3' AS`, [`string 'one\nMATCH\n3'`, 'keyword AS']],
     [`"never closed\nRETURN 1`, [`string "never closed\nRETURN 1`]],
     ['$a_1 $ $1 $$a', ['parameter $a_1', 'number 1', 'parameter $a']],
-    ['// RETURN 1', ['keyword RETURN', 'number 1']],
-    [`/* 'x' */`, [`string 'x'`]],
+    ['// RETURN 1', ['comment // RETURN 1']],
+    [`/* 'x' */`, [`comment /* 'x' */`]],
   ])('reads %j', (text, found) => {
     expect(read(text)).toEqual(found);
   });

@@ -82,11 +82,11 @@ export function parts(line: string): Part[] {
   return apart(line, strings);
 }
 
-/** A statement likewise, its strings as the editor colours them. */
+/** A statement likewise, its strings and comments as the editor sets them apart. */
 export const statementParts = (statement: string) =>
   apart(
     statement,
-    tokens(statement).filter(({ kind }) => kind === 'string'),
+    tokens(statement).filter(({ kind }) => kind === 'string' || kind === 'comment'),
   );
 
 /** The details of a value show no more than this at once. */

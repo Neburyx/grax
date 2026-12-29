@@ -13,7 +13,7 @@ import {
 
 const KINDS = ['keyword', 'string', 'number', 'parameter'];
 
-test('each kind of token has its class and its colour, and there are no comments', async ({
+test('each kind of token has its class and its colour, and a comment is one of them', async ({
   page,
   app: _,
 }) => {
@@ -22,13 +22,15 @@ test('each kind of token has its class and its colour, and there are no comments
   const pieces = (kind: string) => page.locator(`.cm-content .tok-${kind}`);
   const words = ['match', 'WHERE', 'AND', 'TRUE', 'RETURN', 'LIMIT'];
   await expect(pieces('keyword')).toHaveText(words);
-  await expect(pieces('string')).toHaveText(["'Ada'", '"not"', "'\\u202E'"]);
-  await expect(pieces('number')).toHaveText(['1.5e3', '25', '7']);
+  await expect(pieces('string')).toHaveText(["'Ada'", "'\\u202E'"]);
+  await expect(pieces('number')).toHaveText(['1.5e3', '25']);
+  await expect(pieces('comment')).toHaveText(['// "not" a comment, 7']);
   await expect(pieces('parameter')).toHaveText(['$min']);
   for (const colorScheme of ['light', 'dark'] as const) {
     await page.emulateMedia({ colorScheme });
     await readable(page, [
       ...KINDS.map((kind): [string, string] => [`.cm-content .tok-${kind}`, `--tok-${kind}`]),
+      ['.cm-content .tok-comment', '--text-2'],
       ['.cm-specialChar', '--tok-mark'],
     ]);
   }

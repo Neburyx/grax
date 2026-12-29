@@ -2,6 +2,7 @@ import { StateField, type Text } from '@codemirror/state';
 import {
   Decoration,
   type DecorationSet,
+  Direction,
   EditorView,
   highlightSpecialChars,
 } from '@codemirror/view';
@@ -17,10 +18,16 @@ const MARKS = {
   string: Decoration.mark({ class: 'tok-string', attributes: { dir: 'auto' } }),
   number: mark('number'),
   parameter: mark('parameter'),
+  /** Apart like a string, but from the left, so that its opening stays where it is. */
+  comment: Decoration.mark({
+    class: 'tok-comment',
+    attributes: { dir: 'ltr' },
+    bidiIsolate: Direction.LTR,
+  }),
 };
 
 interface Drawn {
-  /** All but the strings. */
+  /** All but the strings and comments. */
   words: DecorationSet;
   /**
    * Drawn in a direction of their own, and each in one piece round what is set inside it, a
@@ -29,14 +36,16 @@ interface Drawn {
   strings: DecorationSet;
 }
 
+const APART: Kind[] = ['string', 'comment'];
+
 /** The whole text is read at each change: a quote far above the view decides what is in it. */
 function colours(doc: Text): Drawn {
   const found = doc.length > LIMIT ? [] : tokens(doc.toString());
   const set = (of: typeof found) =>
     Decoration.set(of.map(({ from, to, kind }) => MARKS[kind].range(from, to)));
   return {
-    words: set(found.filter(({ kind }) => kind !== 'string')),
-    strings: set(found.filter(({ kind }) => kind === 'string')),
+    words: set(found.filter(({ kind }) => !APART.includes(kind))),
+    strings: set(found.filter(({ kind }) => APART.includes(kind))),
   };
 }
 

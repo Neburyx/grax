@@ -35,6 +35,7 @@ export const theme = EditorView.theme({
   '.tok-string': { color: 'var(--tok-string)' },
   '.tok-number': { color: 'var(--tok-number)' },
   '.tok-parameter': { color: 'var(--tok-parameter)', fontWeight: '600' },
+  '.tok-comment': { color: 'var(--text-2)' },
   '.cm-specialChar': { color: 'var(--tok-mark)' },
   // The second selector is as specific as the library's own for the focused editor.
   '.cm-selectionBackground, &.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground':

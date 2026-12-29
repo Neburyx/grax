@@ -64,16 +64,25 @@ export function complete(text: string, at: number, names: Names): Completion | n
   if (/^\d/.test(text.slice(from, at))) return null;
   // Most places have no such mark before them, and are told apart without reading the whole.
   const last = text.slice(0, from).trimEnd().at(-1);
-  if (!last || !'.:{,'.includes(last)) return null;
-
   const head = text.slice(0, at);
+  // A comment may stand between the mark and the word.
+  const commented = head.includes('//') || head.includes('/*');
+  if (!last || (!'.:{,'.includes(last) && !commented)) return null;
+
   const found = tokens(head);
-  // The text before the cursor, with nothing in its strings taken for a bracket or a mark. A string
-  // that reaches the cursor, open or closed, so leaves no mark before it.
+  // Nothing is offered in a comment: a `//` that reaches the cursor, or a `/*` not yet ended.
+  const final = found.at(-1);
+  if (final?.kind === 'comment' && final.to === at) {
+    const comment = head.slice(final.from);
+    if (comment.startsWith('//') || comment.length < 4 || !comment.endsWith('*/')) return null;
+  }
+  // The text before the cursor, with nothing in its strings or comments taken for a bracket or a
+  // mark: a comment is white space. A string that reaches the cursor, open or closed, so leaves no
+  // mark before it.
   let code = '';
-  for (const token of found) {
-    if (token.kind !== 'string') continue;
-    code += head.slice(code.length, token.from) + '"'.repeat(token.to - token.from);
+  for (const { from, to, kind } of found) {
+    if (kind !== 'string' && kind !== 'comment') continue;
+    code += head.slice(code.length, from) + (kind === 'string' ? '"' : ' ').repeat(to - from);
   }
   code += head.slice(code.length);
 

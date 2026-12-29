@@ -17,8 +17,8 @@ function Escaped({ text }: { text: string }) {
 }
 
 /** Its direction is its own: it reorders nothing around it. */
-const Isolated = ({ text }: { text: string }) => (
-  <bdi>
+const Isolated = ({ text, dir }: { text: string; dir?: 'ltr' }) => (
+  <bdi dir={dir}>
     <Escaped text={text} />
   </bdi>
 );
@@ -149,10 +149,13 @@ export const DbColoured = memo(function DbColoured({ text }: { text: string }) {
   let at = 0;
   for (const { from, to, kind } of tokens(text)) {
     if (from > at) drawn.push(<Escaped key={at} text={text.slice(at, from)} />);
-    const Inside = kind === 'string' ? Isolated : Escaped;
+    const inside = text.slice(from, to);
     drawn.push(
       <span className={`tok-${kind}`} key={from}>
-        <Inside text={text.slice(from, to)} />
+        {kind === 'string' && <Isolated text={inside} />}
+        {/* From the left, so that its opening stays where it is. */}
+        {kind === 'comment' && <Isolated text={inside} dir="ltr" />}
+        {kind !== 'string' && kind !== 'comment' && <Escaped text={inside} />}
       </span>,
     );
     at = to;

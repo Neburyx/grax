@@ -244,6 +244,10 @@ button.graph-n6:hover {
   color: var(--tok-number);
 }
 
+.tok-comment {
+  color: var(--text-2);
+}
+
 .tok-parameter {
   color: var(--tok-parameter);
   font-weight: 600;

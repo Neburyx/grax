@@ -122,7 +122,7 @@ export async function readable(page: Page, texts: [selector: string, token: stri
 export const NUMBERS: [string, string] = ['.cm-lineNumbers .cm-gutterElement', '--text-2'];
 export const EMPTY: [string, string][] = [NUMBERS, ['.cm-placeholder', '--text-2']];
 
-/** Every kind of token, what looks like a comment, and a second line. */
+/** Every kind of token, a comment with what would else be tokens in it, and a second line. */
 export const STATEMENT = [
   "match (p:Person {name: 'Ada'}) WHERE p.age > $min AND p.ok = TRUE",
   'RETURN p.name, 1.5e3 LIMIT 25 // "not" a comment, 7',

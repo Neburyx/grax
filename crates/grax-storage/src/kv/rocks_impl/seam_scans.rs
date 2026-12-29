@@ -1333,10 +1333,10 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
         && count("get_options_from_string(") == 1 && count("set_track_and_verify_wals_in_manifest(") == 1
         // `production` blanks string literals, so the option string is matched in the source itself.
         && files.iter().any(|(n, s)| *n == "definitions.rs" && s.contains("\"track_and_verify_wals={track};avoid_flush_during_shutdown=true\""))
-        && packed_body("definitions.rs", "fn recovery_options(") == "{lettrack=tracks_logs(resources);letmutoptions=Options::default().get_options_from_string(format!())?;options.set_track_and_verify_wals_in_manifest(track);options.set_write_buffer_manager(&resources.write_buffers);record_statistics(&mutoptions,resources);options.set_wal_recovery_mode(DBRecoveryMode::AbsoluteConsistency);options.set_atomic_flush(true);options.set_max_total_wal_size(wal_flush_trigger_bytes);Ok(options)}"
+        && packed_body("definitions.rs", "fn recovery_options(") == "{lettrack=tracks_logs(resources);letmutoptions=Options::default().get_options_from_string(format!())?;options.set_track_and_verify_wals_in_manifest(track);options.set_write_buffer_manager(&resources.write_buffers);record_statistics(&mutoptions,resources);options.set_wal_recovery_mode(DBRecoveryMode::AbsoluteConsistency);options.set_atomic_flush(true);options.set_max_total_wal_size(wal_flush_trigger_bytes);options.set_max_log_file_size(ENGINE_LOG_MAX_BYTES);options.set_keep_log_file_num(ENGINE_LOGS_KEPT);Ok(options)}"
         // The first definition is the one a build without the test feature compiles.
         && packed_body("definitions.rs", "fn tracks_logs(") == "{true}",
-    "recovery_options is not exactly log tracking, the strict recovery mode, atomic flush and the given log trigger returned" }
+    "recovery_options is not exactly log tracking, the strict recovery mode, atomic flush, the given log trigger and the engine log limits returned" }
     // Each opener's whole fallible assignment, so nothing can stand between the options and the open.
     for (opener, assignment) in [
         ("fn create_native(", "letmutoptions=recovery_options(wal_flush_trigger_bytes,resources)?;"),
@@ -1685,6 +1685,8 @@ fn commit_path_guard_rejects_each_mutation() {
         ("mod.rs", ".flush_cf(&meta)", ".cf_handle(\"meta\")", "the open record does not follow its order"),
         ("mod.rs", "txn.commit()\n            .map_err(|error| self.latch.engine_status(&error, Site::Commit))?;", "let _ = txn.rollback();", "the open record does not hold exactly one commit"),
         ("definitions.rs", "options.set_atomic_flush(true);", "", "recovery_options is not exactly"),
+        ("definitions.rs", "options.set_max_log_file_size(ENGINE_LOG_MAX_BYTES);", "", "recovery_options is not exactly"),
+        ("definitions.rs", "options.set_keep_log_file_num(ENGINE_LOGS_KEPT);", "", "recovery_options is not exactly"),
         ("definitions.rs", "table.set_pin_l0_filter_and_index_blocks_in_cache(true);", "", "a family's options are not"),
         ("definitions.rs", "options.set_max_write_buffer_number(2);", "options.set_max_write_buffer_number(8);", "a family's options are not"),
         ("definitions.rs", "table.set_block_cache(&self.cache);", "", "not built once and shared"),

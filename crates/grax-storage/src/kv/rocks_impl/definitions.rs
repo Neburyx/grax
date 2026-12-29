@@ -347,6 +347,22 @@ pub(super) fn default_resources() -> StoreResources {
 pub(super) const DEFAULT_WAL_FLUSH_TRIGGER_BYTES: u64 =
     crate::RecoveryConfig::DEFAULT_WAL_FLUSH_TRIGGER_BYTES;
 
+/// The size at which the engine starts a new information log (`LOG`), and how many it keeps, the
+/// one being written included. Left unset, one log grows without limit while a store is open.
+///
+/// The engine also starts a new log at every open, including an open it then refuses because the
+/// store is held elsewhere, so many small files are kept rather than a few large ones.
+///
+/// Each refused open of another process renames the log and removes the oldest. After enough of
+/// them the process that holds the store can be writing to a log that no longer has a name, whose
+/// space, about 16 MiB, is freed when it starts a new log or closes: the size is checked before the
+/// next line is written.
+///
+/// Removing the oldest, it can take any file of the store's directory whose name starts with `LOG`
+/// for one of these logs, so no other file there may have such a name.
+const ENGINE_LOG_MAX_BYTES: usize = 16 * 1024 * 1024;
+const ENGINE_LOGS_KEPT: usize = 32;
+
 /// The options every open that replays the write-ahead log starts from. A clean close flushes what
 /// is held in memory, but a store whose process ended without one, or whose handle was dropped, may
 /// require log replay; under strict consistency a truncated or malformed log record the engine detects fails the open
@@ -380,6 +396,8 @@ pub(super) fn recovery_options(
     options.set_wal_recovery_mode(DBRecoveryMode::AbsoluteConsistency);
     options.set_atomic_flush(true);
     options.set_max_total_wal_size(wal_flush_trigger_bytes);
+    options.set_max_log_file_size(ENGINE_LOG_MAX_BYTES);
+    options.set_keep_log_file_num(ENGINE_LOGS_KEPT);
     Ok(options)
 }
 
@@ -895,6 +913,65 @@ mod tests {
         match error {
             StorageError::Io(text) => text,
             other => panic!("expected an I/O error, found {other:?}"),
+        }
+    }
+
+    fn names(directory: &Path) -> BTreeSet<String> {
+        std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    fn open_at(path: &Path) -> NativeDb {
+        open_native(path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &default_resources()).unwrap()
+    }
+
+    /// The engine writes the options it opened with into the store.
+    #[test]
+    fn a_store_is_opened_with_the_engine_log_limits() {
+        let dir = ScratchDir::new();
+        drop(open_or_create_native(&dir.store()).unwrap());
+        let options = names(&dir.store())
+            .into_iter()
+            .find(|name| name.starts_with("OPTIONS-"))
+            .unwrap();
+        let options = std::fs::read_to_string(dir.store().join(options)).unwrap();
+        for line in ["max_log_file_size=16777216", "keep_log_file_num=32"] {
+            assert!(options.lines().any(|found| found.trim() == line), "{line}");
+        }
+    }
+
+    /// An open removes the oldest engine logs past the count, and no file whose name does not
+    /// start with `LOG`.
+    #[test]
+    fn an_open_removes_the_oldest_engine_logs_and_nothing_else() {
+        let dir = ScratchDir::new();
+        drop(open_or_create_native(&dir.store()).unwrap());
+        let planted: Vec<String> = (10..50).map(|at| format!("LOG.old.{at}")).collect();
+        let others = [
+            "log.txt",
+            "log.old.1",
+            "MYLOG",
+            "notes.LOG",
+            "catalog",
+            "a.old.1",
+        ];
+        for name in planted.iter().map(String::as_str).chain(others) {
+            std::fs::write(dir.store().join(name), name).unwrap();
+        }
+
+        drop(open_at(&dir.store()));
+
+        let found = names(&dir.store());
+        let logs = found.iter().filter(|name| name.starts_with("LOG")).count();
+        assert_eq!(logs, 32, "{found:?}");
+        // The newest of the planted ones stay; the store's own, newer still, take the rest.
+        assert!(found.contains("LOG.old.49"));
+        assert!(!found.contains("LOG.old.10"));
+        for name in others {
+            let kept = std::fs::read(dir.store().join(name)).unwrap();
+            assert_eq!(kept, name.as_bytes());
         }
     }
 

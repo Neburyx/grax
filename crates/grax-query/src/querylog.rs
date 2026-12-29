@@ -21,6 +21,7 @@
 //! this slice's own scope.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use grax_core::Value;
@@ -29,6 +30,44 @@ use crate::execute::ExecError;
 use crate::explain::render_plan;
 use crate::physical::PhysicalParsedStatement;
 use crate::redact::{normalize, plan_hash};
+
+/// The threshold in nanoseconds; [`NEVER_SLOW`] while none is set.
+static SLOW_QUERY_NANOS: AtomicU64 = AtomicU64::new(NEVER_SLOW);
+const NEVER_SLOW: u64 = u64::MAX;
+
+/// Mark every statement of this process that takes at least `threshold`; `None`, the default, marks
+/// none. A marked statement is logged at `WARN` under the target `grax_query::querylog::slow`,
+/// with the fields it would otherwise have.
+///
+/// The time is the event's own `duration_us`, which holds no wait in a queue. It holds a commit for
+/// a write that commits itself (a server's write that runs on its own among them), for a profiled
+/// write that commits and for an index statement. It holds none for a write whose commit comes
+/// later: a statement in a caller's transaction, or one of the writes a server commits together.
+///
+/// A marked event carries raw statement text or raw parameter values only where those opt-ins are
+/// on, as any query event does. A statement that panicked is never marked.
+pub fn set_slow_query_threshold(threshold: Option<Duration>) {
+    let nanos = threshold.map_or(NEVER_SLOW, |threshold| {
+        u64::try_from(threshold.as_nanos()).map_or(NEVER_SLOW - 1, |n| n.min(NEVER_SLOW - 1))
+    });
+    SLOW_QUERY_NANOS.store(nanos, Ordering::Relaxed);
+}
+
+fn is_slow(duration: Duration, threshold_nanos: u64) -> bool {
+    threshold_nanos != NEVER_SLOW && duration.as_nanos() >= u128::from(threshold_nanos)
+}
+
+/// One query-log event, under the slow target at `WARN` when `$slow`. A target and a level are
+/// fixed per call site, so there are two.
+macro_rules! query_event {
+    ($slow:expr, $level:ident, $($fields:tt)*) => {
+        if $slow {
+            tracing::warn!(target: "grax_query::querylog::slow", $($fields)*)
+        } else {
+            tracing::$level!(target: "grax_query::querylog", $($fields)*)
+        }
+    };
+}
 
 /// ADR-038's explicit, separate debug-only opt-ins. Both default to `false` — the redacted fields
 /// (normalized statement, param names, plan hash, duration, row count/error kind) are always
@@ -122,11 +161,13 @@ pub(crate) fn log_split_query(
     // never `?Option` — a `Some("id")` Debug rendering would never join with an access-log line's raw
     // `"id"`. It is an event field, joinable with the `grax_server::access`/`write_outcome` lines.
     let request_id = ctx.request_id.unwrap_or("");
+    let slow = is_slow(duration, SLOW_QUERY_NANOS.load(Ordering::Relaxed));
 
     match outcome {
         Ok(row_count) => {
-            tracing::info!(
-                target: "grax_query::querylog",
+            query_event!(
+                slow,
+                info,
                 request_id,
                 normalized_statement = %normalized,
                 param_names = ?param_names,
@@ -140,8 +181,9 @@ pub(crate) fn log_split_query(
             );
         }
         Err(e) => {
-            tracing::warn!(
-                target: "grax_query::querylog",
+            query_event!(
+                slow,
+                warn,
                 request_id,
                 normalized_statement = %normalized,
                 param_names = ?param_names,
@@ -226,4 +268,20 @@ fn params_debug(params: &HashMap<String, Value>) -> String {
     }
     out.push('}');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_statement_is_slow_from_the_threshold_on_and_never_without_one() {
+        let at = Duration::from_millis(5);
+        let threshold = 5_000_000;
+        assert!(!is_slow(at - Duration::from_nanos(1), threshold));
+        assert!(is_slow(at, threshold));
+        assert!(is_slow(at + Duration::from_nanos(1), threshold));
+        assert!(is_slow(Duration::ZERO, 0));
+        assert!(!is_slow(Duration::MAX, NEVER_SLOW));
+    }
 }

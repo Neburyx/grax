@@ -45,6 +45,9 @@ The command line overrides the environment, which overrides the file.
 | `query.max_deadline_ms` | 300000 |
 | `server.slow_client_timeout_ms` | 30000 |
 
+The database directory, at `database.path`, belongs to Grax: keep nothing else in it. A file there
+whose name starts with `LOG` is taken for one of the storage engine's own logs and can be deleted.
+
 A maximum set below 30000 lowers the default deadline with it, unless the default is set as well; a
 default set above the maximum is refused, and the refusal names both keys.
 

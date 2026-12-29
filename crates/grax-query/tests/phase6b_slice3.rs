@@ -3170,6 +3170,7 @@ mod phase6b_3d_pass2 {
                 | PhysicalOp::Unsupported { .. }
                 | PhysicalOp::AllNodesScan { .. }
                 | PhysicalOp::LabelScan { .. }
+                | PhysicalOp::NodeByIdSeek { .. }
                 | PhysicalOp::IndexSeekScan { .. } => false,
             }
         }

@@ -109,6 +109,8 @@ pub enum SeedKind {
     /// A fresh component whose indexed equality value comes from the current upstream row. The
     /// upstream slot is already bound, but this target slot is populated only by `ApplySeek`.
     ValueAnchored,
+    /// A fresh component started at a node that its `WHERE` names by id.
+    ById,
 }
 
 /// One step of the optimizer's chosen walk over a [`PatternGraphPlan`] (ADR-068). Populated by

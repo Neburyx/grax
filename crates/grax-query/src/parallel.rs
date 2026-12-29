@@ -66,6 +66,8 @@ pub(crate) fn anchor(input: &PhysicalPlan) -> Option<LabelId> {
         match op {
             PhysicalOp::Expand { child, .. } => op = child.as_ref(),
             PhysicalOp::LabelScan { label, .. } => return Some(*label),
+            // A few ids are not worth a split.
+            PhysicalOp::NodeByIdSeek { .. } => return None,
             _ => return None,
         }
     }

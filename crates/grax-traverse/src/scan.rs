@@ -337,6 +337,8 @@ fn allowed_ids<P>(
             None => allowed = Some((named, charge)),
             Some((ids, _)) => ids.retain(|id| named.binary_search(id).is_ok()),
         }
+        // A short list, or an empty intersection, would otherwise end without any check.
+        ctx.check_control()?;
     }
     Ok(allowed.map(|(ids, charge)| (ids.into_iter(), charge)))
 }
@@ -360,6 +362,7 @@ pub struct NodeByIdSeek<'t, R> {
 }
 
 impl<'t, R: QueryReadProduct> NodeByIdSeek<'t, R> {
+    /// The planner always gives at least one condition; with none, no node is bound.
     pub fn new(
         id: OpId,
         read: &'t R,
@@ -1127,6 +1130,29 @@ mod tests {
                 assert_eq!(profile.work_for(OpId(0)), if in_list { 0 } else { 4 });
                 assert_eq!(gov.in_use_by(MemoryOwner::Query), 0);
                 assert!(matches!(seek.next(&mut frame, &ctx), Ok(false)));
+            }
+
+            // Stopped at the end of a second list that leaves no id to look up.
+            set_deadline_forced(false);
+            let token = CancellationToken::new();
+            let ctx = ExecCtx::new(&NoProfile, &gov, Caps::default())
+                .with_cancel(token.clone())
+                .with_deadline(Deadline::after(Duration::from_secs(3600)));
+            let read = Cell::new(0);
+            let conditions = vec![
+                IdCondition::Equals(&value),
+                counted(&missing, 3, &read, move |i| match i {
+                    2 if by_deadline => set_deadline_forced(true),
+                    2 => token.cancel(),
+                    _ => {}
+                }),
+            ];
+            let mut seek = NodeByIdSeek::new(OpId(0), &view, db.database_id(), conditions, 0);
+            let ended = seek.next(&mut Frame::new(1, 0), &ctx);
+            if by_deadline {
+                assert!(matches!(ended, Err(TraverseError::DeadlineExceeded)));
+            } else {
+                assert!(matches!(ended, Err(TraverseError::Cancelled)));
             }
         }
     }

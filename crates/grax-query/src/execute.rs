@@ -47,10 +47,10 @@ use grax_traverse::{
     ApplySeek, ApplyUnwind, BoundSet, Caps, CollectProfile, Create, CreateEdgeSpec, CreateNodeSpec,
     Delete, Distinct, Eager, ExecCtx, Expand, ExpandInto, Filter, Frame, GroupColumn, IndexSeek,
     IntoTarget, ItemFn, LabelRangeScan, LabelScan, Limit, ListItem, MaterializeResults, NoProfile,
-    NodesByIds, OpId, Operator, Parts, Predicate as KeepFn, ProfileSink, Project, ProjectFn,
-    Remove, RemoveItemSpec, ResultRow, ScopeMark, SeekCandidates, SeekOpenFn, SetItemSpec, SetProp,
-    SingleRow, Skip, Sort, SortColumn, StoredCount, Timed, TotalFn, TraverseError, UnwindExpr,
-    UnwindSource, VarLengthExpand, VarTarget, WriteClause,
+    NodeByIdSeek, NodesByIds, OpId, Operator, Parts, Predicate as KeepFn, ProfileSink, Project,
+    ProjectFn, Remove, RemoveItemSpec, ResultRow, ScopeMark, SeekCandidates, SeekOpenFn,
+    SetItemSpec, SetProp, SingleRow, Skip, Sort, SortColumn, StoredCount, Timed, TotalFn,
+    TraverseError, UnwindExpr, UnwindSource, VarLengthExpand, VarTarget, WriteClause,
 };
 
 use crate::ast::{case_parts, Expr, ExprKind};
@@ -64,6 +64,7 @@ use crate::eval::{
     Control, EvalCtx, InSets, ParameterSets, ValueLimits,
 };
 use crate::explain::render_plan_with_caps;
+use crate::idlookup::IdSource;
 use crate::label_bitmap::LabelBitmaps;
 use crate::logical::AggregateItem;
 use crate::node_grouping::checked_labels;
@@ -2363,7 +2364,7 @@ struct CompiledQuery<'t, P: ProfileSink + 't> {
 #[allow(clippy::too_many_arguments)]
 #[cfg(test)]
 fn compile_query_read_only<'t, 'p, P, R>(
-    physical: &PhysicalParsedStatement,
+    physical: &'t PhysicalParsedStatement,
     scopes: &'t [BTreeMap<String, Slot>],
     topology: &'t StoreProductTopology<R>,
     catalog: &'t dyn Catalog,
@@ -2430,7 +2431,7 @@ pub(crate) struct PartPipeline<'t> {
 /// Compiles one part's pipeline, on the thread that folds it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_part<'t>(
-    plan: &SplitPlan,
+    plan: &'t SplitPlan,
     ids: RangeInclusive<u64>,
     // What the part's scan of those ids gives.
     tally: &'t RangeTally,
@@ -2490,7 +2491,7 @@ pub(crate) fn compile_part<'t>(
 
 #[allow(clippy::too_many_arguments)]
 fn compile_query_product<'t, 'p, P, R, T, LR>(
-    physical: &PhysicalParsedStatement,
+    physical: &'t PhysicalParsedStatement,
     scopes: &'t [BTreeMap<String, Slot>],
     read: &'t R,
     topology: &'t T,
@@ -3496,7 +3497,7 @@ where
         }
     }
 
-    fn compile_plan(&mut self, plan: &PhysicalPlan) -> Result<BoxedOp<'t, P>, ExecError> {
+    fn compile_plan(&mut self, plan: &'t PhysicalPlan) -> Result<BoxedOp<'t, P>, ExecError> {
         match plan {
             PhysicalPlan::Scan(op) => self.compile_op(op),
             PhysicalPlan::Selection {
@@ -3668,7 +3669,7 @@ where
         Err(TraverseError::Dangling("seek compiled after a write").into())
     }
 
-    fn compile_op(&mut self, op: &PhysicalOp) -> Result<BoxedOp<'t, P>, ExecError> {
+    fn compile_op(&mut self, op: &'t PhysicalOp) -> Result<BoxedOp<'t, P>, ExecError> {
         // The arms use `op` for the operator they build.
         let here = op;
         match op {
@@ -3781,6 +3782,22 @@ where
                 let src: BoxedOp<'t, P> =
                     self.maybe_timed(id, Box::new(AllNodesScan::new(id, self.view, slot.0)));
                 let checks = self.node_checks(slot.0, &[], prop_filters, pushed_where);
+                Ok(self.wrap_checks(group, src, checks))
+            }
+            PhysicalOp::NodeByIdSeek {
+                slot,
+                ids,
+                residual_labels,
+                prop_filters,
+                pushed_where,
+                ..
+            } => {
+                let group = self.begin_node();
+                let id = self.fresh_id_for(group);
+                let conditions = ids.iter().map(|source| source.condition(self.params));
+                let seek = NodeByIdSeek::new(id, self.view, self.db, conditions.collect(), slot.0);
+                let src = self.maybe_timed(id, Box::new(seek));
+                let checks = self.node_checks(slot.0, residual_labels, prop_filters, pushed_where);
                 Ok(self.wrap_checks(group, src, checks))
             }
             PhysicalOp::LabelScan {
@@ -4230,6 +4247,10 @@ where
                 });
                 let checks = self.node_checks(slot.0, &[], prop_filters, pushed_where);
                 (slot.0, seek, checks)
+            }
+            // Only scans and index seeks are applied per row so far.
+            PhysicalOp::NodeByIdSeek { .. } => {
+                return Err(ExecError::Unsupported("a lookup by id inside ApplySeek"))
             }
             // `lower_seed_scan` (the only function that ever constructs an `ApplySeek::applied`
             // field) only ever returns one of the three variants above.
@@ -6239,6 +6260,7 @@ fn max_slot_op(op: &PhysicalOp, m: &mut usize) {
             max_slot_op(child, m);
         }
         PhysicalOp::AllNodesScan { slot, .. }
+        | PhysicalOp::NodeByIdSeek { slot, .. }
         | PhysicalOp::LabelScan { slot, .. }
         | PhysicalOp::IndexSeekScan { slot, .. } => bump(*slot, m),
         // `applied` is one of the three seed-scan shapes above -- recursing into it bumps its own
@@ -6476,6 +6498,17 @@ fn collect_params_op(op: &PhysicalOp, out: &mut Uses) {
             pushed_where,
             ..
         } => {
+            props(prop_filters, out);
+            wheres(pushed_where, out);
+        }
+        PhysicalOp::NodeByIdSeek {
+            ids,
+            prop_filters,
+            pushed_where,
+            ..
+        } => {
+            out.params
+                .extend(ids.iter().flat_map(IdSource::parameters).cloned());
             props(prop_filters, out);
             wheres(pushed_where, out);
         }

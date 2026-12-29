@@ -1639,7 +1639,10 @@ impl ListSource {
     }
 }
 
-fn known<'a>(source: &'a ValueSource, params: &'a HashMap<String, Value>) -> Option<&'a Value> {
+pub(crate) fn known<'a>(
+    source: &'a ValueSource,
+    params: &'a HashMap<String, Value>,
+) -> Option<&'a Value> {
     match source {
         ValueSource::Literal(value) => Some(value),
         ValueSource::Parameter(name) => params.get(name),
@@ -1668,7 +1671,7 @@ impl<'a> Items<'a> {
         }
     }
 
-    pub(crate) fn iter(self) -> impl Iterator<Item = &'a Value> {
+    pub(crate) fn iter(self) -> impl ExactSizeIterator<Item = &'a Value> {
         (0..self.len()).map(move |i| match self {
             Self::Whole(items) => &items[i],
             Self::Written { items, params } => {
@@ -1733,7 +1736,7 @@ pub(crate) enum Candidate<'e> {
 }
 
 impl Candidate<'_> {
-    fn into_value_source(self) -> ValueSource {
+    pub(crate) fn into_value_source(self) -> ValueSource {
         match self {
             Self::Literal(value) => ValueSource::Literal(value.clone()),
             Self::Parameter(name) => ValueSource::Parameter(name.to_string()),

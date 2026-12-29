@@ -45,6 +45,8 @@ pub(crate) fn stored_total(input: &PhysicalPlan, items: &[AggregateItem]) -> Opt
             Some(Total::Label(*label))
         }
         PhysicalOp::AllNodesScan { .. } if unfiltered_scan(op).is_some() => Some(Total::Nodes),
+        // It reads only the nodes it names, which no stored total counts.
+        PhysicalOp::NodeByIdSeek { .. } => None,
         PhysicalOp::Expand {
             child,
             from,
@@ -85,6 +87,7 @@ fn unfiltered_scan(op: &PhysicalOp) -> Option<usize> {
             pushed_where,
             ..
         } if prop_filters.is_empty() && pushed_where.is_empty() => Some(slot.0),
+        PhysicalOp::NodeByIdSeek { .. } => None,
         _ => None,
     }
 }

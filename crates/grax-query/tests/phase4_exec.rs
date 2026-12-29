@@ -837,6 +837,7 @@ fn op_has_build_set(op: &PhysicalOp) -> bool {
         | PhysicalOp::Unsupported { .. }
         | PhysicalOp::AllNodesScan { .. }
         | PhysicalOp::LabelScan { .. }
+        | PhysicalOp::NodeByIdSeek { .. }
         | PhysicalOp::IndexSeekScan { .. } => false,
     }
 }
@@ -1211,6 +1212,7 @@ fn find_var_length(stmt: &PhysicalParsedStatement) -> &PhysicalOp {
             | PhysicalOp::Unsupported { .. }
             | PhysicalOp::AllNodesScan { .. }
             | PhysicalOp::LabelScan { .. }
+            | PhysicalOp::NodeByIdSeek { .. }
             | PhysicalOp::IndexSeekScan { .. } => None,
         }
     }

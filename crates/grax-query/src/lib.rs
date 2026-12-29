@@ -17,6 +17,7 @@ mod dispatch;
 mod eval;
 mod execute;
 mod explain;
+mod idlookup;
 mod label_bitmap;
 mod lexer;
 mod logical;
@@ -88,6 +89,7 @@ pub use parallel::{QueryThreads, LEAST_SPLIT_THREADS};
 // `execute_*_logged*` functions in `execute.rs` without taking a direct `grax-traverse` dependency
 // of its own -- the same reuse-the-existing-engine discipline the rest of this crate follows.
 pub use grax_traverse::Caps;
+pub use idlookup::{walk_may_start_by_id, IdSource};
 pub use lexer::{lex, validate_identifier, IdentifierError, LexError, Token, TokenKind};
 pub use logical::{
     lower_statement, AggregateItem, LogicalParsedStatement, LogicalPlan, LogicalQuery,

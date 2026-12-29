@@ -215,6 +215,7 @@ fn applied_seek_kind(applied: &PhysicalOp) -> &'static str {
         PhysicalOp::IndexSeekScan { .. } => "IndexSeekScan",
         PhysicalOp::LabelScan { .. } => "LabelScan",
         PhysicalOp::AllNodesScan { .. } => "AllNodesScan",
+        PhysicalOp::NodeByIdSeek { .. } => "NodeByIdSeek",
         _ => unreachable!("ApplySeek's applied anchor is always a seed scan"),
     }
 }
@@ -263,6 +264,20 @@ fn applied_seek_args(applied: &PhysicalOp) -> Vec<PlanArg> {
             arg("applied_slot", slot),
             arg("applied_prop_filters", prop_filters),
             arg("applied_pushed_where", pushed_where),
+        ],
+        PhysicalOp::NodeByIdSeek {
+            slot,
+            ids,
+            residual_labels,
+            prop_filters,
+            pushed_where,
+            ..
+        } => vec![
+            arg("applied_slot", slot),
+            arg("applied_ids", ids),
+            arg("applied_residual_labels", residual_labels),
+            arg("applied_prop_filters", prop_filters),
+            canonical_pushed_where_arg("applied_pushed_where", pushed_where),
         ],
         _ => unreachable!("ApplySeek's applied anchor is always a seed scan"),
     }
@@ -344,6 +359,25 @@ fn render_op(op: &PhysicalOp, next_id: &mut usize, caps: Caps) -> PlanNode {
                 arg("slot", slot),
                 arg("prop_filters", prop_filters),
                 arg("pushed_where", pushed_where),
+            ],
+            children: vec![],
+        },
+        PhysicalOp::NodeByIdSeek {
+            slot,
+            ids,
+            residual_labels,
+            prop_filters,
+            pushed_where,
+            ..
+        } => PlanNode {
+            id,
+            name: "NodeByIdSeek".to_string(),
+            args: vec![
+                arg("slot", slot),
+                arg("ids", ids),
+                arg("residual_labels", residual_labels),
+                arg("prop_filters", prop_filters),
+                canonical_pushed_where_arg("pushed_where", pushed_where),
             ],
             children: vec![],
         },

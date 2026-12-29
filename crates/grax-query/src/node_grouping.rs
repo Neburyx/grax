@@ -104,6 +104,15 @@ fn op_checks(op: &PhysicalOp, slot: Slot, labels: &mut Vec<LabelId>) {
             labels.push(key.label);
             labels.extend(residual_labels);
         }
+        PhysicalOp::NodeByIdSeek {
+            residual_labels,
+            slot: at,
+            ..
+        } => {
+            if *at == slot {
+                labels.extend(residual_labels);
+            }
+        }
         PhysicalOp::Expand {
             child,
             to,
@@ -163,6 +172,7 @@ fn op_reaches(op: &PhysicalOp, slot: Slot) -> bool {
         | PhysicalOp::VarLengthExpand { child, .. }
         | PhysicalOp::ResidualFilter { child, .. }
         | PhysicalOp::ApplySeek { child, .. } => op_reaches(child, slot),
+        PhysicalOp::NodeByIdSeek { .. } => false,
         _ => false,
     }
 }

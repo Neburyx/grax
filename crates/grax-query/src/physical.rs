@@ -41,6 +41,7 @@ use crate::bind::{
     BoundLabel, BoundPropKey, BoundRelType, BoundRemoveClause, BoundSetClause, BoundValueAnchor,
     Slot,
 };
+use crate::idlookup::{id_source, IdSource};
 use crate::logical::{
     AggregateItem, LogicalParsedStatement, LogicalPlan, LogicalQuery, LogicalRelationship,
     LogicalStatement, PatternGraphPlan, PlanStep, SeedKind, SelectionState,
@@ -210,6 +211,16 @@ pub enum PhysicalOp {
     AllNodesScan {
         slot: Slot,
         prop_filters: Vec<(BoundPropKey, Expr)>,
+        pushed_where: Vec<Expr>,
+        span: Span,
+    },
+    /// The nodes whose ids every source in `ids` allows, looked up one by one.
+    NodeByIdSeek {
+        slot: Slot,
+        ids: Vec<IdSource>,
+        residual_labels: Vec<LabelId>,
+        prop_filters: Vec<(BoundPropKey, Expr)>,
+        /// The conditions on the node that `ids` does not already answer.
         pushed_where: Vec<Expr>,
         span: Span,
     },
@@ -841,6 +852,31 @@ fn lower_seed_scan(graph: &PatternGraphPlan, slot: Slot, index: &impl Index) -> 
     }
 }
 
+/// The start of a walk at a node named by id: the conditions that name the id become the lookup,
+/// and the others stay checks on the node.
+fn lower_id_seek(graph: &PatternGraphPlan, slot: Slot) -> PhysicalOp {
+    let (prop_filters, mut pushed_where, span) = collect_scan_filters(graph, slot);
+    let mut ids = Vec::new();
+    pushed_where.retain(|condition| {
+        let source = id_source(condition);
+        let kept = source.is_none();
+        ids.extend(source);
+        kept
+    });
+    debug_assert!(
+        !ids.is_empty(),
+        "a start by id without a condition on the id"
+    );
+    PhysicalOp::NodeByIdSeek {
+        slot,
+        ids,
+        residual_labels: slot_known_labels(graph, slot),
+        prop_filters,
+        pushed_where,
+        span,
+    }
+}
+
 /// `rel`'s driving slot, the other endpoint, and the direction to search from the driving slot —
 /// direction already inverted if the roles had to swap. `bound_slots` is *this replay's own*
 /// physically-bound set (updated as `lower_pattern` walks `order`, distinct from `optimize.rs`'s
@@ -1214,6 +1250,13 @@ fn lower_pattern_inner(
             }
             PlanStep::Seed {
                 slot,
+                kind: SeedKind::ById,
+            } => {
+                bound_slots.insert(*slot);
+                current = Some(lower_id_seek(graph, *slot));
+            }
+            PlanStep::Seed {
+                slot,
                 kind: SeedKind::ValueAnchored,
             } => {
                 bound_slots.insert(*slot);
@@ -1263,6 +1306,7 @@ fn op_contains_apply_unwind(op: &PhysicalOp) -> bool {
     match op {
         PhysicalOp::Unit { .. }
         | PhysicalOp::AllNodesScan { .. }
+        | PhysicalOp::NodeByIdSeek { .. }
         | PhysicalOp::LabelScan { .. }
         | PhysicalOp::IndexSeekScan { .. } => false,
         PhysicalOp::ApplyUnwind { .. } => true,

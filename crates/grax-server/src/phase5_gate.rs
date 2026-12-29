@@ -3712,6 +3712,11 @@ async fn grpc_disconnect_during_commit_preserves_definitive_outcome() {
         .recv_timeout(Duration::from_secs(10))
         .expect("the disconnected in-flight writer job completes");
     assert_eq!(svc.active_writes(), 0, "the writer returned to idle");
+    assert_eq!(
+        svc.query_registry_counts_for_test().0,
+        0,
+        "still registered"
+    );
 
     // The server recorded the DEFINITIVE outcome: committed, delivered=false — never `OutcomeUnknown`.
     let captured = session.events();

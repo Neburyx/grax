@@ -44,6 +44,7 @@ use tokio::time::{Instant, Sleep};
 use tokio_stream::wrappers::TcpListenerStream;
 use tokio_stream::{Stream, StreamExt as _};
 
+use crate::connection_clock::Clock;
 use crate::connections::{
     pause_after, Admitted, Connections, Gate, Slot, CLOSE_GRACE, CLOSE_PAUSE,
 };
@@ -365,10 +366,11 @@ fn limited(
     limit: Duration,
     stopping: Stop,
     stopping_limit: Duration,
-    (slot, admitted): (Slot, Admitted),
+    connections: Arc<Connections>,
+    admitted: (Slot, Admitted),
 ) -> WriteLimited {
     WriteLimited::new(stream, limit)
-        .admitted(slot, admitted)
+        .admitted(connections, admitted)
         .closing_on(stopping, stopping_limit)
         .counting_calls()
 }
@@ -401,7 +403,14 @@ impl WriteLimitedListener {
                         return None;
                     };
                     let waits = admitted.1.waits();
-                    let limited = limited(stream, limit, stopping, stopping_limit, admitted);
+                    let limited = limited(
+                        stream,
+                        limit,
+                        stopping,
+                        stopping_limit,
+                        connections,
+                        admitted,
+                    );
                     if waits {
                         // Lets the connection closed for it end before the next one is taken.
                         tokio::task::yield_now().await;
@@ -427,7 +436,14 @@ impl axum::serve::Listener for WriteLimitedListener {
             };
             let waits = admitted.1.waits();
             let stopping = stop(&self.listeners);
-            let limited = limited(stream, self.limit, stopping, self.stopping_limit, admitted);
+            let limited = limited(
+                stream,
+                self.limit,
+                stopping,
+                self.stopping_limit,
+                Arc::clone(&self.connections),
+                admitted,
+            );
             if waits {
                 // Lets the connection closed for it end before the next one is taken.
                 tokio::task::yield_now().await;
@@ -479,6 +495,8 @@ pub(crate) struct WriteLimited {
     end_due: bool,
     /// Set by a write, cleared by a read of a closing connection.
     wrote: bool,
+    /// The limits on the time without a request, for a connection that has a slot.
+    clock: Option<Clock>,
 }
 
 impl WriteLimited {
@@ -506,18 +524,20 @@ impl WriteLimited {
             closing: None,
             end_due: false,
             wrote: false,
+            clock: None,
         }
     }
 
     /// The connection holds `slot` for as long as anything of it lasts, and is used as `usable`
     /// says.
-    fn admitted(mut self, slot: Slot, usable: Admitted) -> Self {
+    fn admitted(mut self, connections: Arc<Connections>, (slot, usable): (Slot, Admitted)) -> Self {
         self.connection = ConnectionHandle(Arc::new(Connection {
             gate: usable.gate(),
             _slot: Some(slot),
             ..Connection::default()
         }));
         self.usable = usable;
+        self.clock = Some(Clock::new(connections));
         self
     }
 
@@ -570,7 +590,12 @@ impl WriteLimited {
         if self.usable.waits() && self.stopped_at.is_some() {
             return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
         }
-        self.usable.poll(cx)
+        std::task::ready!(self.usable.poll(cx))?;
+        if let Some(clock) = &mut self.clock {
+            let multiplexed = self.connection.0.multiplexed.load(Ordering::SeqCst);
+            clock.poll(cx, &self.connection.0.gate, multiplexed);
+        }
+        Poll::Ready(Ok(()))
     }
 
     /// Whether a closing connection is still in its pause, `None` if it is not closing, with a wake
@@ -684,6 +709,9 @@ impl WriteLimited {
             }
             if matches!(written, Ok(1..)) {
                 self.wrote = true;
+                if let Some(clock) = &mut self.clock {
+                    clock.wrote();
+                }
                 self.last_moved = Instant::now();
                 *lock(&self.connection.0.last_write) = Some(self.last_moved);
             }
@@ -722,6 +750,10 @@ impl AsyncRead for WriteLimited {
         let polled = Pin::new(&mut self.stream).poll_read(cx, buf);
         if buf.filled().len() > before {
             self.last_moved = Instant::now();
+            let this = &mut *self;
+            if let Some(clock) = &mut this.clock {
+                clock.read(&this.connection.0.gate);
+            }
         }
         polled
     }
@@ -872,7 +904,14 @@ mod tests {
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let stopped = Box::pin(async move { drop(stopped.await) });
         let limit = Duration::from_secs(30);
-        let mut server = limited(stream, limit, stopped, limit, admitted);
+        let mut server = limited(
+            stream,
+            limit,
+            stopped,
+            limit,
+            Arc::clone(&connections),
+            admitted,
+        );
         let mut byte = [0; 1];
         let mut read = async |server: &mut WriteLimited| {
             std::future::poll_fn(|cx| {

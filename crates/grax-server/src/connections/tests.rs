@@ -25,6 +25,10 @@ use tokio_stream::StreamExt as _;
 use tower::ServiceExt as _;
 
 use super::*;
+use crate::connection_clock::Limits;
+
+#[path = "early_release_tests.rs"]
+mod early_release;
 use crate::grpc::{GrpcAdapter, GrpcConfig};
 use crate::lifecycle::Lifecycle;
 use crate::listener::HttpConfig;
@@ -224,8 +228,23 @@ impl Drop for Client {
 }
 
 async fn send(addr: SocketAddr, path: &str, content_type: &str, body: Vec<u8>) -> Client {
+    send_with(addr, path, content_type, body, None).await
+}
+
+/// [`send`], by a client that takes `room` bytes of each answer before it gives more.
+async fn send_with(
+    addr: SocketAddr,
+    path: &str,
+    content_type: &str,
+    body: Vec<u8>,
+    room: Option<u32>,
+) -> Client {
     let socket = bounded(TcpStream::connect(addr)).await.expect("connect");
-    let handshake = h2::client::handshake::<_>(socket);
+    let mut builder = h2::client::Builder::new();
+    if let Some(room) = room {
+        builder.initial_window_size(room);
+    }
+    let handshake = builder.handshake::<_, Bytes>(socket);
     let (sender, connection) = bounded(handshake).await.expect("h2");
     let connection = tokio::spawn(async move {
         let _ = connection.await;
@@ -683,6 +702,77 @@ async fn an_early_answer_keeps_its_call_until_its_head_is_dropped() {
     bounded(tokio::task::spawn_blocking(move || service.shutdown()))
         .await
         .expect("shut down");
+}
+
+/// What a client reads until the server ends the connection.
+async fn read_to_the_end(socket: &mut TcpStream) -> String {
+    let mut read = Vec::new();
+    let _ = bounded(socket.read_to_end(&mut read)).await;
+    String::from_utf8_lossy(&read).into_owned()
+}
+
+/// One whole HTTP/1 answer that says how long its body is.
+async fn whole_answer(socket: &mut TcpStream) -> String {
+    let mut read = Vec::new();
+    loop {
+        let text = String::from_utf8_lossy(&read).into_owned();
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let mut lines = head.lines();
+            let length = lines.find_map(|line| line.strip_prefix("content-length: "));
+            if body.len() >= length.expect("a length").parse().expect("a number") {
+                return text;
+            }
+        }
+        let mut more = [0; 1024];
+        let count = bounded(socket.read(&mut more)).await.expect("read");
+        assert_ne!(count, 0, "closed in the middle of an answer: {text}");
+        read.extend_from_slice(&more[..count]);
+    }
+}
+
+/// Each limit, on a listener, with the others too long to be the one that closes.
+#[tokio::test]
+async fn a_listener_closes_a_connection_at_each_of_its_limits() {
+    let short = Duration::from_millis(200);
+    let long = Duration::from_secs(3600);
+    let health = "GET /health HTTP/1.1\r\nhost: localhost\r\n\r\n";
+    let cases = [
+        (short, long, long, ""),
+        (long, short, long, health),
+        (long, long, short, "GET /health HTTP/1.1\r\n"),
+    ];
+    for (first_request, idle, head, then) in cases {
+        let db = TemporaryDatabase::create("limits");
+        let (service, held) = holding_service(&db);
+        held.0.open();
+        let limits = Limits {
+            first_request,
+            idle,
+            head,
+        };
+        let connections = Connections::with_limits(4, limits);
+        let (http, grpc) = both(&service, &connections).await;
+        let mut socket = connect(&http).await;
+        let head_alone = head == short;
+        if head_alone {
+            socket.write_all(health.as_bytes()).await.expect("sent");
+            let first = whole_answer(&mut socket).await;
+            assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+        }
+        socket.write_all(then.as_bytes()).await.expect("sent");
+        let read = read_to_the_end(&mut socket).await;
+        assert_eq!(read.starts_with("HTTP/1.1 200"), idle == short, "{read}");
+        if first_request == short {
+            read_to_the_end(&mut connect(&grpc).await).await;
+        }
+        if idle == short {
+            let mut client = send_run(&grpc).await;
+            // Closed only after a request here. The answer may be lost to a slow reader.
+            bounded(&mut client.connection).await.expect("closed");
+        }
+        until("every slot is given back", || connections.open() == 0).await;
+        stop(service, (http, grpc)).await;
+    }
 }
 
 #[tokio::test]

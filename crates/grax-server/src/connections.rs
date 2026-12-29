@@ -16,12 +16,15 @@
 //!
 //! A closing connection is given nothing to read for [`CLOSE_PAUSE`], and after that the end of its
 //! input once its driver has had a turn in which it wrote nothing. What it writes still goes out,
-//! until its socket is failed at [`CLOSE_GRACE`], to the moment where the connection is polled; a stopping listener cuts both times to its own
-//! limit. So an answer whose request was over before the close is written whole, unless the client
-//! does not take it in that time or had sent more that was never read. A request that the server
-//! had read and refused is told so where its task runs within the pause: by the status, and the text
-//! beside it only as far as the client has given room. Anything else sees a plain disconnect, and
-//! may or may not be told.
+//! until its socket is failed at [`CLOSE_GRACE`], to the moment where the connection is polled; a
+//! stopping listener cuts both times to its own limit. So an answer whose request was over before
+//! the close is written whole, unless the client does not take it in that time or had sent more
+//! that was never read. A request that the server had read and refused is told so where its task
+//! runs within the pause: by the status, and the text beside it only as far as the client has given
+//! room. Anything else sees a plain disconnect, and may or may not be told.
+//!
+//! A connection with no request in progress is also closed once it has had none for too long: see
+//! [`crate::connection_clock`].
 //!
 //! The listeners accept before they look here, so each may have one socket besides the count while
 //! it is being looked at.
@@ -42,6 +45,8 @@ use std::time::Duration;
 
 use tokio::sync::oneshot;
 use tokio::time::{Instant, Sleep};
+
+use crate::connection_clock::{Limit, Limits};
 
 /// The most client connections a server keeps, unless the limit on open files allows fewer.
 pub(crate) const DEFAULT_MAX_CONNECTIONS: usize = 1024;
@@ -97,6 +102,8 @@ struct Times {
     /// When it was accepted, became usable or last ended a request.
     idle_since: Option<Instant>,
     closed_at: Option<Instant>,
+    /// Set once a request has ended.
+    requested: bool,
 }
 
 #[cfg(test)]
@@ -122,8 +129,13 @@ impl Gate {
     pub(crate) fn leave(&self) {
         let mut times = lock(&self.times);
         times.idle_since = Some(Instant::now());
-        self.state.fetch_sub(1, Ordering::SeqCst);
+        times.requested = true;
+        let last = self.state.fetch_sub(1, Ordering::SeqCst) == 1;
         drop(times);
+        if last {
+            // The driver sets its clock for the time without a request.
+            self.wake();
+        }
         #[cfg(test)]
         self.close_at(CLOSE_AFTER_THE_CALL);
     }
@@ -146,9 +158,24 @@ impl Gate {
         lock(&self.times).idle_since
     }
 
+    /// With no request in progress and not closing: since when, and whether there has been a
+    /// request at all.
+    pub(crate) fn without_a_call(&self) -> Option<(Instant, bool)> {
+        // A busy connection pays no lock for this at each poll.
+        if self.state.load(Ordering::SeqCst) != 0 {
+            return None;
+        }
+        let times = lock(&self.times);
+        let none = self.state.load(Ordering::SeqCst) == 0;
+        times
+            .idle_since
+            .filter(|_| none)
+            .map(|since| (since, times.requested))
+    }
+
     /// Start closing, if there is no request in progress and it is not closing yet; with `since`,
     /// only if it has been without one since then. The caller wakes the driver.
-    fn close(&self, since: Option<Instant>) -> bool {
+    pub(crate) fn close(&self, since: Option<Instant>) -> bool {
         let mut times = lock(&self.times);
         if since.is_some() && times.idle_since != since {
             return false;
@@ -247,6 +274,10 @@ pub(crate) struct Connections {
     table: Mutex<Table>,
     refused: Mutex<Lines>,
     closed: Mutex<Lines>,
+    /// How long a connection may go without a request.
+    pub(crate) limits: Limits,
+    silent: Mutex<Lines>,
+    slow_head: Mutex<Lines>,
 }
 
 /// The most connections to keep, and newcomers to have waiting, where `configured` are asked for
@@ -276,7 +307,26 @@ impl Connections {
             table: Mutex::default(),
             refused: Mutex::default(),
             closed: Mutex::default(),
+            limits: Limits::default(),
+            silent: Mutex::default(),
+            slow_head: Mutex::default(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_limits(most: usize, limits: Limits) -> Arc<Self> {
+        let mut connections = Self::new(most);
+        Arc::get_mut(&mut connections).expect("not shared").limits = limits;
+        connections
+    }
+
+    /// Note that a connection was closed for passing `limit`. An idle one is not worth a line.
+    pub(crate) fn timed_out(&self, limit: Limit) {
+        match limit {
+            Limit::FirstRequest => self.note(&self.silent, "a connection sent no request in time"),
+            Limit::Head => self.note(&self.slow_head, "a request head did not arrive in time"),
+            Limit::Idle => {}
+        }
     }
 
     /// Keep at most `configured` connections, or what the limit on open files allows.
@@ -361,6 +411,12 @@ impl Connections {
         if let Some(count) = due {
             tracing::warn!(count, most = self.most, "{message}");
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn calls(&self) -> usize {
+        let table = lock(&self.table);
+        table.entries.values().map(|entry| entry.gate.calls()).sum()
     }
 
     /// The slots that are taken.

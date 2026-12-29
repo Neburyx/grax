@@ -1,5 +1,7 @@
 //! A request body that does not arrive in time ends its own request, on either port.
 
+#![cfg(test)]
+
 use axum::http::{Request, Response};
 use h2::client::SendRequest;
 use h2::RecvStream;

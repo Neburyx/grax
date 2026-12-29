@@ -3,6 +3,8 @@
 //! off. Every route with a body (`/query`, `/query/cancel`, `/indexes`, `/admin/*`) collects it with
 //! `collect_request_body`, so `/query` stands for all of them.
 
+#![cfg(test)]
+
 use std::sync::atomic::AtomicUsize;
 
 use grax_wire::WireCell;

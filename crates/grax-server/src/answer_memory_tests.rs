@@ -1,5 +1,7 @@
 //! The memory a write's encoded answer holds, and what is answered where there is no room for it.
 
+#![cfg(test)]
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;

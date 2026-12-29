@@ -13,6 +13,8 @@
 //! bring a genuine wall-clock [`Deadline`] to expiry (a deadline cannot be forced to expire at an exact
 //! pipeline position without either a spin or a sleep; the spin is bounded by the chosen deadline).
 
+#![cfg(test)]
+
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;

@@ -1,5 +1,7 @@
 //! What the server of the HTTP port does with a connection and with a request head.
 
+#![cfg(test)]
+
 use axum::http::Request as Head;
 use axum::Router;
 use tokio::sync::{mpsc, Notify};

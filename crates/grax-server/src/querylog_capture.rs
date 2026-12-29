@@ -28,6 +28,8 @@
 //! session itself. As of 22a-s17, session-local capture is the ONLY consumption API — the earlier
 //! staged-migration legacy shared buffer has been fully removed.
 
+#![cfg(test)]
+
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};

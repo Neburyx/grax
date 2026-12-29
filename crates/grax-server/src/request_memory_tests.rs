@@ -1,6 +1,8 @@
 //! The memory a request holds while it is received and decoded, and what is answered where there
 //! is no room for it.
 
+#![cfg(test)]
+
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;

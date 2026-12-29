@@ -543,9 +543,10 @@ fn index_v(served: &Served) {
 /// error terminal, the same for an index seek as for a label scan.
 #[tokio::test(flavor = "current_thread")]
 async fn a_stream_refused_at_its_first_cursor_is_a_header_and_an_error_over_both_transports() {
+    const SLOTS: usize = 256;
     let config = ServerConfig {
         min_per_query_budget: 1,
-        batch_channel_capacity: 64,
+        batch_channel_capacity: SLOTS,
         ..ServerConfig::default()
     };
     let served = Served::start("limit-cursor", WriteLimits::default(), config, 3, None);
@@ -557,10 +558,11 @@ async fn a_stream_refused_at_its_first_cursor_is_a_header_and_an_error_over_both
     let shown = format!("{:?}", outcome.decode_one::<proto::RowBatch>());
     assert!(shown.contains("IndexSeekScan"), "{shown}");
 
-    // Room to receive a request. The queue's slots, charged once it is decoded, then leave too
-    // little for any cursor.
+    // Room to receive a request, which over gRPC takes tonic's buffer of 16 KiB beside the bound on
+    // decoding it: the queue's slots make that much. Charged once the request is decoded, they then
+    // leave too little for any cursor.
     let governor = database.governor();
-    let taken = governor.cap() - governor.in_use() - (64 * read_queue_slot_bytes() + 3 * 1024);
+    let taken = governor.cap() - governor.in_use() - (SLOTS * read_queue_slot_bytes() + 3 * 1024);
     let held = governor.try_reserve(MemoryOwner::Query, taken).unwrap();
 
     for statement in [scan, seek] {

@@ -488,7 +488,7 @@ like HTTP — these functions start no runtime for either transport. `GrpcConfig
 |---|---|---|---|
 | `bind_addr` | `SocketAddr` | `127.0.0.1:0` (loopback, OS-assigned port) | The address to bind. |
 | `allow_insecure_remote` | `bool` | `false` | Explicit acknowledgement required to bind a non-loopback address. |
-| `max_request_bytes` | `usize` | `4 MiB` | Whole-request byte cap. The message is charged to the memory ceiling as it arrives, and tonic's buffer and an upper bound on what decoding it takes before tonic reads it; a request with no room is refused with `ResourceLimit`. Messages after the first are dropped. A cancel message of up to 4 KiB is taken without a charge. |
+| `max_request_bytes` | `usize` | `4 MiB` | Whole-request byte cap. The message is charged to the memory ceiling as it arrives, and tonic's buffer and an upper bound on what decoding it takes before tonic reads it; a request with no room is refused with `ResourceLimit`. Messages after the first are dropped, whatever they hold. A cancel message of up to 4 KiB is taken without a charge. |
 | `max_response_message_bytes` | `usize` | `10 MiB` | Per-response-message byte cap. For a **read**'s streamed row batches, the effective cap is the smaller of this and `ExecutionService::max_batch_bytes()`; a completed write/DDL's one terminal message uses `max_response_message_bytes` alone. |
 
 Exactly like HTTP, `bind_grpc_listener` **validates before it binds**: a non-loopback address

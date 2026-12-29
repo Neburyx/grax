@@ -820,6 +820,8 @@ dependencies = [
  "h2",
  "http-body",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "prost",
  "prost-types",
  "rustix",

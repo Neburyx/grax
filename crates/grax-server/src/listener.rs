@@ -1,5 +1,5 @@
 //! The real loopback-default HTTP listener (Phase 5 Slice 14f) — the FIRST time `grax-server` binds a
-//! socket and runs `axum::serve`.
+//! socket and serves it.
 //!
 //! **Safe by default, explicit to loosen (Slice 14 scope; Principle 7 "validate before bind").** The
 //! shipped [`HttpConfig::default`] binds `127.0.0.1:0` — loopback, OS-assigned port. Binding a
@@ -11,7 +11,7 @@
 //! there is no authentication or TLS yet (deferred past Slice 14), so an exposed listener is
 //! unauthenticated.
 //!
-//! **The scoped tokio exception lives here.** Binding a real socket / running `axum::serve` is what
+//! **The scoped tokio exception lives here.** Binding a real socket and serving it is what
 //! forces `tokio`'s `net`+`time` features and axum's `"tokio"`+`"http1"` (→ `hyper`/`hyper-util`/
 //! `mio`/`socket2`); `rt-multi-thread` remains forbidden (CLAUDE.md, Design Decision D1).
 //!
@@ -23,9 +23,8 @@
 //! **Graceful signal/join split (Phase 5 Slice 20.2-S3j).** [`serve_http`] and the crate-private
 //! [`spawn_http_listener`] both subscribe to the service-owned
 //! [`crate::listener_control::StopListeners`] stop control BEFORE the router consumes the
-//! `Arc<ExecutionService>`, then drive one shared graceful `axum::serve` composition: closing new
-//! network acceptance and draining already-accepted work is Axum's `with_graceful_shutdown`, never a
-//! hand-rolled accept loop or socket close. [`HttpListenerJoin`] owns only the spawned task's own
+//! `Arc<ExecutionService>`, then drive one shared graceful composition: closing new
+//! network acceptance and draining already-accepted work is [`crate::http_server::serve`]'s. [`HttpListenerJoin`] owns only the spawned task's own
 //! terminal result — it is never awaited by `signal_stop()`, a shutdown action, or the coordinator, and
 //! this module contains no lifecycle state of its own.
 //!
@@ -45,7 +44,8 @@ use tokio::net::TcpListener;
 
 use crate::grpc::{spawn_grpc_listener, GrpcConfig, GrpcListenerError};
 use crate::http::{router_with_request_limit, DEFAULT_MAX_REQUEST_BYTES};
-use crate::write_limit::{ConnectionHandle, WriteLimitedListener};
+use crate::http_server;
+use crate::write_limit::WriteLimitedListener;
 use crate::ExecutionService;
 
 /// The dedicated HTTP-listener configuration (Design Decision D7) — separate from the transport-neutral
@@ -374,7 +374,7 @@ fn router_of(service: Arc<ExecutionService>, cfg: &HttpConfig) -> axum::Router {
     )
 }
 
-/// The one graceful `axum::serve` composition shared by [`serve_http`] and [`spawn_http_listener`]
+/// The one graceful serve composition shared by [`serve_http`] and [`spawn_http_listener`]
 /// (Phase 5 Slice 20.2-S3j, eager-subscribe fix). This is deliberately a PLAIN (non-`async`) function
 /// that RETURNS the composed future rather than awaiting it: the subscribe to `service`'s S3i
 /// [`crate::listener_control::StopListeners`] stop control, and the `router_with_request_limit` build
@@ -384,7 +384,7 @@ fn router_of(service: Arc<ExecutionService>, cfg: &HttpConfig) -> axum::Router {
 /// (the previous shape) would defer the subscribe until first poll, which on a current-thread runtime
 /// may not happen until after `spawn_http_listener` has already returned — too late for an immediate
 /// `signal_stop()` call to find a receiver. Subscribing before the `Arc` moves into router state is
-/// still required too (a receiver created after would miss an in-flight stop request). Axum's own
+/// still required too (a receiver created after would miss an in-flight stop request). The server's
 /// graceful shutdown then owns the accept-close-then-drain sequence: new network acceptance stops,
 /// already-accepted connection work is allowed to finish, and only then does the returned future
 /// resolve. This function contains no lifecycle state — it never imports, reads, or mutates
@@ -405,16 +405,19 @@ fn build_http_graceful(
         connections: service.connections(),
     };
     let router = router_of(service, cfg);
-    let served = axum::serve(
+    let served = http_server::serve(
         listener,
-        router.into_make_service_with_connect_info::<ConnectionHandle>(),
-    )
-    .with_graceful_shutdown(async move { receiver.wait_for_stop().await }); // async move OWNS receiver (Send+'static)
-    async move { served.await.map_err(ListenerError::Io) }
+        router,
+        async move { receiver.wait_for_stop().await }, // async move OWNS receiver (Send+'static)
+    );
+    async move {
+        served.await;
+        Ok(())
+    }
 }
 
 /// Test-build form of [`build_http_graceful`]: forwards to [`build_http_graceful_observed`] with no
-/// observer, so the single `axum::serve(...).with_graceful_shutdown(...)` composition is written
+/// observer, so the single `http_server::serve` composition is written
 /// exactly once even in a test build, and [`serve_http`]/[`spawn_http_listener`] call this same
 /// function name unconditionally in every build. Still a plain (non-`async`) function returning the
 /// composed future — the eager-subscribe property is preserved in test builds too.
@@ -429,9 +432,9 @@ fn build_http_graceful(
 
 /// Test-only widening of the shared graceful-run composition (Slice 20.2-S3j): after the
 /// S3i `wait_for_stop()` future resolves, optionally notifies `stop_observed` before letting the
-/// shutdown future return to `with_graceful_shutdown`. This causally proves the focused test's
+/// shutdown future return to the server. This causally proves the focused test's
 /// stop-observed ordering without a sleep/timing oracle; it does NOT prove the listening socket has
-/// already been dropped (Axum's accept loop runs the signal future in a separate task and only drops
+/// already been dropped (the server runs the signal future in a separate task and only drops
 /// the listener when it next re-polls and takes its closed-signal branch, a transition this observer
 /// cannot see). The observer carries no production field/state and does not replace or delay the S3i
 /// future. Never called by production code — [`build_http_graceful`] always passes `None` here. Like
@@ -455,22 +458,21 @@ fn build_http_graceful_observed(
         connections: service.connections(),
     };
     let router = router_of(service, cfg);
-    let served = axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<ConnectionHandle>(),
-    )
-    .with_graceful_shutdown(async move {
+    let served = http_server::serve(listener, router, async move {
         // async move OWNS receiver (Send+'static)
         receiver.wait_for_stop().await;
         if let Some(tx) = stop_observed {
             let _ = tx.send(());
         }
     });
-    async move { served.await.map_err(ListenerError::Io) }
+    async move {
+        served.await;
+        Ok(())
+    }
 }
 
 /// Bind (via [`bind_listener`]) and serve the `POST /query` + `GET /health` [`crate::router`] over
-/// `service` with `axum::serve`, GRACEFULLY (Phase 5 Slice 20.2-S3j): this returns on a listener I/O
+/// `service`, GRACEFULLY (Phase 5 Slice 20.2-S3j): this returns on a listener I/O
 /// error, OR after the service's [`crate::listener_control::StopListeners`] stop request has closed
 /// new network acceptance and all already-accepted connection work has gracefully finished. A service
 /// that is never signaled keeps this backward-compatible with the prior behavior — it serves until I/O

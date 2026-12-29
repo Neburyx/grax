@@ -28,13 +28,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use axum::extract::connect_info::{ConnectInfo, Connected};
+use axum::extract::connect_info::ConnectInfo;
 use axum::extract::Request;
 use axum::http::header::{HeaderValue, CONNECTION};
 use axum::http::Version;
 use axum::middleware::Next;
 use axum::response::Response;
-use axum::serve::IncomingStream;
 use bytes::Bytes;
 use grax_core::ErrorCode;
 use http_body::{Frame, SizeHint};
@@ -474,12 +473,6 @@ impl axum::serve::Listener for WriteLimitedListener {
 
     fn local_addr(&self) -> io::Result<Self::Addr> {
         self.listener.local_addr()
-    }
-}
-
-impl Connected<IncomingStream<'_, WriteLimitedListener>> for ConnectionHandle {
-    fn connect_info(stream: IncomingStream<'_, WriteLimitedListener>) -> Self {
-        stream.io().connection.clone()
     }
 }
 

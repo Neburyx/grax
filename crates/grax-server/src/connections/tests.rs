@@ -31,6 +31,8 @@ use crate::connection_clock::Limits;
 mod body_time;
 #[path = "early_release_tests.rs"]
 mod early_release;
+#[path = "server_tests.rs"]
+mod server;
 use crate::grpc::{GrpcAdapter, GrpcConfig};
 use crate::lifecycle::Lifecycle;
 use crate::listener::HttpConfig;
@@ -318,6 +320,15 @@ impl Drop for Ended {
 
 /// The listener as the server serves it, over `routes`.
 async fn serve_routes(connections: &Arc<Connections>, routes: axum::Router) -> SocketAddr {
+    serve_until(connections, routes, pending()).await.0
+}
+
+/// As [`serve_routes`], until `stop` resolves; the task ends once every connection has.
+async fn serve_until(
+    connections: &Arc<Connections>,
+    routes: axum::Router,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind(loopback()).await.expect("bind");
     let addr = listener.local_addr().expect("address");
     let control = crate::listener_control::StopListeners::new();
@@ -329,12 +340,11 @@ async fn serve_routes(connections: &Arc<Connections>, routes: axum::Router) -> S
         connections: Arc::clone(connections),
     };
     let routes = routes.layer(axum::middleware::from_fn(count_call));
-    tokio::spawn(async move {
-        let service = routes.into_make_service_with_connect_info::<ConnectionHandle>();
+    let served = tokio::spawn(async move {
         let _control = control;
-        axum::serve(listener, service).await
+        crate::http_server::serve(listener, routes, stop).await
     });
-    addr
+    (addr, served)
 }
 
 /// What has a request outlives the connection here: the slot waits for it, and no longer.

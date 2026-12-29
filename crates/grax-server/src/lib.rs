@@ -20,6 +20,7 @@ mod host;
 mod host_log;
 mod hosted;
 mod http;
+mod http_server;
 mod lifecycle;
 mod listener;
 mod listener_control;

@@ -70,6 +70,7 @@ use grax_wire::{
 use crate::capabilities::MAX_HEALTH_RESPONSE_ENCODED_BYTES;
 use crate::config::{canonical_timeout_millis, NormalizedQueryDeadline};
 use crate::http::{PARTIAL_PLAN_HEADER, PARTIAL_PLAN_OMITTED};
+use crate::http_server;
 use crate::lifecycle::ShutdownResult;
 use crate::query_registry::{QueryHandle, QueryRegistration, QueryTerminalOutcome};
 use crate::read_executor::ServerReadBatch;
@@ -2061,6 +2062,17 @@ where
             let request_id = unanswered.request_id.clone();
             let (rpc, start) = (unanswered.rpc, unanswered.start);
             let (mut parts, body) = req.into_parts();
+            // The size of a head is bounded by HTTP/2 itself. A refused one is not a call.
+            if http_server::head_is_too_large(0, &parts.headers) {
+                let code = Code::ResourceExhausted;
+                emit_access_event(&request_id, rpc, "none", code, None, start);
+                unanswered.disarm();
+                let mut refused = Status::resource_exhausted("too many header fields");
+                if let Ok(id) = MetadataValue::try_from(request_id.as_str()) {
+                    refused.metadata_mut().insert(REQUEST_ID_METADATA_KEY, id);
+                }
+                return Ok(refused.into_http());
+            }
             let call = match parts.extensions.get::<ConnectionHandle>() {
                 Some(connection) => {
                     connection.multiplexed();

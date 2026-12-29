@@ -5668,27 +5668,16 @@ mod phase5_tests {
                     );
                     assert!(!outcome.clean());
 
-                    hold.open();
-                    // Shutdown cancelled both reads. HTTP had sent nothing, so it says so in its
-                    // status; gRPC says so in the last record of its stream.
+                    // The connections are cut: neither call is answered, though both reads are held.
                     let response = held.http_client.await.expect("HTTP client");
-                    let response = String::from_utf8_lossy(&response);
-                    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
-                    let batches = held.grpc_client.await.expect("gRPC client");
-                    let last = batches.last().and_then(|batch| batch.body.as_ref());
-                    let Some(proto::row_batch::Body::Terminal(terminal)) = last else {
-                        panic!("expected a Terminal record, got {last:?}");
-                    };
-                    assert!(
-                        matches!(
-                            terminal.body,
-                            Some(
-                                proto::terminal_envelope::Body::Error(_)
-                                    | proto::terminal_envelope::Body::Reason(_)
-                            )
-                        ),
-                        "{terminal:?}"
-                    );
+                    assert_eq!(String::from_utf8_lossy(&response), "");
+                    assert!(held.grpc_client.await.is_err(), "the call went on");
+                    hold.open();
+                    let give_up = std::time::Instant::now() + Duration::from_secs(30);
+                    while service.active_reads() > 0 {
+                        assert!(std::time::Instant::now() < give_up, "a read went on");
+                        tokio::task::yield_now().await;
+                    }
                     listeners_end(&service).await;
                 });
         });

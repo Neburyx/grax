@@ -14,8 +14,10 @@
 //! on; a head or a body that is on its way before then does not count. An HTTP/1 client that sends a
 //! further request early and then leaves is not noticed, so its slot is held until the handler ends.
 //!
-//! A closing connection is given nothing to read for [`CLOSE_PAUSE`], and after that the end of its
-//! input once its driver has had a turn in which it wrote nothing. What it writes still goes out,
+//! A closing connection of the HTTP port is shut down by its server: HTTP/2 says which requests it
+//! still takes. One of the gRPC port is given nothing to read for [`CLOSE_PAUSE`], and after that
+//! the end of its input once its driver has had a turn in which it wrote nothing. What either writes
+//! still goes out,
 //! until its socket is failed at [`CLOSE_GRACE`], to the moment where the connection is polled; a
 //! stopping listener cuts both times to its own limit. So an answer whose request was over before
 //! the close is written whole, unless the client does not take it in that time or had sent more

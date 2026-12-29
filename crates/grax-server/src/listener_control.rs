@@ -50,6 +50,8 @@ struct StopListenersInner {
     /// its race-free/best-effort split.
     ever_subscribed: AtomicBool,
     sender: watch::Sender<bool>,
+    /// Set when the listeners' connections are to be closed as they are.
+    cut: watch::Sender<bool>,
 }
 
 /// One serve loop's independently owned receiving end of the stop-request broadcast. A receiver
@@ -104,7 +106,25 @@ impl StopListeners {
                 stop_requested: AtomicBool::new(false),
                 ever_subscribed: AtomicBool::new(false),
                 sender,
+                cut: watch::Sender::new(false),
             }),
+        }
+    }
+
+    /// Close every connection of the listeners as it is, whatever it is working on: for a shutdown
+    /// that has waited for them as long as it will.
+    pub(crate) fn cut(&self) {
+        self.inner.cut.send_replace(true);
+    }
+
+    /// Resolves once [`Self::cut`] has been called.
+    pub(crate) fn cut_off(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut receiver = self.inner.cut.subscribe();
+        async move {
+            // A control that has gone cuts nothing.
+            if receiver.wait_for(|cut| *cut).await.is_err() {
+                std::future::pending::<()>().await;
+            }
         }
     }
 

@@ -192,7 +192,8 @@ pub enum ListenerOutcome {
     Panicked,
     /// The serving task was cancelled before it finished, as when its runtime goes away.
     Cancelled,
-    /// It had not finished by the deadline. It is no longer watched, but was not stopped.
+    /// It had not finished by the deadline. It is no longer watched, and the wait itself stopped
+    /// nothing; [`crate::shutdown_hosted`] then closes its connections.
     TimedOut,
 }
 

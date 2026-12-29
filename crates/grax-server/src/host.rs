@@ -411,7 +411,7 @@ impl HostRun {
 /// release. A run that started no service gets no `event=exit`. An address that cannot be bound
 /// ends the run as a listener bind failure, and nothing stays bound. The shutdown waits for the
 /// requests of the listeners at most `shutdown.transport_join_ms`, and one still being served then
-/// ends the run as a failed shutdown step.
+/// is cut off with its connection and ends the run as a failed shutdown step.
 ///
 /// Once the database is open the process log is installed over the configured stream. The host then
 /// writes a line with the engine's identity and an id of the run, `event=identity`, to that stream

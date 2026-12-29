@@ -998,8 +998,8 @@ What a run that could not finish leaves:
   again later.
 - **A log that did not close in time:** `log_outcomes()` says so, and its closing goes on in the
   background.
-- **A listener still serving at the deadline:** it is reported as `TimedOut` and left to finish what
-  it accepted, keeping its handle on the service.
+- **A listener still serving at the deadline:** it is reported as `TimedOut`, and its connections
+  are closed, leaving what they were working on unanswered. The listener is not waited for again.
 
 The report's `release_status()` says whether the database closed. Whatever the service did not
 release it holds until it is dropped, unless `close_after_settlement()` closes it. If the shutdown

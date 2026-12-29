@@ -2,8 +2,9 @@
 //! HTTP/2, until it ends or the listener is told to stop.
 
 use std::convert::Infallible;
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::pin::pin;
+use std::task::Poll;
 
 use axum::body::Body;
 use axum::extract::connect_info::ConnectInfo;
@@ -35,7 +36,8 @@ pub(crate) fn head_is_too_large(line: usize, headers: &HeaderMap) -> bool {
 }
 
 /// Serve `router` on `listener` until `stop` resolves, and then until every connection has ended:
-/// nothing more is accepted, and each connection closes once what it is working on is answered.
+/// nothing more is accepted, and each connection closes once what it is working on is answered, or
+/// is dropped when the listener's connections are cut.
 pub(crate) async fn serve(
     mut listener: WriteLimitedListener,
     router: Router,
@@ -53,12 +55,15 @@ pub(crate) async fn serve(
             accepted = axum::serve::Listener::accept(&mut listener) => accepted,
             _ = stopping.wait_for(|stop| *stop) => break,
         };
-        tokio::spawn(connection(
-            io,
-            router.clone(),
-            stopping.clone(),
-            open.clone(),
-        ));
+        let cut = listener.listeners.cut_off();
+        let served = connection(io, router.clone(), stopping.clone(), open.clone());
+        tokio::spawn(async move {
+            // Dropped with the connection is what it is working on.
+            tokio::select! {
+                () = served => {}
+                () = cut => {}
+            }
+        });
     }
     drop((listener, open));
     ended.closed().await;
@@ -71,24 +76,33 @@ async fn connection(
     _open: watch::Receiver<()>,
 ) {
     let handle = io.connect_info();
+    let closing = handle.clone();
+    let io = TokioIo::new(io.closed_by_its_driver());
     let routes = TowerToHyperService::new(router);
     let service = service_fn(move |request| answer(&routes, &handle, request));
     let builder = Builder::new(TokioExecutor::new());
-    let mut served = pin!(builder.serve_connection_with_upgrades(TokioIo::new(io), service));
+    let mut served = pin!(builder.serve_connection_with_upgrades(io, service));
     let mut stop = pin!(async move {
         let _ = stopping.wait_for(|stop| *stop).await;
     });
     let mut asked = false;
-    loop {
-        tokio::select! {
-            // How it ended is the client's matter.
-            _ = &mut served => break,
-            () = &mut stop, if !asked => {
-                asked = true;
-                served.as_mut().graceful_shutdown();
-            }
+    poll_fn(|cx| loop {
+        // Closed to make room, or for a limit of its own, or the listener is stopping: HTTP/2 is
+        // told which of its requests are still taken.
+        if !asked && (closing.closing() || stop.as_mut().poll(cx).is_ready()) {
+            asked = true;
+            served.as_mut().graceful_shutdown();
         }
-    }
+        // How it ended is the client's matter.
+        if served.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(());
+        }
+        // A limit may have closed it during that poll, with nothing to wake it again.
+        if asked || !closing.closing() {
+            return Poll::Pending;
+        }
+    })
+    .await;
 }
 
 fn answer(

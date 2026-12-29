@@ -198,3 +198,100 @@ async fn a_grpc_call_with_too_large_a_head_is_refused() {
     assert_eq!(long.0, 431);
     stop(service, (http, grpc)).await;
 }
+
+#[tokio::test]
+async fn a_cut_closes_a_connection_with_a_call_in_progress_on_either_port() {
+    let db = TemporaryDatabase::create("cut");
+    let (service, held) = holding_service(&db);
+    let connections = Connections::new(8);
+    let (http, grpc) = both(&service, &connections).await;
+
+    // A handle of its own: the other query over this port has `query`'s.
+    let handle = |byte| WireQueryHandle::from_bytes([byte; 16]).as_str().to_owned();
+    let body = query().replace(&handle(1), &handle(2));
+    let head = "POST /query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json";
+    let request = format!("{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+    // With a further request behind it, the server does not read on: the socket alone says nothing.
+    let further = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let mut over_http1 = open(http.bound_addr(), &format!("{request}{further}")).await;
+    let mut over_http2 = send_query(&http).await;
+    let mut over_grpc = send_run(&grpc).await;
+    held.arrivals(3).await;
+
+    service.listener_control().signal_stop().expect("stops");
+    service.listener_control().cut();
+    assert_eq!(read_to_the_end(&mut over_http1).await, "");
+    assert!(bounded(&mut over_http2.response).await.is_err());
+    // A gRPC answer may have its head and first record by now: it is cut off, not ended.
+    if let Ok(answer) = bounded(&mut over_grpc.response).await {
+        let mut records = answer.into_body();
+        loop {
+            match bounded(records.data()).await {
+                Some(Ok(_)) => {}
+                Some(Err(_)) => break,
+                None => panic!("the answer was ended"),
+            }
+        }
+    }
+    // What served the calls has gone too, though their reads are still held.
+    until("the slots are given back", || connections.open() == 0).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    assert_eq!(http.join_until(deadline).await, ListenerOutcome::Stopped);
+    assert_eq!(grpc.join_until(deadline).await, ListenerOutcome::Stopped);
+    held.0.open();
+    bounded(tokio::task::spawn_blocking(move || service.shutdown()))
+        .await
+        .expect("shut down");
+}
+
+#[tokio::test]
+async fn an_idle_http2_connection_closed_to_make_room_is_told_to_go_away() {
+    let (routes, _events) = routes(&Arc::default());
+    let addr = serve_routes(&Connections::new(1), routes).await;
+    // The preface, no settings of our own, and a ping, which is answered once it is served.
+    let mut socket = open(addr, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await;
+    let settings_and_ping = [
+        &[0, 0, 0, 4, 0, 0, 0, 0, 0][..],
+        &[0, 0, 8, 6, 0, 0, 0, 0, 0],
+        &[0; 8],
+    ]
+    .concat();
+    socket.write_all(&settings_and_ping).await.expect("sent");
+    while frame(&mut socket).await.expect("open") != (6, 1) {}
+
+    let mut newcomer = open(addr, &get("/now", "")).await;
+    let mut kinds = Vec::new();
+    while let Some((kind, _)) = frame(&mut socket).await {
+        kinds.push(kind);
+    }
+    assert!(kinds.contains(&7), "no GOAWAY among {kinds:?}");
+    assert!(whole_answer(&mut newcomer).await.ends_with("now"));
+}
+
+/// The type and the flags of the next HTTP/2 frame, or `None` at the end.
+async fn frame(socket: &mut TcpStream) -> Option<(u8, u8)> {
+    let mut head = [0; 9];
+    bounded(socket.read_exact(&mut head)).await.ok()?;
+    let length = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+    let mut payload = vec![0; length as usize];
+    bounded(socket.read_exact(&mut payload)).await.ok()?;
+    Some((head[3], head[4]))
+}
+
+/// The stop resolves before the server first runs, with a connection waiting to be accepted: it is
+/// refused, or accepted and closed, whichever the server comes to first.
+#[tokio::test]
+async fn a_connection_that_arrives_as_the_stop_does_is_not_left_open() {
+    for _ in 0..50 {
+        let (routes, _events) = routes(&Arc::default());
+        let connections = Connections::new(4);
+        let (addr, served) = serve_until(&connections, routes, std::future::ready(())).await;
+        // Connected before this task yields, so before the server has run.
+        let socket = std::net::TcpStream::connect(addr).expect("connect");
+        socket.set_nonblocking(true).expect("nonblocking");
+        let mut socket = TcpStream::from_std(socket).expect("a socket");
+        assert!(ends(&mut socket).await);
+        bounded(served).await.expect("served");
+        assert_eq!(connections.open(), 0);
+    }
+}

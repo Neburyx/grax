@@ -170,8 +170,9 @@ impl std::error::Error for HostedShutdownError {
 
 /// Shut `service` down as [`shutdown`] does, then wait for its listeners to stop. Both get the
 /// same deadline, [`ShutdownDeadlines::transport_join`](crate::ShutdownDeadlines) after the
-/// shutdown returns; a service started with [`ExecutionService::start`] gets its default. A
-/// listener still serving then is left to finish on its own.
+/// shutdown returns; a service started with [`ExecutionService::start`] gets its default. The
+/// connections of a listener still serving then are closed as they are, with what they are working
+/// on unanswered; the listener is not waited for again.
 ///
 /// The service is only borrowed: whatever it still holds, it holds when the report arrives.
 /// The first poll only queues the shutdown on the blocking pool. From then on, dropping the call
@@ -217,6 +218,9 @@ pub async fn shutdown_hosted(
         Some(listener) => Some(listener.join_until(deadline).await),
         None => None,
     };
+    if [http, grpc].contains(&Some(ListenerOutcome::TimedOut)) {
+        service.listener_control().cut();
+    }
     Ok(HostedShutdown { report, http, grpc })
 }
 

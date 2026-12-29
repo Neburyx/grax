@@ -250,6 +250,7 @@ mod tests {
     };
     use grax_traverse::Frame;
     use proptest::prelude::*;
+    use proptest::test_runner::TestRunner;
 
     use super::*;
     use crate::eval::{eval, EvalCtx, ValueLimits};
@@ -325,8 +326,11 @@ mod tests {
         })
     }
 
-    /// Evaluates `exprs`, which read no row.
-    fn evaluate(exprs: &[Expr]) -> Vec<String> {
+    /// Evaluates expressions, which read no row.
+    type Evaluate<'a> = dyn Fn(&[Expr]) -> Vec<String> + 'a;
+
+    /// Runs `test` with one database for all that it evaluates.
+    fn with_evaluator(test: impl FnOnce(&Evaluate<'_>)) {
         let authority =
             TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("chain-eval").unwrap());
         let owned =
@@ -349,50 +353,59 @@ mod tests {
             limits: ValueLimits::NONE,
         };
         let frame = Frame::new(0, 0);
-        exprs
-            .iter()
-            .map(|expr| format!("{:?}", eval(expr, &frame, &ctx)))
-            .collect()
+        test(&|exprs| {
+            exprs
+                .iter()
+                .map(|expr| format!("{:?}", eval(expr, &frame, &ctx)))
+                .collect()
+        });
     }
 
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(96))]
-
-        /// A balanced chain gives the value, or the error, that the left-deep chain of the same
-        /// operands gives.
-        #[test]
-        fn a_balanced_chain_evaluates_as_a_left_deep_one(
-            shapes in proptest::collection::vec(shapes(), 32),
-        ) {
-            let balanced: Vec<_> = shapes.iter().map(|s| build(s, true)).collect();
-            let left_deep: Vec<_> = shapes.iter().map(|s| build(s, false)).collect();
-            prop_assert_eq!(evaluate(&balanced), evaluate(&left_deep));
-        }
+    /// A balanced chain gives the value, or the error, that the left-deep chain of the same
+    /// operands gives.
+    #[test]
+    fn a_balanced_chain_evaluates_as_a_left_deep_one() {
+        let config = ProptestConfig {
+            source_file: Some(file!()),
+            ..ProptestConfig::with_cases(96)
+        };
+        with_evaluator(|evaluate| {
+            let cases = proptest::collection::vec(shapes(), 32);
+            let outcome = TestRunner::new(config).run(&cases, |shapes| {
+                let balanced: Vec<_> = shapes.iter().map(|s| build(s, true)).collect();
+                let left_deep: Vec<_> = shapes.iter().map(|s| build(s, false)).collect();
+                prop_assert_eq!(evaluate(&balanced), evaluate(&left_deep));
+                Ok(())
+            });
+            outcome.unwrap_or_else(|failure| panic!("{failure}"));
+        });
     }
 
     /// An operand after the one that decides a chain is not evaluated: it would fail.
     #[test]
     fn a_decided_chain_leaves_the_rest_unevaluated() {
-        for (op, neutral, deciding) in [
-            (BinaryOp::And, Shape::True, Shape::False),
-            (BinaryOp::Or, Shape::False, Shape::True),
-        ] {
-            for length in 2..20 {
-                for at in 0..length - 1 {
-                    let mut operands = vec![neutral.clone(); at];
-                    operands.push(deciding.clone());
-                    operands.resize(length, Shape::TooDeep);
-                    let got = evaluate(&[build(&Shape::Chain(op, operands), true)]);
-                    assert!(got[0].starts_with("Ok"), "{op:?} {length} {at}: {}", got[0]);
+        with_evaluator(|evaluate| {
+            for (op, neutral, deciding) in [
+                (BinaryOp::And, Shape::True, Shape::False),
+                (BinaryOp::Or, Shape::False, Shape::True),
+            ] {
+                for length in 2..20 {
+                    for at in 0..length - 1 {
+                        let mut operands = vec![neutral.clone(); at];
+                        operands.push(deciding.clone());
+                        operands.resize(length, Shape::TooDeep);
+                        let got = evaluate(&[build(&Shape::Chain(op, operands), true)]);
+                        assert!(got[0].starts_with("Ok"), "{op:?} {length} {at}: {}", got[0]);
+                    }
                 }
             }
-        }
-        // The failure is reached when nothing before it decides the chain.
-        let reached = Shape::Chain(
-            BinaryOp::And,
-            vec![Shape::True, Shape::Null, Shape::TooDeep],
-        );
-        assert!(evaluate(&[build(&reached, true)])[0].starts_with("Err"));
+            // The failure is reached when nothing before it decides the chain.
+            let reached = Shape::Chain(
+                BinaryOp::And,
+                vec![Shape::True, Shape::Null, Shape::TooDeep],
+            );
+            assert!(evaluate(&[build(&reached, true)])[0].starts_with("Err"));
+        });
     }
 
     #[test]

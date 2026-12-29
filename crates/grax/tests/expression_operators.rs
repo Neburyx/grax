@@ -34,6 +34,17 @@ fn parameters() -> HashMap<String, Value> {
         "bytes" => Value::Bytes(vec![1]),
         "map" => Value::Map(Default::default()),
         "text" => Value::Str("abc".to_owned()),
+        "rows" => Value::Map([
+            ("a", int(1)),
+            ("nested", list(vec![list(vec![int(1)])])),
+            ("sub", Value::Map([("b".to_owned(), list(vec![int(1), int(2)]))].into())),
+            ("two", list(vec![int(1), int(2)])),
+            ("three", list(vec![int(3)])),
+            ("t", Value::Str("x".to_owned())),
+            ("gap", list(vec![Value::Null, int(2)])),
+        ]
+        .map(|(k, v)| (k.to_owned(), v))
+        .into()),
     }
 }
 
@@ -43,6 +54,10 @@ fn int(value: i64) -> Value {
 
 fn float(value: f64) -> Value {
     Value::Float(value)
+}
+
+fn list(items: Vec<Value>) -> Value {
+    Value::List(items)
 }
 
 const TRUE: Value = Value::Bool(true);
@@ -222,6 +237,78 @@ fn operators_answer_across_types_null_and_limits() {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    });
+}
+
+/// A list that is held already is compared, and copied into another list, from where it is.
+#[test]
+fn in_and_list_literals_read_held_values_as_computed_ones() {
+    with_db(|db| {
+        let run = |statement: &str| {
+            db.session().run(statement, parameters()).expect("write");
+        };
+        let ints = |xs: &[i64]| Value::List(xs.iter().copied().map(int).collect());
+        run("CREATE (:Held {list: [1, null], pair: [1, 2], payload: $rows})");
+        for (statement, expected) in [
+            // The right side: a stored property, a variable, a map member and a computed list.
+            ("MATCH (n:Held) RETURN 1 IN n.list", TRUE),
+            ("MATCH (n:Held) RETURN 2 IN n.list", NULL),
+            ("MATCH (n:Held) RETURN 3 IN n.pair", FALSE),
+            // A member of a stored map.
+            ("MATCH (n:Held) RETURN 2 IN n.payload.two", TRUE),
+            (
+                "MATCH (n:Held) RETURN [n.payload.a, n.payload.no] = [1, null]",
+                NULL,
+            ),
+            (
+                "MATCH (n:Held) WITH n UNWIND [n.payload.two] AS y RETURN y = [1, 2]",
+                TRUE,
+            ),
+            (
+                "MATCH (n:Held) WITH n, [[1, 2]] AS x RETURN n.pair IN x",
+                TRUE,
+            ),
+            (
+                "MATCH (n:Held) WITH n, [[1, 3]] AS x RETURN n.pair IN x",
+                FALSE,
+            ),
+            ("UNWIND [$rows] AS m RETURN [1.0] IN m.nested", TRUE),
+            ("UNWIND [$rows] AS m RETURN [1] IN m.missing", NULL),
+            // A match after a null is still found.
+            ("UNWIND [$rows] AS m RETURN 2 IN m.gap", TRUE),
+            ("WITH 1 AS x RETURN 1 IN x", FALSE),
+            // Items of a list literal and of an unwound one.
+            ("WITH [1] AS x RETURN [x, x] = [[1], [1.0]]", TRUE),
+            (
+                "WITH [1] AS x UNWIND [x, x] AS y WITH x, collect(y) AS ys RETURN ys = [x, x]",
+                TRUE,
+            ),
+            ("UNWIND [$rows] AS m RETURN [m.a, m.b] = [1, null]", NULL),
+            ("UNWIND [$rows] AS m RETURN [m.a, 'x'] = [1, 'x']", TRUE),
+            ("UNWIND [$rows] AS m RETURN [m.sub.b] = [[1, 2]]", TRUE),
+        ] {
+            let rows = db
+                .session()
+                .run(statement, parameters())
+                .expect(statement)
+                .rows;
+            let ResultCell::Value(got) = &rows[0][0] else {
+                panic!("{statement}: {rows:?}");
+            };
+            assert_eq!(format!("{got:?}"), format!("{expected:?}"), "{statement}");
+        }
+        // What is stored from a map or a list is what was there.
+        run("MATCH (n:Held) WITH n, $rows AS m SET n.pair = m.two, n.text = m.t");
+        run("UNWIND [$rows] AS m CREATE (:Made {list: m.three, both: [m.three, m.three]})");
+        assert_values(db, "MATCH (n:Held) RETURN n.pair", &[ints(&[1, 2])]);
+        assert_values(
+            db,
+            "MATCH (n:Held) RETURN n.text",
+            &[Value::Str("x".into())],
+        );
+        assert_values(db, "MATCH (n:Made) RETURN n.list", &[ints(&[3])]);
+        let both = Value::List(vec![ints(&[3]), ints(&[3])]);
+        assert_values(db, "MATCH (n:Made) RETURN n.both", &[both]);
     });
 }
 

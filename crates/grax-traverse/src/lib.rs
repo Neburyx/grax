@@ -26,6 +26,7 @@ mod aggregate;
 mod applyseek;
 mod builder;
 mod cell;
+mod cellref;
 #[cfg(any(test, feature = "control-test"))]
 pub mod control_test;
 #[cfg(test)]
@@ -64,6 +65,7 @@ pub use aggregate::{aggregate_over, AggColumn, AggKind, Aggregate, Folded, Group
 pub use applyseek::{AppliedSeekFn, ApplySeek};
 pub use builder::{Plan, PlanTopology};
 pub use cell::{EvalCell, ResultRow};
+pub use cellref::{CellRef, View};
 pub use create::{Create, CreateEdgeSpec, CreateNodeSpec};
 pub use delete::Delete;
 pub use distinct::Distinct;
@@ -86,7 +88,7 @@ pub use shortestpath::ShortestPath;
 pub use sort::{Sort, SortColumn};
 pub use stored::{StoredCount, TotalFn};
 pub use timed::Timed;
-pub use unwind::{ApplyUnwind, ItemFn, UnwindExpr, UnwindSource};
+pub use unwind::{Admit, Admitted, ApplyUnwind, ItemFn, ListItem, UnwindExpr, UnwindSource};
 pub use varlen::{VarLengthExpand, VarTarget};
 pub use writefirst::{AfterWrites, WriteClause};
 

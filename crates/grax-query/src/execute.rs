@@ -44,13 +44,13 @@ use grax_storage::{
 use grax_topology::{StoreProductTopology, Topology};
 use grax_traverse::{
     map_write_error, AfterWrites, AggColumn, AggKind, Aggregate, AllNodesScan, AppliedSeekFn,
-    ApplySeek, ApplyUnwind, BoundSet, Caps, CollectProfile, Create, CreateEdgeSpec, CreateNodeSpec,
-    Delete, Distinct, Eager, ExecCtx, Expand, ExpandInto, Filter, Frame, GroupColumn, IndexSeek,
-    IntoTarget, ItemFn, LabelRangeScan, LabelScan, Limit, MaterializeResults, NoProfile,
-    NodesByIds, OpId, Operator, Parts, Predicate as KeepFn, ProfileSink, Project, ProjectFn,
-    Remove, RemoveItemSpec, ResultRow, ScopeMark, SeekCandidates, SeekOpenFn, SetItemSpec, SetProp,
-    SingleRow, Skip, Sort, SortColumn, StoredCount, Timed, TotalFn, TraverseError, UnwindExpr,
-    UnwindSource, VarLengthExpand, VarTarget, WriteClause,
+    ApplySeek, ApplyUnwind, BoundSet, Caps, CellRef, CollectProfile, Create, CreateEdgeSpec,
+    CreateNodeSpec, Delete, Distinct, Eager, ExecCtx, Expand, ExpandInto, Filter, Frame,
+    GroupColumn, IndexSeek, IntoTarget, ItemFn, LabelRangeScan, LabelScan, Limit, ListItem,
+    MaterializeResults, NoProfile, NodesByIds, OpId, Operator, Parts, Predicate as KeepFn,
+    ProfileSink, Project, ProjectFn, Remove, RemoveItemSpec, ResultRow, ScopeMark, SeekCandidates,
+    SeekOpenFn, SetItemSpec, SetProp, SingleRow, Skip, Sort, SortColumn, StoredCount, Timed,
+    TotalFn, TraverseError, UnwindExpr, UnwindSource, VarLengthExpand, VarTarget, WriteClause,
 };
 
 use crate::ast::{case_parts, Expr, ExprKind};
@@ -60,8 +60,8 @@ use crate::bind::{
     NodeBinding, Slot,
 };
 use crate::eval::{
-    eval, eval_predicate, pred_eq_cell, property_of, read_edge_prop, read_node_prop, EvalCtx,
-    InSets, ParameterSets, ValueLimits,
+    eval, eval_predicate, held_value, property_of, read_edge_prop, read_node_prop, walk_eq,
+    EvalCtx, InSets, ParameterSets, ValueLimits,
 };
 use crate::explain::render_plan_with_caps;
 use crate::label_bitmap::LabelBitmaps;
@@ -4674,7 +4674,7 @@ where
         let writing = self.writing;
         let in_sets = self.in_sets();
         let limits = self.value_limits();
-        Box::new(move |index, frame: &Frame| {
+        Box::new(move |index, frame: &Frame, admit| {
             let ectx = EvalCtx {
                 view,
                 catalog,
@@ -4686,7 +4686,11 @@ where
                 in_sets: Some(&in_sets),
                 limits,
             };
-            eval(&items[index], frame, &ectx)
+            // What is already held is admitted before it is copied.
+            match held_value(&items[index], frame, &ectx) {
+                Some(held) => admit.admit(ListItem::Held(held)),
+                None => admit.admit(ListItem::Made(eval(&items[index], frame, &ectx)?)),
+            }
         })
     }
 
@@ -5912,8 +5916,8 @@ fn prop_matches<R: QueryReadProduct>(
     match eval(value, frame, ectx)? {
         grax_traverse::EvalCell::Value(v) => Ok(cmp::pred_eq(actual, &v) == Trilean::True),
         list @ grax_traverse::EvalCell::List(_) => {
-            let actual = grax_traverse::EvalCell::Value(actual.clone());
-            Ok(pred_eq_cell(&actual, &list) == Trilean::True)
+            let (actual, list) = (CellRef::Value(actual), CellRef::Cell(&list));
+            Ok(walk_eq(actual, list) == Trilean::True)
         }
         _ => Ok(false),
     }

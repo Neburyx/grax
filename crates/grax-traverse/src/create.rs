@@ -348,21 +348,21 @@ const fn injected_failure() -> bool {
 }
 
 /// Converts a cell to a storable value. `Null` passes through: storage drops null entries.
-pub(crate) fn property_value(cell: &EvalCell) -> Result<Value, TraverseError> {
+pub(crate) fn property_value(cell: EvalCell) -> Result<Value, TraverseError> {
     match cell {
-        EvalCell::Value(v) => Ok(v.clone()),
+        EvalCell::Value(v) => Ok(v),
         EvalCell::Empty => Err(TraverseError::NotAPropertyValue("an unbound value")),
         EvalCell::NodeRef(_) => Err(TraverseError::NotAPropertyValue("a node")),
         EvalCell::EdgeRef(_) => Err(TraverseError::NotAPropertyValue("an edge")),
         EvalCell::PathRef { .. } => Err(TraverseError::NotAPropertyValue("a path")),
         EvalCell::List(cells) => cells
-            .iter()
+            .into_iter()
             .map(property_value)
             .collect::<Result<_, _>>()
             .map(Value::List),
         EvalCell::Map(cells) => cells
-            .iter()
-            .map(|(k, c)| Ok((k.clone(), property_value(c)?)))
+            .into_iter()
+            .map(|(k, c)| Ok((k, property_value(c)?)))
             .collect::<Result<_, _>>()
             .map(Value::Map),
     }
@@ -377,7 +377,7 @@ pub(crate) fn props(
     specs
         .iter()
         .map(|(key, f)| {
-            let value = property_value(&f(frame)?)?;
+            let value = property_value(f(frame)?)?;
             held.add(
                 size_of::<PropKeyId>()
                     .saturating_add(size_of::<Value>())
@@ -659,7 +659,7 @@ mod tests {
         ];
         for (cell, payload) in refused {
             assert_err(
-                &property_value(&cell),
+                &property_value(cell),
                 &TraverseError::NotAPropertyValue(payload),
             );
         }
@@ -669,7 +669,7 @@ mod tests {
             Value::Map(BTreeMap::from([("k".to_owned(), Value::Null)])),
         ]);
         assert_eq!(
-            debug(property_value(&mixed)),
+            debug(property_value(mixed.clone())),
             debug(Ok::<_, ()>(want.clone()))
         );
 

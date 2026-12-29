@@ -96,7 +96,7 @@ impl Accumulator {
         }
         match &self.state {
             // Checked even unopposed, so a too-deep input fails whatever its position.
-            State::Extreme(None) => order::order_key(cell, db).map(|_| true),
+            State::Extreme(None) => cell_bytes(cell, 0).map(|_| true),
             State::Extreme(Some(incumbent)) => {
                 let wanted = if self.kind == AggKind::Min {
                     std::cmp::Ordering::Less

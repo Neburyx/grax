@@ -23,9 +23,9 @@ use grax_core::{
 use grax_storage::StorageError;
 use grax_topology::TopologyError;
 use grax_traverse::{
-    cell_size, check_control, map_write_error, value_limit, Caps, CollectProfile, EvalCell,
-    ExecCtx, Frame, NoProfile, OpId, Operator, Predicate, Predicate as KeepFn, ProfileSink,
-    ProjectFn, ResultRow, ScopeMark, SingleRow, Timed, TraverseError,
+    cell_size, check_control, map_write_error, value_limit, Caps, CellRef, CollectProfile,
+    EvalCell, ExecCtx, Frame, NoProfile, OpId, Operator, Predicate, Predicate as KeepFn,
+    ProfileSink, ProjectFn, ResultRow, ScopeMark, SingleRow, Timed, TraverseError, View,
 };
 
 /// The 17 V1 root names: the crate root's public surface before the V2 additions.
@@ -120,6 +120,9 @@ const PART_ITEMS: [&str; 3] = ["Folded", "Parts", "LabelRangeScan"];
 /// What a value takes in memory, and what a built one may.
 const SIZE_ITEMS: [&str; 2] = ["cell_size", "value_limit"];
 
+/// A value read where it is held, and what admits an item of a written list.
+const VIEW_ITEMS: [&str; 5] = ["CellRef", "View", "ListItem", "Admit", "Admitted"];
+
 /// The root's test-only names, each under `CONTROL_GATE`.
 const GATED_ITEMS: [&str; 2] = ["control_test", "cursor_liveness"];
 
@@ -195,6 +198,21 @@ fn is_cap(err: &ExecError, which: &str) -> bool {
 fn busy(reason: &str) -> StorageError {
     StorageError::Busy {
         reason: reason.to_string(),
+    }
+}
+
+/// `eval.rs` `walk_eq`: a list or a map is walked alike whether stored or computed.
+#[test]
+fn a_held_value_is_read_through_the_view() {
+    let stored = Value::List(vec![Value::Int(1)]);
+    let cell = CellRef::Value(&stored).to_cell();
+    for source in [CellRef::Value(&stored), CellRef::Cell(&cell)] {
+        assert_eq!(source.size(), cell_size(&cell));
+        let View::List(items) = source.view() else {
+            panic!("a list");
+        };
+        assert_eq!(items.len(), 1);
+        assert!(matches!(items.get(0).view(), View::Scalar(Value::Int(1))));
     }
 }
 
@@ -1071,16 +1089,17 @@ fn every_root_export_is_mirrored() {
         .chain(CONTROL_ITEMS.iter())
         .chain(PART_ITEMS.iter())
         .chain(SIZE_ITEMS.iter())
+        .chain(VIEW_ITEMS.iter())
         .map(|s| s.to_string())
         .collect();
     assert_eq!(
         exports, expected,
-        "the crate root is exactly the §1a surface plus the V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7, V8, V9, stored-count, control, part and size names"
+        "the crate root is exactly the §1a surface plus the V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7, V8, V9, stored-count, control, part, size and view names"
     );
     assert_eq!(
         exports.len(),
-        72,
-        "V1, V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7, V8, V9, stored-count, control, part and size names do not overlap"
+        77,
+        "V1, V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7, V8, V9, stored-count, control, part, size and view names do not overlap"
     );
 }
 

@@ -140,7 +140,7 @@ impl<P, LR: LocalTraversalReadProduct> SetProp<'_, P, LR> {
         match item {
             SetItemSpec::Property { slot, key, value } => {
                 let target = target_at(frame, *slot)?;
-                let value = property_value(&value(frame)?)?;
+                let value = property_value(value(frame)?)?;
                 self.put(target, *key, value)
             }
             SetItemSpec::Label { slot, labels } => {
@@ -169,7 +169,7 @@ impl<P, LR: LocalTraversalReadProduct> SetProp<'_, P, LR> {
             }
             SetItemSpec::Merge { slot, props } => props.iter().try_for_each(|(key, f)| {
                 let target = target_at(frame, *slot)?;
-                self.put(target, *key, property_value(&f(frame)?)?)
+                self.put(target, *key, property_value(f(frame)?)?)
             }),
         }
     }

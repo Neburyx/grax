@@ -40,7 +40,7 @@ use grax_core::{
     NodeId, PropKeyId, Reservation, Value,
 };
 use grax_storage::{Catalog, QueryReadProduct};
-use grax_traverse::{cell_size, value_limit, EvalCell, Frame, TraverseError};
+use grax_traverse::{cell_size, value_limit, CellRef, EvalCell, Frame, TraverseError, View};
 
 use crate::ast::{BinaryOp, Expr, ExprKind, UnaryOp};
 use crate::bind::Slot;
@@ -172,8 +172,14 @@ pub fn eval<R: QueryReadProduct>(
                 let cell = ctx.scope.get(name).map_or(&NULL_CELL, |s| frame.get(s.0));
                 return read_property(cell, key, ctx);
             }
-            let base = eval(base, frame, ctx)?;
-            read_property(&base, key, ctx)
+            // A map made for this read gives up the member; it is not copied out of it.
+            match eval(base, frame, ctx)? {
+                EvalCell::Value(Value::Map(mut map)) => {
+                    Ok(EvalCell::Value(map.remove(key).unwrap_or(Value::Null)))
+                }
+                EvalCell::Map(mut map) => Ok(map.remove(key).unwrap_or_else(null)),
+                base => read_property(&base, key, ctx),
+            }
         }
         ExprKind::LabelTest(base, labels) => {
             let base = eval(base, frame, ctx)?;
@@ -186,15 +192,27 @@ pub fn eval<R: QueryReadProduct>(
             working.add(slots)?;
             let mut cells = Vec::with_capacity(items.len());
             let mut size = 0usize;
-            for it in items {
-                let cell = eval(it, frame, ctx)?;
-                let held = cell_size(&cell);
+            let mut admit = |held: usize| {
                 size = size.saturating_add(size_of::<EvalCell>().saturating_add(held));
                 ctx.limits.admit(size)?;
                 if held > 0 {
                     working.add(held)?;
                 }
-                cells.push(cell);
+                Ok::<_, TraverseError>(())
+            };
+            for it in items {
+                // What is already held is admitted before it is copied.
+                cells.push(match held_value(it, frame, ctx) {
+                    Some(source) => {
+                        admit(source.size())?;
+                        source.to_cell()
+                    }
+                    None => {
+                        let cell = eval(it, frame, ctx)?;
+                        admit(cell_size(&cell))?;
+                        cell
+                    }
+                });
             }
             let list = EvalCell::List(cells);
             // Each statement part may wrap the last one's value again, and `clone`, comparison
@@ -226,6 +244,29 @@ pub fn eval<R: QueryReadProduct>(
             ctx,
         ),
     }
+}
+
+/// The value `expr` names where it is held already, so that reading it copies nothing: a literal,
+/// a parameter, a variable, or a member of a map so named. `None` for anything that is computed or
+/// read from storage.
+pub(crate) fn held_value<'v, R: QueryReadProduct>(
+    expr: &'v Expr,
+    frame: &'v Frame,
+    ctx: &EvalCtx<'v, R>,
+) -> Option<CellRef<'v>> {
+    static NULL: Value = Value::Null;
+    Some(match &expr.kind {
+        ExprKind::Literal(value) => CellRef::Value(value),
+        ExprKind::Parameter(name) => CellRef::Value(ctx.params.get(name).unwrap_or(&NULL)),
+        ExprKind::Variable(name) => {
+            CellRef::Cell(ctx.scope.get(name).map_or(&NULL_CELL, |s| frame.get(s.0)))
+        }
+        ExprKind::PropertyAccess(base, key) => match held_value(base, frame, ctx)?.view() {
+            View::Map(map) => map.get(key).unwrap_or(CellRef::Value(&NULL)),
+            _ => return None,
+        },
+        _ => return None,
+    })
 }
 
 /// `CASE`: the `WHEN`s in the order written until one matches, then its `THEN`; if none does, the
@@ -765,14 +806,19 @@ fn eval_in_list<R: QueryReadProduct>(
     if let ExprKind::ListLiteral(items) = &list.kind {
         return in_written_list(&needle, items, frame, ctx);
     }
-    let hay = eval(list, frame, ctx)?;
-    let items: Vec<EvalCell> = match hay {
-        EvalCell::List(cs) => cs,
-        EvalCell::Value(Value::List(vs)) => vs.into_iter().map(EvalCell::Value).collect(),
-        EvalCell::Value(Value::Null) => return Ok(null()), // `x IN null` → null
-        _ => return Ok(bool_cell(false)),                  // non-list right side
+    let made;
+    let hay = match held_value(list, frame, ctx) {
+        Some(held) => held,
+        None => {
+            made = eval(list, frame, ctx)?;
+            CellRef::Cell(&made)
+        }
     };
-    Ok(in_items(&needle, &items))
+    Ok(match hay.view() {
+        View::List(items) => in_items(&needle, (0..items.len()).map(|i| items.get(i))),
+        View::Scalar(Value::Null) => null(), // `x IN null` → null
+        _ => bool_cell(false),               // non-list right side
+    })
 }
 
 /// `needle IN [..]`: each item is evaluated, compared and dropped, so no list is built. As for a
@@ -805,10 +851,16 @@ fn in_written_list<R: QueryReadProduct>(
     })
 }
 
-fn in_items(needle: &EvalCell, items: &[EvalCell]) -> EvalCell {
+fn in_items<'a>(needle: &EvalCell, items: impl Iterator<Item = CellRef<'a>>) -> EvalCell {
     let mut any_unknown = false;
-    for it in items {
-        match pred_eq_cell(needle, it) {
+    for item in items {
+        let answer = match (needle, item) {
+            (EvalCell::Value(x), CellRef::Value(y) | CellRef::Cell(EvalCell::Value(y))) => {
+                cmp::pred_eq(x, y)
+            }
+            _ => walk_eq(CellRef::Cell(needle), item),
+        };
+        match answer {
             Trilean::True => return bool_cell(true),
             Trilean::Unknown => any_unknown = true,
             Trilean::False => {}
@@ -1095,46 +1147,45 @@ fn or3(a: Trilean, b: Trilean) -> Trilean {
 // --------------------------------------------------------------------------------------------
 
 pub(crate) fn pred_eq_cell(a: &EvalCell, b: &EvalCell) -> Trilean {
-    use EvalCell::*;
     match (a, b) {
-        (Value(x), Value(y)) => cmp::pred_eq(x, y), // covers NULL→Unknown, NaN→False, 1==1.0, lists/maps
-        // A null operand against a non-value (entity/container) is still Unknown.
-        (Value(grax_core::Value::Null), _) | (_, Value(grax_core::Value::Null)) => Trilean::Unknown,
-        (NodeRef(x), NodeRef(y)) => tri(x == y),
-        (EdgeRef(x), EdgeRef(y)) => tri(x == y),
-        (
-            PathRef {
-                nodes: n1,
-                edges: e1,
-            },
-            PathRef {
-                nodes: n2,
-                edges: e2,
-            },
-        ) => tri(n1 == n2 && e1 == e2),
-        // Runtime containers (may hold refs). Compare element-wise, lifting a stored `Value` side.
-        (List(_), List(_))
-        | (List(_), Value(grax_core::Value::List(_)))
-        | (Value(grax_core::Value::List(_)), List(_)) => list_pred_eq(a, b),
-        (Map(_), Map(_))
-        | (Map(_), Value(grax_core::Value::Map(_)))
-        | (Value(grax_core::Value::Map(_)), Map(_)) => map_pred_eq(a, b),
-        // entity vs scalar, node vs edge, ref vs container, etc. — definite type mismatch.
+        (EvalCell::Value(x), EvalCell::Value(y)) => cmp::pred_eq(x, y), // covers NULL→Unknown, NaN→False, 1==1.0, lists/maps
+        _ => walk_eq(CellRef::Cell(a), CellRef::Cell(b)),
+    }
+}
+
+/// [`pred_eq_cell`] of values where they are: a list or map is compared entry by entry, whether
+/// each side is stored or computed, and nothing is copied.
+pub(crate) fn walk_eq(a: CellRef<'_>, b: CellRef<'_>) -> Trilean {
+    match (a.view(), b.view()) {
+        (View::Scalar(x), View::Scalar(y)) => cmp::pred_eq(x, y),
+        // A null operand against an entity or a container is still Unknown.
+        (View::Scalar(Value::Null), _) | (_, View::Scalar(Value::Null)) => Trilean::Unknown,
+        (View::Node(x), View::Node(y)) => tri(x == y),
+        (View::Edge(x), View::Edge(y)) => tri(x == y),
+        (View::Path(n, e), View::Path(m, f)) => tri(n == m && e == f),
+        (View::List(x), View::List(y)) if x.len() == y.len() => {
+            all_of((0..x.len()).map(|i| walk_eq(x.get(i), y.get(i))))
+        }
+        // Both are in key order, so equal maps meet key for key.
+        (View::Map(x), View::Map(y)) if x.len() == y.len() => {
+            all_of(x.entries().zip(y.entries()).map(|((k, v), (l, w))| {
+                if k == l {
+                    walk_eq(v, w)
+                } else {
+                    Trilean::False
+                }
+            }))
+        }
+        // entity vs scalar, node vs edge, lengths that differ, etc. — definite mismatch.
         _ => Trilean::False,
     }
 }
 
-/// Borrow the elements of a list-shaped cell (runtime `List` or stored `Value::List`) as cells,
-/// lifting the stored side into transient `EvalCell::Value`s.
-fn list_pred_eq(a: &EvalCell, b: &EvalCell) -> Trilean {
-    let xs = list_cells(a);
-    let ys = list_cells(b);
-    if xs.len() != ys.len() {
-        return Trilean::False;
-    }
+/// Kleene `AND` over `parts`, stopping at the first that is false.
+fn all_of(parts: impl Iterator<Item = Trilean>) -> Trilean {
     let mut any_unknown = false;
-    for (x, y) in xs.iter().zip(ys.iter()) {
-        match pred_eq_cell(x, y) {
+    for part in parts {
+        match part {
             Trilean::False => return Trilean::False,
             Trilean::Unknown => any_unknown = true,
             Trilean::True => {}
@@ -1144,48 +1195,6 @@ fn list_pred_eq(a: &EvalCell, b: &EvalCell) -> Trilean {
         Trilean::Unknown
     } else {
         Trilean::True
-    }
-}
-
-fn map_pred_eq(a: &EvalCell, b: &EvalCell) -> Trilean {
-    let xs = map_cells(a);
-    let ys = map_cells(b);
-    if xs.len() != ys.len() {
-        return Trilean::False;
-    }
-    let mut any_unknown = false;
-    for (k, x) in &xs {
-        match ys.get(k) {
-            None => return Trilean::False,
-            Some(y) => match pred_eq_cell(x, y) {
-                Trilean::False => return Trilean::False,
-                Trilean::Unknown => any_unknown = true,
-                Trilean::True => {}
-            },
-        }
-    }
-    if any_unknown {
-        Trilean::Unknown
-    } else {
-        Trilean::True
-    }
-}
-
-fn list_cells(c: &EvalCell) -> Vec<EvalCell> {
-    match c {
-        EvalCell::List(cs) => cs.clone(),
-        EvalCell::Value(Value::List(vs)) => vs.iter().cloned().map(EvalCell::Value).collect(),
-        _ => Vec::new(),
-    }
-}
-fn map_cells(c: &EvalCell) -> BTreeMap<String, EvalCell> {
-    match c {
-        EvalCell::Map(m) => m.clone(),
-        EvalCell::Value(Value::Map(m)) => m
-            .iter()
-            .map(|(k, v)| (k.clone(), EvalCell::Value(v.clone())))
-            .collect(),
-        _ => BTreeMap::new(),
     }
 }
 
@@ -1348,6 +1357,146 @@ mod tests {
         )
     }
 
+    /// Scalars, entities, and lists and maps both as stored values and as computed cells.
+    fn mixed_cells() -> Vec<EvalCell> {
+        let v = EvalCell::Value;
+        let int = |i| v(Value::Int(i));
+        let null = || v(Value::Null);
+        let nan = || v(Value::Float(f64::NAN));
+        let node = |i| EvalCell::NodeRef(NodeId(i));
+        let list = EvalCell::List;
+        let map = |k: &str, x| EvalCell::Map(BTreeMap::from([(k.to_string(), x)]));
+        let stored = |xs: Vec<Value>| v(Value::List(xs));
+        let stored_map = |k: &str, x| v(Value::Map(BTreeMap::from([(k.to_string(), x)])));
+        let one_null = || vec![Value::Int(1), Value::Null];
+        let path = |n: &[u64], e: &[u64]| EvalCell::PathRef {
+            nodes: n.iter().map(|&n| NodeId(n)).collect(),
+            edges: e.iter().map(|&e| EdgeId(e)).collect(),
+        };
+        let two_keys =
+            |a, b| EvalCell::Map(BTreeMap::from([("a".to_string(), a), ("b".to_string(), b)]));
+        vec![
+            EvalCell::Empty,
+            null(),
+            v(Value::Bool(true)),
+            int(1),
+            v(Value::Float(1.0)),
+            nan(),
+            v(Value::Str("a".into())),
+            v(Value::Bytes(vec![1])),
+            node(1),
+            node(2),
+            EvalCell::EdgeRef(EdgeId(1)),
+            EvalCell::PathRef {
+                nodes: vec![NodeId(1)],
+                edges: Vec::new(),
+            },
+            stored(Vec::new()),
+            list(Vec::new()),
+            stored(one_null()),
+            list(vec![v(Value::Float(1.0)), null()]),
+            list(vec![int(1), int(2)]),
+            stored(vec![Value::Int(1), Value::Int(2)]),
+            list(vec![nan()]),
+            stored(vec![Value::Float(f64::NAN)]),
+            list(vec![node(1)]),
+            list(vec![stored(one_null())]),
+            stored(vec![Value::List(one_null())]),
+            stored_map("a", Value::Int(1)),
+            map("a", v(Value::Float(1.0))),
+            map("b", null()),
+            stored_map("a", Value::Null),
+            map("a", node(1)),
+            list(vec![null()]),
+            stored(vec![Value::Null]),
+            list(vec![EvalCell::Empty]),
+            map("a", list(vec![int(1)])),
+            stored_map("a", Value::List(vec![Value::Int(1)])),
+            v(Value::Float(0.0)),
+            v(Value::Float(-0.0)),
+            int(0),
+            EvalCell::EdgeRef(EdgeId(2)),
+            path(&[1, 2], &[1]),
+            path(&[1, 2], &[2]),
+            v(Value::Map(BTreeMap::from([
+                ("a".to_string(), Value::Int(1)),
+                ("b".to_string(), Value::Int(2)),
+            ]))),
+            two_keys(int(1), int(2)),
+            two_keys(null(), int(2)),
+            two_keys(null(), int(3)),
+            list(vec![null(), int(1)]),
+            stored(vec![Value::Null, Value::Int(1)]),
+            list(vec![int(2), int(2)]),
+        ]
+    }
+
+    #[test]
+    fn equality_is_pinned_over_every_pair() {
+        // `T` true, `.` false, `?` null: one row per cell, against every cell in the same order.
+        const ANSWERS: [&str; 46] = [
+            ".?............................................",
+            "??????????????????????????????????????????????",
+            ".?T...........................................",
+            ".?.TT.........................................",
+            ".?.TT.........................................",
+            ".?............................................",
+            ".?....T.......................................",
+            ".?.....T......................................",
+            ".?......T.....................................",
+            ".?.......T....................................",
+            ".?........T...................................",
+            ".?.........T..................................",
+            ".?..........TT................................",
+            ".?..........TT................................",
+            ".?............????.........................??.",
+            ".?............????.........................??.",
+            ".?............??TT............................",
+            ".?............??TT............................",
+            ".?..........................??................",
+            ".?..........................??................",
+            ".?..................T.......??................",
+            ".?...................??.....??................",
+            ".?...................??.....??................",
+            ".?.....................TT.?...................",
+            ".?.....................TT.?...................",
+            ".?.......................?....................",
+            ".?.....................??.??...??.............",
+            ".?........................?T..................",
+            ".?................?????.....???...............",
+            ".?................?????.....???...............",
+            ".?..........................??................",
+            ".?........................?....TT.............",
+            ".?........................?....TT.............",
+            ".?...............................TTT..........",
+            ".?...............................TTT..........",
+            ".?...............................TTT..........",
+            ".?..................................T.........",
+            ".?...................................T........",
+            ".?....................................T.......",
+            ".?.....................................TT?....",
+            ".?.....................................TT?....",
+            ".?.....................................???....",
+            ".?........................................?...",
+            ".?............??...........................??.",
+            ".?............??...........................??.",
+            ".?...........................................T",
+        ];
+        let cells = mixed_cells();
+        assert_eq!(cells.len(), ANSWERS.len());
+        for (a, row) in cells.iter().zip(ANSWERS) {
+            assert_eq!(row.len(), cells.len(), "{a:?}");
+            for (b, want) in cells.iter().zip(row.chars()) {
+                let got = match pred_eq_cell(a, b) {
+                    Trilean::True => 'T',
+                    Trilean::False => '.',
+                    Trilean::Unknown => '?',
+                };
+                assert_eq!(got, want, "{a:?} = {b:?}");
+            }
+        }
+    }
+
     #[test]
     fn a_hashed_list_answers_as_walking_it_does() {
         let scalars = [
@@ -1396,7 +1545,7 @@ mod tests {
                 let hashed = sets.answer(&list, needle, &params).unwrap().unwrap();
                 assert_eq!(
                     format!("{hashed:?}"),
-                    format!("{:?}", in_items(needle, &cells)),
+                    format!("{:?}", in_items(needle, cells.iter().map(CellRef::Cell))),
                     "{needle:?} IN {items:?}"
                 );
             }

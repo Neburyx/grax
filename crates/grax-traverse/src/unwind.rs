@@ -2,11 +2,13 @@
 //! its driving child.
 
 use std::collections::HashMap;
+use std::marker::PhantomData;
 use std::mem::size_of;
 
 use grax_core::{MemoryOwner, Reservation, Value};
 
 use crate::cell::EvalCell;
+use crate::cellref::CellRef;
 use crate::error::TraverseError;
 use crate::exec::{value_limit, ExecCtx, OpId, Operator};
 use crate::frame::{cell_bytes, Frame};
@@ -25,8 +27,35 @@ pub enum UnwindSource {
     Slot(usize),
 }
 
-/// The item of a written list at an index, over the current row.
-pub type ItemFn<'t> = Box<dyn FnMut(usize, &Frame) -> Result<EvalCell, TraverseError> + 't>;
+/// One item of a written list, as its callback has it.
+pub enum ListItem<'a> {
+    /// Held elsewhere, and copied once it has been admitted.
+    Held(CellRef<'a>),
+    /// Computed for this list.
+    Made(EvalCell),
+}
+
+/// An item that has passed the size check and been charged. Only the operator makes one, and
+/// `'row` keeps it to the call it was made in.
+pub struct Admitted<'row>(EvalCell, PhantomData<fn(&'row ()) -> &'row ()>);
+
+/// Admits one item of a written list; using it gives it up.
+pub struct Admit<'a, 'row>(
+    &'a mut dyn FnMut(ListItem<'_>) -> Result<Admitted<'row>, TraverseError>,
+);
+
+impl<'row> Admit<'_, 'row> {
+    /// Caps and charges `item` and gives it to keep, or refuses it.
+    pub fn admit(self, item: ListItem<'_>) -> Result<Admitted<'row>, TraverseError> {
+        (self.0)(item)
+    }
+}
+
+/// The item of a written list at an index, over the current row: what [`Admit::admit`] gave for it.
+pub type ItemFn<'t> = Box<
+    dyn for<'row> FnMut(usize, &Frame, Admit<'_, 'row>) -> Result<Admitted<'row>, TraverseError>
+        + 't,
+>;
 
 /// A source that `UNWIND` computes rather than reads in place.
 pub enum UnwindExpr<'t> {
@@ -308,14 +337,28 @@ impl<P: ProfileSink> ApplyUnwind<'_, P> {
                 let mut size = 0usize;
                 for index in 0..*len {
                     ctx.check_control()?;
-                    let cell = item(index, frame)?;
-                    let cell_size = size_of::<EvalCell>().saturating_add(cell_bytes(&cell, 0)?);
-                    size = size.saturating_add(cell_size);
-                    if size > limit {
-                        return Err(TraverseError::Cap("max_value_bytes"));
-                    }
-                    let bytes = cell_size.saturating_mul(2);
-                    Self::charge(reservation, ctx, *len as u64, bytes)?;
+                    let Admitted(cell, _) = item(
+                        index,
+                        frame,
+                        Admit(&mut |source| {
+                            let held = match &source {
+                                ListItem::Held(held) => held.bounded_size()?,
+                                ListItem::Made(cell) => cell_bytes(cell, 0)?,
+                            };
+                            let cell_size = size_of::<EvalCell>().saturating_add(held);
+                            size = size.saturating_add(cell_size);
+                            if size > limit {
+                                return Err(TraverseError::Cap("max_value_bytes"));
+                            }
+                            let bytes = cell_size.saturating_mul(2);
+                            Self::charge(reservation, ctx, *len as u64, bytes)?;
+                            let cell = match source {
+                                ListItem::Held(held) => held.to_cell(),
+                                ListItem::Made(cell) => cell,
+                            };
+                            Ok(Admitted(cell, PhantomData))
+                        }),
+                    )?;
                     cells.push(cell);
                 }
                 self.items = Some(Items::Cells(cells.into_iter()));
@@ -389,7 +432,7 @@ mod tests {
 
     use grax_core::{CancellationToken, Deadline, MemoryGovernor, MemoryOwner, NodeId, Value};
 
-    use super::{ApplyUnwind, UnwindExpr, UnwindSource};
+    use super::{ApplyUnwind, ListItem, UnwindExpr, UnwindSource};
     use crate::cell::EvalCell;
     use crate::eager::Eager;
     use crate::error::TraverseError;
@@ -954,9 +997,11 @@ mod tests {
         let mut before = before;
         UnwindExpr::List {
             len,
-            item: Box::new(move |index, _: &Frame| {
+            item: Box::new(move |index, _: &Frame, admit| {
                 before(index);
-                Ok(EvalCell::Value(Value::Str("x".repeat(width))))
+                admit.admit(ListItem::Made(EvalCell::Value(Value::Str(
+                    "x".repeat(width),
+                ))))
             }),
         }
     }

@@ -25,9 +25,9 @@ use grax_core::{
 use grax_storage::{Database, QueryReadProduct};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_traverse::{
-    AppliedSeekFn, ApplySeek, ApplyUnwind, Caps, CollectProfile, EvalCell, ExecCtx, Frame, ItemFn,
-    LabelScan, MaterializeResults, OpId, Operator, Project, ProjectFn, SingleRow, Timed,
-    TraverseError, UnwindExpr, UnwindSource,
+    Admit, Admitted, AppliedSeekFn, ApplySeek, ApplyUnwind, Caps, CollectProfile, EvalCell,
+    ExecCtx, Frame, ItemFn, LabelScan, ListItem, MaterializeResults, OpId, Operator, Project,
+    ProjectFn, SingleRow, Timed, TraverseError, UnwindExpr, UnwindSource,
 };
 
 #[cfg(feature = "control-test")]
@@ -597,8 +597,10 @@ fn computed_sources_take_the_consumer_shapes() {
     let profile = CollectProfile::new(2);
     let ctx = ExecCtx::new(&profile, &governor, Caps::default());
     let params = HashMap::new();
-    let item: ItemFn<'_> =
-        Box::new(|index, _: &Frame| Ok(EvalCell::Value(Value::Int(index as i64))));
+    fn made<'row>(admit: Admit<'_, 'row>, value: i64) -> Result<Admitted<'row>, TraverseError> {
+        admit.admit(ListItem::Made(EvalCell::Value(Value::Int(value))))
+    }
+    let item: ItemFn<'_> = Box::new(|index, _: &Frame, admit| made(admit, index as i64));
     let value: ProjectFn<'_> = Box::new(|_: &Frame| Ok(EvalCell::Value(Value::Int(7))));
     for (source, want) in [
         (UnwindExpr::List { len: 2, item }, vec![0, 1]),

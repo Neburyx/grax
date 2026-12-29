@@ -597,7 +597,9 @@ item by item, though its brackets still count as one level of nesting. A value t
 or gathered by `collect` has no limit of its own, so a list built around one that is over the limit
 is refused. `labels()` and `keys()` read stored names and are not limited.
 
-The values a statement holds count against the memory budget: a value an item of `WITH` or `RETURN`
+The values that a statement keeps are charged to the memory budget, a large one before the next is
+made, and a statement that would pass the budget is refused; values in flight, small amounts, and
+what the allocator adds come on top. Charged are a value an item of `WITH` or `RETURN`
 takes until the row is replaced, and the properties a `CREATE` or `SET x = {..}` is about to store. A
 variable that `WITH` carries on under its own or another name is not another value; one that `RETURN`
 gives is copied into the answer. Small amounts are not counted one by one, so small properties and

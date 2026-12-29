@@ -1,26 +1,29 @@
 //! The one total order over [`EvalCell`]s (`resultcell-semantics.md` §3): the ordering source for
 //! `min`/`max` and `Sort`.
 //!
-//! The order is defined as `ResultCell::total_cmp` over an id-only conversion. That comparison has
-//! no depth guard of its own, so the conversion bounds the nesting (`resultcell-semantics.md` §5):
-//! runtime wrappers and stored levels add up.
+//! The order is that of `ResultCell::total_cmp` over an id-only conversion, which `Sort` makes its
+//! keys by. The conversion bounds the nesting (`resultcell-semantics.md` §5): runtime wrappers and
+//! stored levels add up. [`total_cmp`] compares the cells where they are, with the same bound.
 
 use std::cmp::Ordering;
 use std::mem::size_of;
 
 use grax_core::{
-    DatabaseId, EdgeSnapshot, NodeId, NodeSnapshot, PathSnapshot, PropMap, RelTypeId, ResultCell,
-    Value,
+    cmp, DatabaseId, EdgeSnapshot, NodeId, NodeSnapshot, PathSnapshot, PropMap, RelTypeId,
+    ResultCell, Value,
 };
 
 use crate::cell::EvalCell;
+use crate::cellref::{CellRef, View};
 use crate::error::TraverseError;
+use crate::frame::cell_bytes;
 use crate::held::Staged;
 use crate::preflight::{deeper, value_depth};
 
 /// The `ResultCell` that orders as `cell`: `Empty` is `NULL`, and entities are id-only snapshots
 /// under `db` (every entity of one statement shares it, and the order compares lineage then id).
 /// Nesting past `MAX_RESULT_NESTING_DEPTH` is `Cap("max_result_nesting_depth")`.
+#[cfg(test)]
 pub(crate) fn order_key(cell: &EvalCell, db: DatabaseId) -> Result<ResultCell, TraverseError> {
     key_at(cell, db, 0)
 }
@@ -65,9 +68,10 @@ fn key_at(cell: &EvalCell, db: DatabaseId, depth: usize) -> Result<ResultCell, T
     })
 }
 
-/// [`order_key`] of a cell that is not needed after: what it owns moves into the key. `held`, which
-/// counts the cell, counts each new list or map before it is made and no longer counts the old one
-/// once it is gone, so that it ends at what the key holds.
+/// Converts a cell that is not needed after into the `ResultCell` that orders as it: `Empty` is
+/// `NULL`, entities are id-only snapshots under `db`, and what the cell owns moves over. `held`,
+/// which counts the cell, counts each new list or map before it is made and no longer counts the
+/// old one once it is gone, so that it ends at what the key holds.
 pub(crate) fn into_order_key(
     cell: EvalCell,
     db: DatabaseId,
@@ -116,13 +120,58 @@ fn into_key_at(
 }
 
 /// The total order of `a` and `b` (`NULL` last, `NaN` at the numeric terminal-max, stored and
-/// runtime containers alike). Fails only on nesting past the bound, on either side.
+/// runtime containers alike). Fails only on nesting past the bound, on either side, and copies
+/// nothing. Every entity of one statement is of one database, so their ids order them.
 pub(crate) fn total_cmp(
     a: &EvalCell,
     b: &EvalCell,
-    db: DatabaseId,
+    _db: DatabaseId,
 ) -> Result<Ordering, TraverseError> {
-    Ok(order_key(a, db)?.total_cmp(&order_key(b, db)?))
+    // Each side whole, before the comparison, which may stop early.
+    cell_bytes(a, 0)?;
+    cell_bytes(b, 0)?;
+    Ok(match (a, b) {
+        (EvalCell::Value(x), EvalCell::Value(y)) => cmp::total_cmp(x, y),
+        _ => walk_cmp(CellRef::Cell(a), CellRef::Cell(b)),
+    })
+}
+
+/// The rank of each kind in the order.
+fn rank(view: View<'_>) -> u8 {
+    match view {
+        View::Scalar(Value::Bool(_)) => 0,
+        View::Scalar(Value::Int(_) | Value::Float(_)) => 1,
+        View::Scalar(Value::Str(_)) => 2,
+        View::Scalar(Value::Bytes(_)) => 3,
+        View::List(_) | View::Scalar(Value::List(_)) => 4,
+        View::Map(_) | View::Scalar(Value::Map(_)) => 5,
+        View::Node(_) => 6,
+        View::Edge(_) => 7,
+        View::Path(..) => 8,
+        View::Empty | View::Scalar(Value::Null) => 9,
+    }
+}
+
+fn walk_cmp(a: CellRef<'_>, b: CellRef<'_>) -> Ordering {
+    let (a, b) = (a.view(), b.view());
+    rank(a).cmp(&rank(b)).then_with(|| match (a, b) {
+        (View::Scalar(x), View::Scalar(y)) => cmp::total_cmp(x, y),
+        (View::List(x), View::List(y)) => (0..x.len().min(y.len()))
+            .map(|i| walk_cmp(x.get(i), y.get(i)))
+            .find(|order| order.is_ne())
+            .unwrap_or_else(|| x.len().cmp(&y.len())),
+        (View::Map(x), View::Map(y)) => x
+            .entries()
+            .zip(y.entries())
+            .map(|((k, v), (l, w))| k.cmp(l).then_with(|| walk_cmp(v, w)))
+            .find(|order| order.is_ne())
+            .unwrap_or_else(|| x.len().cmp(&y.len())),
+        (View::Node(x), View::Node(y)) => x.cmp(&y),
+        (View::Edge(x), View::Edge(y)) => x.cmp(&y),
+        (View::Path(n, e), View::Path(m, f)) => n.cmp(m).then_with(|| e.cmp(f)),
+        // Both null.
+        _ => Ordering::Equal,
+    })
 }
 
 #[cfg(test)]
@@ -271,6 +320,37 @@ pub(crate) mod tests {
             (runtime(vec![node(1)]), runtime(vec![node(2)]), Less),
             (runtime(vec![null()]), runtime(vec![int(1)]), Greater),
             (runtime(vec![EvalCell::Empty]), runtime(vec![null()]), Equal),
+            (stored(&[1, 2]), runtime(vec![int(1)]), Greater),
+            (
+                v(Value::List(vec![Value::List(vec![Value::Null])])),
+                runtime(vec![runtime(vec![int(1)])]),
+                Greater,
+            ),
+            (
+                runtime(vec![stored(&[1])]),
+                runtime(vec![stored(&[1, 0])]),
+                Less,
+            ),
+            (
+                stored_map("b", Value::Int(0)),
+                runtime_map("a", int(1)),
+                Greater,
+            ),
+            (
+                stored_map("a", Value::Int(2)),
+                runtime_map("a", node(1)),
+                Less,
+            ),
+            (
+                runtime_map("a", int(1)),
+                EvalCell::Map(BTreeMap::from([
+                    ("a".to_owned(), int(1)),
+                    ("b".to_owned(), int(0)),
+                ])),
+                Less,
+            ),
+            (runtime(Vec::new()), stored(&[]), Equal),
+            (edge(3), edge(3), Equal),
         ]
     }
 

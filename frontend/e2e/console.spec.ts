@@ -1203,6 +1203,9 @@ test('a write whose answer is too large is said to be committed, without details
   await picture(page, 'committed', SHOWN);
 });
 
+/** A column that is no name of its own is called by its source text; `expr` by older servers. */
+const HEADER = /^\{"columns":\["(7|expr)"\],"rows":\[$/;
+
 test('a read shows its rows and how many, and one with none says so', async ({
   page,
   database,
@@ -1221,13 +1224,7 @@ test('a read shows its rows and how many, and one with none says so', async ({
   // One column: nothing to turn.
   await expect(page.locator('.pager')).toHaveCount(0);
   await tab(page, 1, 'JSON').click();
-  await expect(json(page, 1).locator('.line')).toHaveText([
-    '{"columns":["expr"],"rows":[',
-    '[7],',
-    '[7],',
-    '[7]',
-    ']}',
-  ]);
+  await expect(json(page, 1).locator('.line')).toHaveText([HEADER, '[7],', '[7],', '[7]', ']}']);
   await picture(page, 'read', [['.line', '--text'], ['.count', '--text-2'], ...SHOWN.slice(0, 1)]);
   await write(page, `MATCH (n:${name}Z) RETURN n`);
   await run(page).click();
@@ -1270,8 +1267,6 @@ async function partway(
     await server.close();
   }
 }
-
-const HEADER = '{"columns":["expr"],"rows":[';
 
 withServer(
   'rows are shown before the answer ends, and then the rest',

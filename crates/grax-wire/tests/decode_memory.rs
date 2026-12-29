@@ -507,17 +507,36 @@ fn a_field_past_the_end_of_the_message_around_it_is_bounded() {
     proto_margin("packed numbers", &run_with(&path));
 }
 
+// The decoder skips what a group holds, whatever it looks like, and reads on behind it.
+#[test]
+fn what_follows_a_group_is_bounded() {
+    // Field 7 as a group, holding a one-byte field 3 whose byte is no tag of any request.
+    let group = [0x3b, 0x1a, 0x01, 0x0e, 0x3c];
+    let nested_group = [&[0x3b][..], &group, &[0x3c]].concat();
+    let parameters = [0x1a, 0x00].repeat(10_000);
+    for start in [&group[..], &nested_group] {
+        proto_margin("after a group", &[start, &parameters].concat());
+    }
+}
+
 #[test]
 fn the_protobuf_scan_passes_what_it_does_not_know_and_stops_where_it_cannot_read() {
     let bound = |message: &[u8]| proto_request_memory_bound(ProtoRequest::Run, message);
     let text = nested(2, b"s");
     // A field of no request, in each wire type.
-    for (wire_type, rest) in [(0, 1), (1, 8), (3, 0), (4, 0), (5, 4)] {
+    for (wire_type, rest) in [(0, 1), (1, 8), (4, 0), (5, 4)] {
         let other = field(9, wire_type, &vec![1; rest]);
         assert_eq!(bound(&[&other[..], &text].concat()), bound(&text));
     }
+    // A group of no request, with nothing in it.
+    let group = [field(9, 3, &[]), field(9, 4, &[])].concat();
+    assert_eq!(bound(&[&group[..], &text].concat()), bound(&text));
     // No tag, no number, no length, too little for the length, and no such wire type.
     for end in [&[0x80][..], &[0x08], &[0x12], &[0x12, 9], &[0x0e, 0]] {
+        assert_eq!(bound(&[&text[..], end].concat()), bound(&text));
+    }
+    // A group with no end, or with no number, too little or no such wire type inside it.
+    for end in [&[0x3b][..], &[0x3b, 8], &[0x3b, 0x12, 9], &[0x3b, 0x0e]] {
         assert_eq!(bound(&[&text[..], end].concat()), bound(&text));
     }
 }

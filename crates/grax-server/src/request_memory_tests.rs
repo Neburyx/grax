@@ -504,3 +504,34 @@ async fn a_compressed_grpc_call_is_answered_by_its_headers_alone() {
         assert_eq!(fixture.charged(), 0);
     }
 }
+
+// Neither call's stream has ended when the first answer is due.
+#[tokio::test]
+async fn a_grpc_message_is_handed_over_when_it_is_complete() {
+    let fixture = Arc::new(Fixture::new("grpc-complete"));
+    let admin = envelope(&proto::AdminRequest {
+        format_version: WIRE_VERSION.0,
+    });
+    let faulty = vec![0, 0, 0, 0, 1, 0];
+    for (path, sent, code) in [
+        (RUN, faulty, Code::Internal),
+        ("/grax.v1.Grax/Health", admin.repeat(2), Code::Ok),
+    ] {
+        let (feed, body) = unbounded_channel();
+        feed.send(Ok(Bytes::from(sent))).unwrap();
+        // What tonic has to wait for after a good message.
+        let ends = (code == Code::Ok).then_some(feed.clone());
+        let calling = Arc::clone(&fixture);
+        let answer = tokio::spawn(async move { call(&calling, path, Body::new(Fed(body))).await });
+        if let Some(ends) = ends {
+            ends.send(Ok(Bytes::from_static(&[0; 100]))).unwrap();
+            drop((ends, feed));
+            assert_eq!(answer.await.unwrap().0, code);
+        } else {
+            let answer = tokio::time::timeout(Duration::from_secs(20), answer).await;
+            assert_eq!(answer.expect("answered at once").unwrap().0, code);
+            drop(feed);
+        }
+        assert_eq!(fixture.charged(), 0);
+    }
+}

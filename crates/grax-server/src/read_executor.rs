@@ -2245,6 +2245,7 @@ fn run_server_read(mut owner: StreamingReadUnwindOwner, #[cfg(test)] hook: TestH
     };
 
     // Before the terminal, so that a consumer which observes it knows the charge is gone.
+    owner.src = String::new();
     owner.params.release();
 
     // Release the execution permit only AFTER the terminal (incl. any panic reporting) is fully built,
@@ -2500,6 +2501,7 @@ fn run_dispatch_read(mut owner: DispatchReadUnwindOwner, #[cfg(test)] hook: Test
         }
     };
 
+    owner.src = String::new();
     owner.params.release();
     owner.release_execution();
     #[cfg(test)]

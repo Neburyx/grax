@@ -39,27 +39,47 @@ pub(crate) enum Refused {
     Cut(&'static str),
 }
 
-/// The body handed to tonic: what is left of the request after it has all arrived.
-struct Received(VecDeque<Result<Frame<Bytes>, BoxError>>);
+/// The body handed to tonic: what has been received, and then what of the request is still to come,
+/// without its data.
+struct Received<B> {
+    frames: VecDeque<Result<Frame<Bytes>, BoxError>>,
+    rest: Option<Pin<Box<B>>>,
+}
 
-impl Body for Received {
+impl<B> Body for Received<B>
+where
+    B: Body<Data = Bytes>,
+    B::Error: Into<BoxError>,
+{
     type Data = Bytes;
     type Error = BoxError;
 
     fn poll_frame(
         self: Pin<&mut Self>,
-        _: &mut Context<'_>,
+        cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
-        Poll::Ready(self.get_mut().0.pop_front())
+        let this = self.get_mut();
+        if let Some(frame) = this.frames.pop_front() {
+            return Poll::Ready(Some(frame));
+        }
+        let Some(rest) = this.rest.as_mut() else {
+            return Poll::Ready(None);
+        };
+        loop {
+            match std::task::ready!(rest.as_mut().poll_frame(cx)) {
+                Some(Ok(frame)) if frame.is_data() => {}
+                next => return Poll::Ready(next.map(|frame| frame.map_err(Into::into))),
+            }
+        }
     }
 
     fn is_end_stream(&self) -> bool {
-        self.0.is_empty()
+        self.frames.is_empty() && self.rest.as_ref().is_none_or(|rest| rest.is_end_stream())
     }
 }
 
-/// Receives the request up to its end and keeps its first message, of `length` bytes. What follows
-/// that message is read and dropped. A message of up to `free` bytes is not charged.
+/// Receives the request up to the end of its first message, of `length` bytes, and keeps that. The
+/// data that follows it is read and dropped as tonic reads on. A message of up to `free` bytes is not charged.
 pub(crate) async fn receive<B>(
     mut body: Pin<Box<B>>,
     length: usize,
@@ -68,7 +88,7 @@ pub(crate) async fn receive<B>(
     free: usize,
 ) -> Result<(tonic::body::Body, Option<Room>), Refused>
 where
-    B: Body<Data = Bytes>,
+    B: Body<Data = Bytes> + Send + 'static,
     B::Error: Into<BoxError>,
 {
     let no_room = |_| Refused::NoRoom;
@@ -107,6 +127,9 @@ where
             room.shrink(old);
         }
         held.extend_from_slice(data);
+        if held.len() == whole {
+            break;
+        }
     }
     let mut frames = VecDeque::new();
     if held.len() < whole {
@@ -118,7 +141,8 @@ where
             }));
         }
         frames.extend(tail);
-        return Ok((tonic::body::Body::new(Received(frames)), None));
+        let cut: Received<B> = Received { frames, rest: None };
+        return Ok((tonic::body::Body::new(cut), None));
     }
     let charged = length > free;
     if charged {
@@ -131,7 +155,7 @@ where
     let header = held.split_to(GRPC_HEADER_LEN).freeze();
     frames.push_back(Ok(Frame::data(header)));
     frames.push_back(Ok(Frame::data(held.freeze())));
-    frames.extend(tail);
     let room = charged.then(|| Room(Arc::new(Mutex::new(Some(room)))));
-    Ok((tonic::body::Body::new(Received(frames)), room))
+    let rest = Some(body);
+    Ok((tonic::body::Body::new(Received { frames, rest }), room))
 }

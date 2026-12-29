@@ -114,6 +114,32 @@ fn varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
     None
 }
 
+/// Moves `at` past the group that starts there as the decoder skips one, by wire types alone: nothing
+/// in it is read as a field of the request.
+fn skip_group(message: &[u8], at: &mut usize) -> Option<()> {
+    let mut open = 1_usize;
+    while open > 0 {
+        let length = match varint(message, at)? & 7 {
+            0 => varint(message, at).map(|_| 0)?,
+            1 => 8,
+            2 => varint(message, at)?,
+            3 => {
+                open += 1;
+                0
+            }
+            4 => {
+                open -= 1;
+                0
+            }
+            5 => 4,
+            _ => return None,
+        };
+        let fits = |&length: &usize| length <= message.len() - *at;
+        *at += usize::try_from(length).ok().filter(fits)?;
+    }
+    Some(())
+}
+
 /// A bound on what decoding `message` and converting its parameters holds beside the message.
 ///
 /// The scan reads as the decoder does: a length or a number is held to the end of the whole message,
@@ -153,8 +179,12 @@ pub fn proto_request_memory_bound(request: ProtoRequest, message: &[u8]) -> usiz
                 None => return bound,
             },
             5 => 4,
-            // What a group holds is read as the message around it, which only raises the bound.
-            3 | 4 => 0,
+            3 => match skip_group(message, &mut at) {
+                Some(()) => 0,
+                None => return bound,
+            },
+            // The decoder gives up at a group's end that nothing started; reading on only raises the bound.
+            4 => 0,
             _ => return bound,
         };
         let Some(length) = usize::try_from(length)

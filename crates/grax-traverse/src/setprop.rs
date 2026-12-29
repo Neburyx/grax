@@ -1,7 +1,9 @@
 //! `SET`: applies each input row's items through the statement's write transaction, in written
 //! order, and yields the row unchanged.
 
-use grax_core::{DatabaseId, EdgeId, LabelId, MemoryGovernor, NodeId, PropKeyId, Value};
+use grax_core::{
+    DatabaseId, EdgeId, LabelId, MemoryGovernor, MemoryOwner, NodeId, PropKeyId, Value,
+};
 use grax_storage::{LocalTraversalReadProduct, WriteTxn};
 
 use crate::cell::EvalCell;
@@ -9,6 +11,7 @@ use crate::create::property_value;
 use crate::error::{map_write_error, TraverseError};
 use crate::exec::{ExecCtx, OpId, Operator};
 use crate::frame::Frame;
+use crate::held::Staged;
 use crate::pipe::ProjectFn;
 use crate::profile::ProfileSink;
 
@@ -154,7 +157,7 @@ impl<P, LR: LocalTraversalReadProduct> SetProp<'_, P, LR> {
             SetItemSpec::Replace { slot, props } => {
                 let target = target_at(frame, *slot)?;
                 // The new map is held until every entry has been put.
-                let mut held = crate::create::Staged::new(governor);
+                let mut held = Staged::new(governor, MemoryOwner::EagerFrontier);
                 let new = crate::create::props(props, frame, &mut held)?;
                 for key in self.current_keys(target)? {
                     if !new.contains_key(&key) {

@@ -15,6 +15,7 @@ use crate::cell::EvalCell;
 use crate::error::{map_write_error, TraverseError};
 use crate::exec::{ExecCtx, OpId, Operator};
 use crate::frame::{Frame, FrameSnapshot};
+use crate::held::Staged;
 use crate::pipe::ProjectFn;
 use crate::profile::ProfileSink;
 
@@ -147,7 +148,7 @@ impl<'t, P> Create<'t, P> {
     fn stage_row(&self, frame: &mut Frame, governor: &MemoryGovernor) -> Result<(), TraverseError> {
         for spec in &self.nodes {
             // Held until storage, which charges what it keeps, has taken the properties.
-            let mut held = Staged::new(governor);
+            let mut held = Staged::new(governor, MemoryOwner::EagerFrontier);
             let props = props(&spec.props, frame, &mut held)?;
             #[cfg(any(test, feature = "control-test"))]
             crate::cursor::sample_at_mutation();
@@ -160,7 +161,7 @@ impl<'t, P> Create<'t, P> {
         for spec in &self.edges {
             let from = frame.node_at(spec.from_slot)?;
             let to = frame.node_at(spec.to_slot)?;
-            let mut held = Staged::new(governor);
+            let mut held = Staged::new(governor, MemoryOwner::EagerFrontier);
             let props = props(&spec.props, frame, &mut held)?;
             #[cfg(any(test, feature = "control-test"))]
             crate::cursor::sample_at_mutation();
@@ -210,7 +211,7 @@ impl<'t, P> Create<'t, P> {
             }
             // No control is attached on this path, so only the hook runs; kept fallible regardless.
             ctx.checkpoint()?;
-            let mut early = Staged::new(ctx.governor);
+            let mut early = Staged::new(ctx.governor, MemoryOwner::EagerFrontier);
             let writes = self.evaluate(frame, &mut early)?;
             // The row's entry and its vector of writes are held as long as its frame is.
             let bytes = frame
@@ -364,42 +365,6 @@ pub(crate) fn property_value(cell: &EvalCell) -> Result<Value, TraverseError> {
             .map(|(k, c)| Ok((k.clone(), property_value(c)?)))
             .collect::<Result<_, _>>()
             .map(Value::Map),
-    }
-}
-
-/// Properties that take no more than this in all are not charged before they are all evaluated.
-const UNCHARGED_BYTES: usize = 64 << 10;
-
-/// What properties on their way to storage take, charged past a small allowance and released on
-/// drop.
-pub(crate) struct Staged<'g> {
-    governor: &'g MemoryGovernor,
-    bytes: usize,
-    charge: Option<Reservation>,
-}
-
-impl<'g> Staged<'g> {
-    pub(crate) fn new(governor: &'g MemoryGovernor) -> Self {
-        Self {
-            governor,
-            bytes: 0,
-            charge: None,
-        }
-    }
-
-    fn add(&mut self, bytes: usize) -> Result<(), TraverseError> {
-        self.bytes = self.bytes.saturating_add(bytes);
-        if self.bytes <= UNCHARGED_BYTES {
-            return Ok(());
-        }
-        match &mut self.charge {
-            Some(charge) => charge.try_grow(self.bytes - charge.bytes())?,
-            None => {
-                let owner = MemoryOwner::EagerFrontier;
-                self.charge = Some(self.governor.try_reserve(owner, self.bytes)?);
-            }
-        }
-        Ok(())
     }
 }
 

@@ -6,6 +6,7 @@
 //! runtime wrappers and stored levels add up.
 
 use std::cmp::Ordering;
+use std::mem::size_of;
 
 use grax_core::{
     DatabaseId, EdgeSnapshot, NodeId, NodeSnapshot, PathSnapshot, PropMap, RelTypeId, ResultCell,
@@ -14,6 +15,7 @@ use grax_core::{
 
 use crate::cell::EvalCell;
 use crate::error::TraverseError;
+use crate::held::Staged;
 use crate::preflight::{deeper, value_depth};
 
 /// The `ResultCell` that orders as `cell`: `Empty` is `NULL`, and entities are id-only snapshots
@@ -60,6 +62,56 @@ fn key_at(cell: &EvalCell, db: DatabaseId, depth: usize) -> Result<ResultCell, T
                 .map(|(k, v)| Ok((k.clone(), key_at(v, db, deeper(depth)?)?)))
                 .collect::<Result<_, TraverseError>>()?,
         ),
+    })
+}
+
+/// [`order_key`] of a cell that is not needed after: what it owns moves into the key. `held`, which
+/// counts the cell, counts each new list or map before it is made and no longer counts the old one
+/// once it is gone, so that it ends at what the key holds.
+pub(crate) fn into_order_key(
+    cell: EvalCell,
+    db: DatabaseId,
+    held: &mut Staged<'_>,
+) -> Result<ResultCell, TraverseError> {
+    into_key_at(cell, db, held, 0)
+}
+
+fn into_key_at(
+    cell: EvalCell,
+    db: DatabaseId,
+    held: &mut Staged<'_>,
+    depth: usize,
+) -> Result<ResultCell, TraverseError> {
+    Ok(match cell {
+        EvalCell::Value(v) => {
+            value_depth(&v, depth)?;
+            ResultCell::Value(v)
+        }
+        EvalCell::PathRef { nodes, edges } => ResultCell::Path(PathSnapshot { db, nodes, edges }),
+        EvalCell::List(items) => {
+            let count = items.len();
+            held.add(count.saturating_mul(size_of::<ResultCell>()))?;
+            let keys = items
+                .into_iter()
+                .map(|item| into_key_at(item, db, held, deeper(depth)?))
+                .collect::<Result<_, _>>()?;
+            held.release(count.saturating_mul(size_of::<EvalCell>()));
+            ResultCell::List(keys)
+        }
+        EvalCell::Map(map) => {
+            let count = map.len();
+            let entry = size_of::<String>() + size_of::<ResultCell>();
+            held.add(count.saturating_mul(entry))?;
+            let keys = map
+                .into_iter()
+                .map(|(k, v)| Ok((k, into_key_at(v, db, held, deeper(depth)?)?)))
+                .collect::<Result<_, TraverseError>>()?;
+            let old = size_of::<String>() + size_of::<EvalCell>();
+            held.release(count.saturating_mul(old));
+            ResultCell::Map(keys)
+        }
+        // Nothing to move.
+        other => key_at(&other, db, depth)?,
     })
 }
 

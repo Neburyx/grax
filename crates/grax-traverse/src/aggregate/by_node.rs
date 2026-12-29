@@ -15,13 +15,14 @@ use std::mem::size_of;
 
 use grax_core::{DatabaseId, MemoryGovernor, MemoryOwner, NodeId, Reservation, Value};
 
-use super::parts::GROUPS_PER_CHECK;
+use super::parts::{taking_in, GROUPS_PER_CHECK};
 use super::{ranks_before, Accumulator, AggKind, Aggregate, Group, State};
 use crate::cell::EvalCell;
 use crate::error::TraverseError;
 use crate::exec::ExecCtx;
 use crate::frame::{cell_bytes, Frame};
 use crate::groupkey::GroupKey;
+use crate::held::{Staged, UNCHARGED_BYTES};
 use crate::order;
 use crate::profile::ProfileSink;
 
@@ -116,6 +117,8 @@ impl Partials {
         db: DatabaseId,
         ctx: &ExecCtx<'_, P>,
     ) -> Result<bool, TraverseError> {
+        // Its pairs are charged in the entries that move over, as new ones here.
+        drop(std::mem::take(&mut other.index));
         for (nth, mut partial) in other.table.into_iter().enumerate() {
             if nth % GROUPS_PER_CHECK == 0 {
                 ctx.check_control()?;
@@ -135,14 +138,16 @@ impl Partials {
                     return Ok(false);
                 }
                 other.charge.hand_over(&mut self.charge, bytes);
+                taking_in(ctx.governor);
                 self.index.insert(id, self.table.len());
                 self.table.push(partial);
                 continue;
             };
-            // The values are about to be charged to this side; the rest goes with `other`.
+            // The values' charge comes to this side; the rest goes with `other`.
             if held > 0 {
-                other.charge.shrink(held);
+                other.charge.hand_over(&mut self.charge, held);
             }
+            taking_in(ctx.governor);
             let mine = &mut self.table[at];
             for (i, (acc, theirs)) in mine.accs.iter_mut().zip(partial.accs).enumerate() {
                 if acc.merge(theirs, false, db, &mut self.charge)? {
@@ -164,6 +169,7 @@ impl Partials {
         &mut self,
         node: Option<NodeId>,
         cells: &mut Vec<EvalCell>,
+        held: &mut Staged<'_>,
         kinds: impl Iterator<Item = AggKind> + Clone,
         db: DatabaseId,
     ) -> Result<bool, TraverseError> {
@@ -194,7 +200,7 @@ impl Partials {
                 released += old;
             }
         }
-        if bytes > 0 && !self.grow(bytes) {
+        if bytes > 0 && !self.grow(bytes, held) {
             return Ok(false);
         }
         let at = found.unwrap_or(self.table.len());
@@ -217,9 +223,9 @@ impl Partials {
         Ok(true)
     }
 
-    fn grow(&mut self, bytes: usize) -> bool {
+    fn grow(&mut self, bytes: usize, held: &mut Staged<'_>) -> bool {
         self.charge.bytes().saturating_add(bytes) <= self.limit
-            && self.charge.try_grow(bytes).is_ok()
+            && held.keep(&mut self.charge, bytes).is_ok()
     }
 
     /// Whether, at the sample, the rows share too few nodes for this to be worth going on with.
@@ -272,7 +278,8 @@ impl Accumulator {
         })
     }
 
-    /// Takes in `other`, a fold of other rows of the same group. `earlier` says that what `other`
+    /// Takes in `other`, a fold of other rows of the same group, whose values `reservation` is
+    /// charged for already: what the merge drops is released. `earlier` says that what `other`
     /// holds as its `min`/`max` arrived before what this one holds, which decides a tie as one fold
     /// over all the rows would. Returns whether this one now holds `other`'s.
     pub(super) fn merge(
@@ -281,18 +288,6 @@ impl Accumulator {
         earlier: bool,
         db: DatabaseId,
         reservation: &mut Reservation,
-    ) -> Result<bool, TraverseError> {
-        self.take_in(other, earlier, db, reservation, false)
-    }
-
-    /// [`Accumulator::merge`]; with `paid`, `reservation` holds `other`'s values already.
-    fn take_in(
-        &mut self,
-        other: Accumulator,
-        earlier: bool,
-        db: DatabaseId,
-        reservation: &mut Reservation,
-        paid: bool,
     ) -> Result<bool, TraverseError> {
         match (&mut self.state, other.state) {
             (State::Count(n), State::Count(more)) => {
@@ -345,23 +340,15 @@ impl Accumulator {
                     }
                 };
                 if takes {
-                    if !paid {
-                        reservation.try_grow(cell_bytes(&theirs, 0)?)?;
-                    }
                     if let Some(old) = best.replace(theirs) {
                         reservation.shrink(cell_bytes(&old, 0)?);
                     }
-                } else if paid {
+                } else {
                     reservation.shrink(cell_bytes(&theirs, 0)?);
                 }
                 return Ok(takes);
             }
-            (State::Collect(items), State::Collect(more)) => {
-                for item in more.iter().filter(|_| !paid) {
-                    reservation.try_grow(cell_bytes(item, 0)? + size_of::<EvalCell>())?;
-                }
-                items.extend(more);
-            }
+            (State::Collect(items), State::Collect(more)) => items.extend(more),
             _ => {}
         }
         Ok(false)
@@ -375,10 +362,11 @@ impl<P: ProfileSink> Aggregate<'_, P> {
         slot: usize,
         node: Option<NodeId>,
         frame: &mut Frame,
+        held: &mut Staged<'_>,
     ) -> Result<Vec<EvalCell>, TraverseError> {
         let cell = node.map_or(EvalCell::Value(Value::Null), EvalCell::NodeRef);
         frame.set_slot(slot, cell);
-        self.keys(frame)
+        self.keys(frame, held)
     }
 
     /// The keys of `piece`, in its order, read in node id order. Where the memory for one is
@@ -399,9 +387,13 @@ impl<P: ProfileSink> Aggregate<'_, P> {
         let mut held = 0;
         for at in by_id {
             ctx.check_control()?;
-            let cells = self.keys_of(slot, piece[at].node, frame)?;
+            let mut row = Staged::new(ctx.governor, MemoryOwner::Query);
+            let cells = match self.keys_of(slot, piece[at].node, frame, &mut row) {
+                Err(TraverseError::Resource(_)) => break,
+                cells => cells?,
+            };
             let bytes = keys_bytes(&cells)?;
-            if charge.bytes().saturating_add(bytes) > limit || charge.try_grow(bytes).is_err() {
+            if charge.bytes().saturating_add(bytes) > limit || row.keep(charge, bytes).is_err() {
                 break;
             }
             held += bytes;
@@ -428,6 +420,8 @@ impl<P: ProfileSink> Aggregate<'_, P> {
             unique_key,
         } = by_key;
         let (mut charge, limit) = (partials.charge, partials.limit);
+        // Nothing looks a node up from here on, and its pairs are released with the entries.
+        drop(partials.index);
         let mut entries = partials.table.into_iter();
         // The keys read ahead, one for each of the next entries, and what they are charged.
         let (mut keys, mut held) = (Vec::new().into_iter(), 0);
@@ -452,16 +446,35 @@ impl<P: ProfileSink> Aggregate<'_, P> {
                 values += acc.held_bytes()?;
             }
             let mut bytes = entry_bytes(partial.accs.len()) - merge_bytes(partial.accs.len());
+            // Keys read ahead are the row's from here. The charge of large ones goes with them;
+            // small ones are released, as a row's are not charged, but the row still counts them.
+            let (mut own, mut small) = (0, 0);
             if read_ahead {
-                let own = keys_bytes(&cells)?;
-                bytes += own;
+                own = keys_bytes(&cells)?;
                 held -= own;
+            }
+            if own <= UNCHARGED_BYTES {
+                small = std::mem::take(&mut own);
+                bytes += small;
             }
             charge.shrink(bytes);
             // A group refused while keys are held takes their room and is tried again.
             let group = loop {
+                let mut row = Staged::new(ctx.governor, MemoryOwner::Query);
+                if own > 0 {
+                    row.take(&mut charge, std::mem::take(&mut own))?;
+                }
+                row.add(std::mem::take(&mut small))?;
                 if cells.is_empty() {
-                    cells = self.keys_of(slot, partial.node, frame)?;
+                    match self.keys_of(slot, partial.node, frame, &mut row) {
+                        Err(TraverseError::Resource(_)) if held > 0 => {
+                            keys = Vec::new().into_iter();
+                            charge.shrink(held);
+                            (held, ahead) = (0, false);
+                            continue;
+                        }
+                        read => cells = read?,
+                    }
                 }
                 let alone = unique_key
                     .and_then(|key| cells.get(key))
@@ -470,14 +483,15 @@ impl<P: ProfileSink> Aggregate<'_, P> {
                 tests::at_open(ctx.governor);
                 let cells = std::mem::take(&mut cells);
                 let opened = if alone {
-                    self.push(cells, 0, table, reservation)
+                    self.push(cells, 0, Some(&mut row), table, reservation)
                 } else {
-                    self.open(cells, index, table, reservation)
+                    self.open(cells, Some(&mut row), index, table, reservation)
                 };
                 match opened {
                     Err(TraverseError::Resource(_)) if held > 0 => {
+                        keys = Vec::new().into_iter();
                         charge.shrink(held);
-                        (keys, held, ahead) = (Vec::new().into_iter(), 0, false);
+                        (held, ahead) = (0, false);
                     }
                     opened => {
                         #[cfg(any(test, feature = "control-test"))]
@@ -486,7 +500,8 @@ impl<P: ProfileSink> Aggregate<'_, P> {
                     }
                 }
             };
-            // What the partial's values are charged goes with them: merging takes no more room.
+            // The values move over with their charge, so merging them needs no new room; only
+            // opening the group did.
             charge.hand_over(reservation, values);
             if since.len() <= group {
                 since.resize_with(group + 1, || vec![u64::MAX; partial.since.len()]);
@@ -495,7 +510,7 @@ impl<P: ProfileSink> Aggregate<'_, P> {
                 let row = partial.since.get(i).copied().unwrap_or_default();
                 let held = since[group].get(i).copied().unwrap_or_default();
                 let acc = &mut table[group].accs[i];
-                if acc.take_in(other, row < held, self.db, reservation, true)? {
+                if acc.merge(other, row < held, self.db, reservation)? {
                     since[group][i] = row;
                 }
             }
@@ -521,6 +536,7 @@ impl<P: ProfileSink> Aggregate<'_, P> {
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::mem::size_of;
     use std::rc::Rc;
 
     use grax_core::{
@@ -534,6 +550,8 @@ mod tests {
     use crate::error::TraverseError;
     use crate::exec::{Caps, ExecCtx, OpId, Operator};
     use crate::frame::Frame;
+    use crate::groupkey::KeyCell;
+    use crate::held::Staged;
     use crate::profile::{NoProfile, ProfileSink};
 
     thread_local! {
@@ -708,7 +726,10 @@ mod tests {
                             EvalCell::Value(Value::List(items))
                         }
                         Some((from, len)) if id.0 >= from => {
-                            EvalCell::Value(Value::Str(format!("{:0len$}", id.0)))
+                            // Longer than a format width goes.
+                            let id = id.0.to_string();
+                            let zeros = "0".repeat(len.saturating_sub(id.len()));
+                            EvalCell::Value(Value::Str(zeros + &id))
                         }
                         Some(_) => EvalCell::Value(Value::Int(0)),
                         None => EvalCell::Value(Value::Int((id.0 % 5) as i64)),
@@ -1174,7 +1195,8 @@ mod tests {
             let mut part = super::Partials::part(&governor, limit).unwrap();
             let mut cells = vec![EvalCell::Value(Value::Str(name.into()))];
             let kinds = [AggKind::Max].into_iter();
-            let fitted = part.fold(Some(NodeId(1)), &mut cells, kinds, db);
+            let mut none = Staged::new(&governor, MemoryOwner::Query);
+            let fitted = part.fold(Some(NodeId(1)), &mut cells, &mut none, kinds, db);
             assert!(fitted.unwrap());
             part
         };
@@ -1182,5 +1204,91 @@ mod tests {
         assert!(mine.absorb(part("b", 4_000), db, &ctx).unwrap());
         let long = part(&"c".repeat(3_900), 8_000);
         assert!(!mine.absorb(long, db, &ctx).unwrap());
+    }
+
+    #[test]
+    fn each_argument_is_charged_before_the_next_is_evaluated() {
+        const LONG: usize = 70 << 10;
+        let governor = MemoryGovernor::new(1 << 22);
+        let ctx = ExecCtx::new(&NoProfile, &governor, Caps::default());
+        let text = |c: &str| EvalCell::Value(Value::Str(c.repeat(LONG)));
+        // The second row's value is the lower one, which `max` drops.
+        let rows = [(Some(1), text("b")), (Some(1), text("a"))];
+        let seen = RefCell::new(Vec::new());
+        let sampled = || AggColumn {
+            kind: AggKind::Max,
+            arg: Some(Box::new(|frame: &Frame| {
+                seen.borrow_mut().push(governor.in_use());
+                Ok(frame.get(1).clone())
+            })),
+            out_slot: 3,
+        };
+        let key = GroupColumn {
+            key: Box::new(|frame: &Frame| Ok(frame.get(0).clone())),
+            out_slot: 2,
+        };
+        let input = Box::new(Rows(rows.iter()));
+        let aggs = vec![sampled(), sampled()];
+        let db = DatabaseId(0);
+        let mut op = Aggregate::new(OpId(1), input, vec![key], aggs, db).grouping_by_node(0);
+        let mut frame = Frame::new(4, 0);
+        assert!(Operator::<NoProfile>::next(&mut op, &mut frame, &ctx).unwrap());
+        let seen = seen.borrow();
+        assert_eq!(seen.len(), 4);
+        for row in seen.chunks(2) {
+            // The places of both, and what the first holds.
+            assert_eq!(
+                row[1] - row[0],
+                2 * size_of::<EvalCell>() + LONG,
+                "{seen:?}"
+            );
+        }
+        drop(op);
+        assert_eq!(governor.in_use(), 0);
+    }
+
+    #[test]
+    fn a_long_key_read_ahead_stays_charged_until_its_group_takes_it() {
+        const LONG: usize = 70 << 10;
+        // Free as the group opens: the copy that looks it up and the group's own few bytes, and
+        // not the key a second time.
+        LEFT_AT_OPEN.set(Some(LONG + 2_000));
+        let rows = [(Some(1), EvalCell::Value(Value::Int(1)))];
+        let watch = Watch {
+            long_keys: Some((0, LONG)),
+            ..Watch::default()
+        };
+        let got = run(
+            &rows,
+            &[AggKind::CountStar],
+            Some(SAMPLE_ROWS),
+            1 << 22,
+            watch,
+        );
+        assert_eq!(got.expect("the group opens").len(), 1);
+    }
+
+    #[test]
+    fn a_key_read_ahead_counts_with_the_copy_that_looks_it_up() {
+        // Neither is charged by itself; the two are.
+        const LONG: usize = 40 << 10;
+        LEFT_AT_OPEN.set(Some(LONG + 2_000));
+        let rows = [(Some(1), EvalCell::Value(Value::Int(1)))];
+        let watch = Watch {
+            long_keys: Some((0, LONG)),
+            ..Watch::default()
+        };
+        let got = run(
+            &rows,
+            &[AggKind::CountStar],
+            Some(SAMPLE_ROWS),
+            1 << 22,
+            watch,
+        );
+        let both = size_of::<EvalCell>() + size_of::<KeyCell>() + 2 * LONG;
+        assert!(
+            matches!(&got, Err(TraverseError::Resource(limit)) if limit.requested == both),
+            "{got:?}"
+        );
     }
 }

@@ -8,6 +8,7 @@ use crate::error::TraverseError;
 use crate::exec::{ExecCtx, OpId, Operator, Pace};
 use crate::frame::Frame;
 use crate::groupkey::GroupKey;
+use crate::held::Staged;
 use crate::profile::ProfileSink;
 
 /// Yields each row whose key over `slots` has not been seen, leaving the frame as its input wrote
@@ -45,7 +46,8 @@ impl<P: ProfileSink> Distinct<'_, P> {
             if !input.next(frame, ctx)? {
                 return Ok(false);
             }
-            let (key, bytes) = GroupKey::of(frame, &self.slots)?;
+            let mut held = Staged::new(ctx.governor, MemoryOwner::Query);
+            let (key, bytes) = GroupKey::of(frame, &self.slots, Some(&mut held))?;
             if self.seen.contains(&key) {
                 continue;
             }
@@ -53,7 +55,7 @@ impl<P: ProfileSink> Distinct<'_, P> {
                 Some(reservation) => reservation,
                 slot => slot.insert(ctx.governor.try_reserve(MemoryOwner::Query, 0)?),
             };
-            reservation.try_grow(bytes)?;
+            held.keep(reservation, bytes)?;
             self.seen.insert(key);
             ctx.profile().record_row(self.id);
             return Ok(true);
@@ -103,10 +105,12 @@ mod tests {
     use crate::exec::{Caps, ExecCtx, OpId, Operator};
     use crate::frame::Frame;
     use crate::groupkey::GroupKey;
+    use crate::groupkey::KeyCell;
     use crate::pipe::{Filter, Limit, Predicate};
     use crate::profile::{CollectProfile, ProfileSink};
     use crate::scan::AllNodesScan;
     use crate::test_ops::Failing;
+    use crate::test_ops::{assert_err, refused};
 
     const SRC: OpId = OpId(0);
     const DISTINCT: OpId = OpId(1);
@@ -175,7 +179,7 @@ mod tests {
         for (slot, c) in cells.into_iter().enumerate() {
             frame.set_slot(slot, c);
         }
-        GroupKey::of(&frame, &slots).expect("key").1
+        GroupKey::of(&frame, &slots, None).expect("key").1
     }
 
     #[test]
@@ -423,5 +427,41 @@ mod tests {
         frame.set_slot(0, int(7));
         assert!(!distinct.next(&mut frame, &ctx).expect("past the end"));
         assert!(matches!(frame.get(0), EvalCell::Value(Value::Int(7))));
+    }
+
+    #[test]
+    fn a_key_is_charged_as_it_is_built() {
+        const LONG: usize = 70 << 10;
+        // Room for the key's first copy of the value and not for its second.
+        let first = 3 * size_of::<KeyCell>() + LONG;
+        let cap = first + LONG - 1;
+        let gov = MemoryGovernor::new(cap);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let (src, _) = scripted(column(vec![v(Value::Str("k".repeat(LONG)))]));
+        let mut distinct = Distinct::new(DISTINCT, Box::new(src), vec![0, 0, 0]);
+        let mut frame = Frame::new(1, 0);
+        let got = Operator::<CollectProfile>::next(&mut distinct, &mut frame, &ctx);
+        assert_err(&got, &refused(LONG, cap));
+        assert_eq!(gov.in_use(), 0);
+    }
+
+    #[test]
+    fn a_duplicate_row_s_key_is_charged_too() {
+        const LONG: usize = 70 << 10;
+        // Room for the key that is kept, and not for the same one made again.
+        let kept = size_of::<KeyCell>() + LONG;
+        let cap = 2 * kept - 1;
+        let gov = MemoryGovernor::new(cap);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let long = v(Value::Str("k".repeat(LONG)));
+        let (src, _) = scripted(column(vec![long.clone(), long]));
+        let mut distinct = Distinct::new(DISTINCT, Box::new(src), vec![0]);
+        let mut frame = Frame::new(1, 0);
+        let mut next = || Operator::<CollectProfile>::next(&mut distinct, &mut frame, &ctx);
+        assert!(next().expect("the first row"));
+        assert_err(&next(), &refused(kept, cap));
+        assert_eq!(gov.in_use(), 0);
     }
 }

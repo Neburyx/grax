@@ -10,6 +10,19 @@ use crate::error::TraverseError;
 use crate::exec::{ExecCtx, Operator};
 use crate::groupkey::GroupKey;
 
+#[cfg(test)]
+thread_local! {
+    /// What the governor held each time a group of a part had had its charge moved.
+    pub(super) static TAKING_IN: std::cell::RefCell<Vec<usize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Where a test looks at the governor in the middle of taking a part in.
+pub(super) fn taking_in(_governor: &MemoryGovernor) {
+    #[cfg(test)]
+    TAKING_IN.with_borrow_mut(|seen| seen.push(_governor.in_use()));
+}
+
 /// Taking a part in looks at cancel and the deadline once in so many groups.
 pub(super) const GROUPS_PER_CHECK: usize = 1024;
 
@@ -88,6 +101,7 @@ impl<'t, P> Aggregate<'t, P> {
         if self.groups.is_empty() {
             self.open(
                 Vec::new(),
+                None,
                 &mut folded.index,
                 &mut folded.table,
                 &mut folded.reservation,
@@ -121,8 +135,9 @@ impl<'t, P> Aggregate<'t, P> {
     }
 
     /// Takes `part`, the fold of the rows that follow those of `into`, into `into`. `false` when
-    /// the memory is refused; `into` is then of no further use. What `part` holds for a group is
-    /// given back before `into` is charged for it, and `ctx` can stop it on the way.
+    /// the memory is refused; `into` is then of no further use. What `part` is charged for a group
+    /// moves to `into`, and what of it is a duplicate is released once dropped; `ctx` can stop it
+    /// on the way.
     pub fn absorb(
         &self,
         into: &mut Folded,
@@ -133,23 +148,36 @@ impl<'t, P> Aggregate<'t, P> {
         match (&mut into.partials, part.partials) {
             (Some((_, mine)), Some((_, theirs))) => mine.absorb(theirs, self.db, ctx),
             (None, None) => {
+                // Its room in the part's charge is what the same keys made again here take.
+                drop(std::mem::take(&mut part.index));
                 for (nth, group) in part.table.into_iter().enumerate() {
                     if nth % GROUPS_PER_CHECK == 0 {
                         ctx.check_control()?;
                     }
-                    let (key, indexed) = Self::indexed(&group.keys)?;
-                    let mut held = self.group_bytes(&group.keys, indexed)?;
+                    let (key, indexed) = Self::indexed(&group.keys, None)?;
+                    let bytes = self.group_bytes(&group.keys, indexed)?;
+                    let mut values = 0usize;
                     for acc in &group.accs {
-                        held = held.saturating_add(acc.held_bytes()?);
+                        values = values.saturating_add(acc.held_bytes()?);
                     }
-                    part.reservation.shrink(held);
-                    let at = self.open_indexed(
-                        (key, indexed),
-                        group.keys,
-                        &mut into.index,
-                        &mut into.table,
-                        &mut into.reservation,
-                    )?;
+                    // Handed over, not released and charged again: the threads are charging
+                    // meanwhile.
+                    part.reservation.hand_over(&mut into.reservation, values);
+                    let at = match into.index.get(&key) {
+                        Some(&at) => {
+                            taking_in(ctx.governor);
+                            drop((key, group.keys));
+                            part.reservation.shrink(bytes);
+                            at
+                        }
+                        None => {
+                            part.reservation.hand_over(&mut into.reservation, bytes);
+                            taking_in(ctx.governor);
+                            let at = self.add_group(group.keys, &mut into.table);
+                            into.index.insert(key, at);
+                            at
+                        }
+                    };
                     for (mine, theirs) in into.table[at].accs.iter_mut().zip(group.accs) {
                         mine.merge(theirs, false, self.db, &mut into.reservation)?;
                     }

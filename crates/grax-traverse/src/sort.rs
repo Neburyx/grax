@@ -9,8 +9,9 @@ use grax_core::{DatabaseId, MemoryOwner, Reservation, ResultCell, RowBatch};
 
 use crate::error::TraverseError;
 use crate::exec::{ExecCtx, OpId, Operator};
-use crate::frame::{Frame, FrameSnapshot};
-use crate::order::order_key;
+use crate::frame::{cell_size, Frame, FrameSnapshot};
+use crate::held::Staged;
+use crate::order::into_order_key;
 use crate::pipe::ProjectFn;
 use crate::profile::ProfileSink;
 
@@ -90,9 +91,9 @@ impl<'t, P> Sort<'t, P> {
 const LEAST_SLACK: usize = 16;
 
 impl<P: ProfileSink> Sort<'_, P> {
-    /// Per row: control is checked before the pull; the keys are evaluated, converted (the depth
-    /// check) and measured with the frame, the bytes reserved, and only then the frame snapshotted
-    /// and buffered.
+    /// Per row: control is checked before the pull; each key is evaluated and converted (the depth
+    /// check) before the next, a large one charged as it goes; the keys and the frame are measured,
+    /// the bytes reserved, and only then the frame snapshotted and buffered.
     fn drain(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<(), TraverseError> {
         let Some(mut input) = self.input.take() else {
             return Ok(());
@@ -107,10 +108,17 @@ impl<P: ProfileSink> Sort<'_, P> {
             if !input.next(frame, ctx)? {
                 break;
             }
+            // Each key is charged as it is made, also for a row that is then dropped.
+            let mut held = Staged::new(ctx.governor, MemoryOwner::Query);
+            held.add(self.columns.len() * size_of::<ResultCell>())?;
             let keys = self
                 .columns
                 .iter()
-                .map(|col| order_key(&(col.key)(&*frame)?, self.db))
+                .map(|col| {
+                    let cell = (col.key)(&*frame)?;
+                    held.add(cell_size(&cell))?;
+                    into_order_key(cell, self.db, &mut held)
+                })
                 .collect::<Result<Vec<_>, TraverseError>>()?;
             // A later row loses a tie, so it has to come strictly before.
             let beaten = cut
@@ -121,7 +129,7 @@ impl<P: ProfileSink> Sort<'_, P> {
             if beaten {
                 continue;
             }
-            admit(frame, keys, &mut reservation, &mut buffered)?;
+            admit(frame, keys, held, &mut reservation, &mut buffered)?;
             if buffered.len() >= full {
                 self.order(&mut buffered, &mut reservation)?;
                 cut = true;
@@ -184,6 +192,7 @@ impl<P: ProfileSink> Sort<'_, P> {
 fn admit(
     frame: &Frame,
     keys: Vec<ResultCell>,
+    mut held: Staged<'_>,
     reservation: &mut Reservation,
     buffered: &mut Vec<Entry>,
 ) -> Result<(), TraverseError> {
@@ -193,7 +202,7 @@ fn admit(
         .measured_bytes()?
         .saturating_add(key_bytes)
         .saturating_add(size_of::<Entry>());
-    reservation.try_grow(bytes)?;
+    held.keep(reservation, bytes)?;
     buffered.push(Entry {
         keys,
         snapshot: frame.snapshot(),
@@ -249,6 +258,7 @@ mod tests {
     use crate::error::TraverseError;
     use crate::exec::{Caps, ExecCtx, OpId, Operator};
     use crate::frame::{Frame, TrailEdge};
+    use crate::held::Staged;
     use crate::order::tests::{depth_shapes, is_depth_cap};
     use crate::pipe::ProjectFn;
     use crate::profile::{CollectProfile, ProfileSink};
@@ -865,12 +875,14 @@ mod tests {
         let mut buffered = Vec::new();
         let gov = MemoryGovernor::new(keyed("a") - 1);
         let mut refusing = gov.try_reserve(MemoryOwner::Query, 0).expect("reserve");
-        let got = admit(&frame, keys.clone(), &mut refusing, &mut buffered);
+        let held = Staged::new(&gov, MemoryOwner::Query);
+        let got = admit(&frame, keys.clone(), held, &mut refusing, &mut buffered);
         assert_err(&got, &refused(keyed("a"), keyed("a") - 1));
         assert!(buffered.is_empty(), "nothing buffered");
         let gov = MemoryGovernor::new(keyed("a"));
         let mut admitting = gov.try_reserve(MemoryOwner::Query, 0).expect("reserve");
-        admit(&frame, keys, &mut admitting, &mut buffered).expect("admitted");
+        let held = Staged::new(&gov, MemoryOwner::Query);
+        admit(&frame, keys, held, &mut admitting, &mut buffered).expect("admitted");
         assert_eq!(buffered.len(), 1);
         assert_eq!((buffered[0].bytes, gov.in_use()), (keyed("a"), keyed("a")));
     }
@@ -1020,5 +1032,50 @@ mod tests {
             frame.measured_bytes().expect("measure") + size_of::<Entry>(),
             "the converted key was dropped as the row left"
         );
+    }
+
+    #[test]
+    fn each_key_is_charged_before_the_next_is_evaluated() {
+        const LONG: usize = 70 << 10;
+        const ITEMS: usize = 3_000;
+        // A string moves into its key; a list is made again, and only the new one stays counted.
+        let text = s(&"k".repeat(LONG));
+        let list = EvalCell::List(vec![int(1); ITEMS]);
+        let listed = ITEMS * size_of::<ResultCell>();
+        for (cell, least, rows) in [(text, LONG, 20), (list, listed, 1)] {
+            let gov = MemoryGovernor::new(1 << 23);
+            let profile = CollectProfile::new(2);
+            let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+            let seen = std::cell::RefCell::new(Vec::new());
+            let sampled = |from: usize| SortColumn {
+                key: Box::new({
+                    let (seen, gov) = (&seen, &gov);
+                    move |frame: &Frame| {
+                        seen.borrow_mut().push(gov.in_use());
+                        Ok(frame.get(from).clone())
+                    }
+                }),
+                descending: false,
+            };
+            let src = Scripted {
+                rows: vec![vec![cell, int(1)]; rows].into(),
+                trails: false,
+                k: 0,
+                pulls: Rc::new(Cell::new(0)),
+                _alive: Rc::new(()),
+            };
+            let columns = vec![sampled(0), sampled(1)];
+            // With 20 rows and one kept, the last ones lose to it and are dropped.
+            let mut op = Sort::new(SORT, Box::new(src), columns, DB).keeping(1);
+            let mut frame = Frame::new(4, 16);
+            assert!(Operator::<CollectProfile>::next(&mut op, &mut frame, &ctx).expect("row"));
+            let seen = seen.borrow();
+            assert_eq!(seen.len(), 2 * rows);
+            for row in seen.chunks(2) {
+                // The places of both keys, and the first key.
+                let held = 2 * size_of::<ResultCell>() + least;
+                assert_eq!(row[1] - row[0], held, "{seen:?}");
+            }
+        }
     }
 }

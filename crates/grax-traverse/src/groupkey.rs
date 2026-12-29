@@ -14,6 +14,7 @@ use grax_core::{EdgeId, NodeId, Value};
 use crate::cell::EvalCell;
 use crate::error::TraverseError;
 use crate::frame::Frame;
+use crate::held::Staged;
 use crate::preflight::deeper;
 
 /// A non-container scalar under the grouping regime (`1 ≡ 1.0`, `NaN ≡ NaN`, `NULL ≡ NULL`).
@@ -51,39 +52,59 @@ pub(crate) struct GroupKey(Vec<KeyCell>);
 impl GroupKey {
     /// The key over `slots` in the given order, with its owned byte measure. Nesting past
     /// `MAX_RESULT_NESTING_DEPTH` is refused before the deeper level is visited.
-    pub(crate) fn of(frame: &Frame, slots: &[usize]) -> Result<(Self, usize), TraverseError> {
-        Self::of_cells(slots.iter().map(|&slot| frame.get(slot)))
+    pub(crate) fn of(
+        frame: &Frame,
+        slots: &[usize],
+        held: Option<&mut Staged<'_>>,
+    ) -> Result<(Self, usize), TraverseError> {
+        Self::of_cells(slots.iter().map(|&slot| frame.get(slot)), held)
     }
 
     /// The key over `cells` in order, as [`GroupKey::of`] builds it from slots.
+    /// With `held`, each part of the key is charged to it before it is copied; without, the caller
+    /// has charged the key already.
     pub(crate) fn of_cells<'a>(
         cells: impl ExactSizeIterator<Item = &'a EvalCell>,
+        held: Option<&mut Staged<'_>>,
     ) -> Result<(Self, usize), TraverseError> {
-        let mut bytes = cells.len().saturating_mul(size_of::<KeyCell>());
+        let mut bytes = Measure { bytes: 0, held };
+        bytes.add(cells.len().saturating_mul(size_of::<KeyCell>()))?;
         let cells = cells
             .map(|c| cell(c, 0, &mut bytes))
             .collect::<Result<_, _>>()?;
-        Ok((Self(cells), bytes))
+        Ok((Self(cells), bytes.bytes))
     }
 }
 
-fn add(bytes: &mut usize, n: usize) {
-    *bytes = bytes.saturating_add(n);
+/// What a key being built takes.
+struct Measure<'h, 'g> {
+    bytes: usize,
+    held: Option<&'h mut Staged<'g>>,
 }
 
-fn cell(c: &EvalCell, depth: usize, bytes: &mut usize) -> Result<KeyCell, TraverseError> {
+impl Measure<'_, '_> {
+    fn add(&mut self, n: usize) -> Result<(), TraverseError> {
+        self.bytes = self.bytes.saturating_add(n);
+        match &mut self.held {
+            Some(held) => held.add(n),
+            None => Ok(()),
+        }
+    }
+}
+
+fn cell(c: &EvalCell, depth: usize, bytes: &mut Measure<'_, '_>) -> Result<KeyCell, TraverseError> {
     Ok(match c {
         EvalCell::Empty => KeyCell::Empty,
         EvalCell::Value(v) => value(v, depth, bytes)?,
         EvalCell::NodeRef(id) => KeyCell::Node(*id),
         EvalCell::EdgeRef(id) => KeyCell::Edge(*id),
         EvalCell::PathRef { nodes, edges } => {
-            add(bytes, nodes.len().saturating_mul(size_of::<NodeId>()));
-            add(bytes, edges.len().saturating_mul(size_of::<EdgeId>()));
+            bytes.add(nodes.len().saturating_mul(size_of::<NodeId>()))?;
+            bytes.add(edges.len().saturating_mul(size_of::<EdgeId>()))?;
             KeyCell::Path(nodes.clone(), edges.clone())
         }
         EvalCell::List(items) => {
-            add(bytes, items.len().saturating_mul(size_of::<KeyCell>()));
+            bytes.add(items.len().saturating_mul(size_of::<KeyCell>()))?;
             KeyCell::List(
                 items
                     .iter()
@@ -94,7 +115,7 @@ fn cell(c: &EvalCell, depth: usize, bytes: &mut usize) -> Result<KeyCell, Traver
         EvalCell::Map(map) => KeyCell::Map(
             map.iter()
                 .map(|(k, v)| {
-                    add(bytes, map_entry_bytes(k));
+                    bytes.add(map_entry_bytes(k))?;
                     Ok((k.clone(), cell(v, deeper(depth)?, bytes)?))
                 })
                 .collect::<Result<_, TraverseError>>()?,
@@ -102,10 +123,10 @@ fn cell(c: &EvalCell, depth: usize, bytes: &mut usize) -> Result<KeyCell, Traver
     })
 }
 
-fn value(v: &Value, depth: usize, bytes: &mut usize) -> Result<KeyCell, TraverseError> {
+fn value(v: &Value, depth: usize, bytes: &mut Measure<'_, '_>) -> Result<KeyCell, TraverseError> {
     Ok(match v {
         Value::List(items) => {
-            add(bytes, items.len().saturating_mul(size_of::<KeyCell>()));
+            bytes.add(items.len().saturating_mul(size_of::<KeyCell>()))?;
             KeyCell::List(
                 items
                     .iter()
@@ -116,13 +137,13 @@ fn value(v: &Value, depth: usize, bytes: &mut usize) -> Result<KeyCell, Traverse
         Value::Map(map) => KeyCell::Map(
             map.iter()
                 .map(|(k, item)| {
-                    add(bytes, map_entry_bytes(k));
+                    bytes.add(map_entry_bytes(k))?;
                     Ok((k.clone(), value(item, deeper(depth)?, bytes)?))
                 })
                 .collect::<Result<_, TraverseError>>()?,
         ),
         scalar => {
-            add(bytes, value_extra_bytes(scalar));
+            bytes.add(value_extra_bytes(scalar))?;
             KeyCell::Scalar(GroupValue(scalar.clone()))
         }
     })
@@ -154,7 +175,7 @@ mod tests {
             frame.set_slot(slot, c.clone());
         }
         let slots: Vec<usize> = (0..cells.len()).collect();
-        GroupKey::of(&frame, &slots)
+        GroupKey::of(&frame, &slots, None)
     }
 
     fn key(c: EvalCell) -> GroupKey {
@@ -254,11 +275,11 @@ mod tests {
         frame.set_slot(0, v(Value::Int(1)));
         frame.set_slot(1, v(Value::Int(2)));
         frame.set_slot(2, v(Value::Int(3)));
-        let (k01, _) = GroupKey::of(&frame, &[0, 1]).expect("key");
-        let (k10, _) = GroupKey::of(&frame, &[1, 0]).expect("key");
+        let (k01, _) = GroupKey::of(&frame, &[0, 1], None).expect("key");
+        let (k10, _) = GroupKey::of(&frame, &[1, 0], None).expect("key");
         assert_ne!(k01, k10);
         frame.set_slot(2, v(Value::Int(9)));
-        assert_eq!(GroupKey::of(&frame, &[0, 1]).expect("key").0, k01);
+        assert_eq!(GroupKey::of(&frame, &[0, 1], None).expect("key").0, k01);
     }
 
     fn runtime_wrapped(levels: usize, inner: EvalCell) -> EvalCell {

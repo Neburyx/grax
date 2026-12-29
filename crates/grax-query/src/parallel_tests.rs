@@ -213,10 +213,11 @@ fn run_charging(
     let prepared = prepare_statement(&parse_statement(src).unwrap(), &read).unwrap();
     let topology = StoreProductTopology::new(read);
     let catalog = RefCatalog::new(topology.read());
-    let params = HashMap::from([(
-        "years".to_owned(),
-        Value::List(vec![Value::Int(1901), Value::Int(1905)]),
-    )]);
+    let years = Value::List(vec![Value::Int(1901), Value::Int(1905)]);
+    let params = HashMap::from([
+        ("years".to_owned(), years),
+        ("long".to_owned(), Value::Str("x".repeat(70 << 10))),
+    ]);
     PARTS.set(0);
     execute_on_threads(
         threads,
@@ -636,6 +637,46 @@ fn memory_refused_to_the_parts_gives_the_answer_of_one_thread() {
             fell_back > 0 && answered > fell_back,
             "{answered} {fell_back}"
         );
+    });
+}
+
+/// One row's first key is long enough to be charged, and its second takes far more while it is
+/// made. A limit that has room for the second alone is refused, by the first's charge.
+///
+/// It shows that a split statement is refused for that charge and leaves nothing charged, and not
+/// whether a worker or the thread that takes over made it.
+#[test]
+fn a_thread_charges_a_row_s_key_while_it_makes_the_next_and_leaves_nothing() {
+    films(|db| {
+        LEADING.set(Some(16));
+        let four = format!("({})", ["$long"; 4].join(" + "));
+        let joined = [four.as_str(); 4].join(" + ");
+        // Person 400 made one film of 1906.
+        let statement = |first: &str| {
+            format!(
+                "MATCH (p:Person)-[:MADE]->(f:Film) RETURN \
+                 CASE WHEN p.code = 400 AND f.year = 1906 THEN {first} ELSE f.year END AS a, \
+                 CASE WHEN p.code = 400 AND f.year = 1906 \
+                     THEN ({joined}) STARTS WITH 'y' ELSE false END AS b, \
+                 count(*)"
+            )
+        };
+        // What one thread takes where the first key holds nothing. Threads take a little more.
+        let roomy = MemoryGovernor::new(1 << 26);
+        run_charging(db, &statement("''"), 1, &roomy, None).unwrap();
+        let governor = MemoryGovernor::new(roomy.peak() + 2 * (70 << 10));
+        SEEN.set((0, 0, 0));
+        REFUSALS.set(0);
+        let error = run_charging(db, &statement(&four), 4, &governor, None).unwrap_err();
+        assert!(
+            matches!(error, ExecError::Traverse(TraverseError::Resource(_))),
+            "{error}"
+        );
+        // The split fold was refused, and so was the one thread that took over.
+        assert!(SEEN.get().0 > 0, "not split");
+        assert_eq!(REFUSALS.get(), 1);
+        assert_eq!(governor.in_use(), 0);
+        LEADING.set(None);
     });
 }
 

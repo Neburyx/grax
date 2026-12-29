@@ -6,13 +6,14 @@ use std::collections::{HashMap, VecDeque};
 use std::mem::size_of;
 use std::rc::Rc;
 
-use grax_core::{DatabaseId, Reservation, Value};
+use grax_core::{DatabaseId, MemoryOwner, Reservation, Value};
 
 use crate::cell::EvalCell;
 use crate::error::TraverseError;
 use crate::exec::{ExecCtx, OpId, Operator};
-use crate::frame::{cell_bytes, Frame};
+use crate::frame::{cell_bytes, cell_size, Frame};
 use crate::groupkey::GroupKey;
+use crate::held::{keep, Staged};
 use crate::order;
 use crate::pipe::ProjectFn;
 use crate::profile::ProfileSink;
@@ -165,13 +166,14 @@ impl Accumulator {
         &mut self,
         cell: EvalCell,
         db: DatabaseId,
+        held: Option<&mut Staged<'_>>,
         reservation: &mut Reservation,
     ) -> Result<(), TraverseError> {
         let stores = self.stores(&cell, db)?;
         let mut released = 0;
         if stores {
             let (added, old) = self.store_delta(&cell)?;
-            reservation.try_grow(added)?;
+            keep(held, reservation, added)?;
             released = old;
         }
         self.commit(cell, stores)?;
@@ -357,40 +359,33 @@ impl<'t, P> Aggregate<'t, P> {
 }
 
 impl<P> Aggregate<'_, P> {
-    /// The index of `keys`' group, opened and charged first if it is new.
+    /// The index of `keys`' group, opened and charged first if it is new. `held` is what their
+    /// row has charged.
     fn open(
         &self,
         keys: Vec<EvalCell>,
+        mut held: Option<&mut Staged<'_>>,
         index: &mut HashMap<GroupKey, usize>,
         table: &mut Vec<Group>,
         reservation: &mut Reservation,
     ) -> Result<usize, TraverseError> {
-        let indexed = Self::indexed(&keys)?;
-        self.open_indexed(indexed, keys, index, table, reservation)
-    }
-
-    /// The key that finds `keys`' group, and the bytes finding it by that key takes.
-    fn indexed(keys: &[EvalCell]) -> Result<(GroupKey, usize), TraverseError> {
-        let (key, key_bytes) = GroupKey::of_cells(keys.iter())?;
-        let indexed = key_bytes.saturating_add(size_of::<(GroupKey, usize)>());
-        Ok((key, indexed))
-    }
-
-    /// [`Aggregate::open`] with the key already made.
-    fn open_indexed(
-        &self,
-        (key, indexed): (GroupKey, usize),
-        keys: Vec<EvalCell>,
-        index: &mut HashMap<GroupKey, usize>,
-        table: &mut Vec<Group>,
-        reservation: &mut Reservation,
-    ) -> Result<usize, TraverseError> {
+        let (key, indexed) = Self::indexed(&keys, held.as_deref_mut())?;
         if let Some(&at) = index.get(&key) {
             return Ok(at);
         }
-        let at = self.push(keys, indexed, table, reservation)?;
+        let at = self.push(keys, indexed, held, table, reservation)?;
         index.insert(key, at);
         Ok(at)
+    }
+
+    /// The key that finds `keys`' group, and the bytes finding it by that key takes.
+    fn indexed(
+        keys: &[EvalCell],
+        held: Option<&mut Staged<'_>>,
+    ) -> Result<(GroupKey, usize), TraverseError> {
+        let (key, key_bytes) = GroupKey::of_cells(keys.iter(), held)?;
+        let indexed = key_bytes.saturating_add(size_of::<(GroupKey, usize)>());
+        Ok((key, indexed))
     }
 
     /// Opens and charges a group of `keys`, `indexed` being what finding it by them takes.
@@ -398,13 +393,19 @@ impl<P> Aggregate<'_, P> {
         &self,
         keys: Vec<EvalCell>,
         indexed: usize,
+        held: Option<&mut Staged<'_>>,
         table: &mut Vec<Group>,
         reservation: &mut Reservation,
     ) -> Result<usize, TraverseError> {
-        reservation.try_grow(self.group_bytes(&keys, indexed)?)?;
+        keep(held, reservation, self.group_bytes(&keys, indexed)?)?;
+        Ok(self.add_group(keys, table))
+    }
+
+    /// A group of `keys`, charged by the caller.
+    fn add_group(&self, keys: Vec<EvalCell>, table: &mut Vec<Group>) -> usize {
         let accs = self.aggs.iter().map(|a| Accumulator::new(a.kind)).collect();
         table.push(Group { keys, accs });
-        Ok(table.len() - 1)
+        table.len() - 1
     }
 
     /// What a new group of `keys` is charged.
@@ -460,14 +461,12 @@ impl<P: ProfileSink> Aggregate<'_, P> {
         frame: &mut Frame,
         ctx: &ExecCtx<'_, P>,
     ) -> Result<Option<Folded>, TraverseError> {
-        let Folded {
-            mut partials,
-            mut index,
-            mut table,
-            mut reservation,
-            mut rows,
-            part,
-        } = into;
+        // Locals are dropped last first: what is charged must go before the charges do.
+        let mut reservation = into.reservation;
+        let mut partials = into.partials;
+        let mut index = into.index;
+        let mut table = into.table;
+        let (mut rows, part) = (into.rows, into.part);
         if self.by_node.is_some() && partials.is_none() {
             if let Some(told) = &self.told_by_key {
                 told.set(true);
@@ -481,6 +480,8 @@ impl<P: ProfileSink> Aggregate<'_, P> {
                 break;
             }
             rows += 1;
+            // What the row's values take until a group keeps them.
+            let mut held = Staged::new(ctx.governor, MemoryOwner::Query);
             if let Some((slot, mut open)) = partials.take() {
                 let node = match frame.get(slot) {
                     EvalCell::NodeRef(id) => Some(Some(*id)),
@@ -489,14 +490,19 @@ impl<P: ProfileSink> Aggregate<'_, P> {
                 };
                 let mut taken = false;
                 if let Some(node) = node {
+                    // Every argument is held until the partial group takes the row, those it
+                    // then drops included.
+                    held.add(self.aggs.len() * size_of::<EvalCell>())?;
                     for col in &self.aggs {
-                        cells.push(match &col.arg {
+                        let cell = match &col.arg {
                             Some(arg) => arg(&*frame)?,
                             None => EvalCell::Empty,
-                        });
+                        };
+                        held.add(cell_size(&cell))?;
+                        cells.push(cell);
                     }
                     let kinds = self.aggs.iter().map(|a| a.kind);
-                    taken = open.fold(node, &mut cells, kinds, self.db)?;
+                    taken = open.fold(node, &mut cells, &mut held, kinds, self.db)?;
                     if taken && !open.groups_nothing() {
                         partials = Some((slot, open));
                         continue;
@@ -504,6 +510,10 @@ impl<P: ProfileSink> Aggregate<'_, P> {
                 }
                 if part {
                     return Ok(None);
+                }
+                // The arguments a partial group took are no longer the row's.
+                if taken {
+                    held = Staged::new(ctx.governor, MemoryOwner::Query);
                 }
                 // Refused, or not worth it: the rows so far become groups by key, and the rest
                 // are folded as they come. A row the sample ended on has been taken in.
@@ -522,15 +532,25 @@ impl<P: ProfileSink> Aggregate<'_, P> {
                     continue;
                 }
             }
-            let keys = self.keys(frame)?;
-            let at = self.open(keys, &mut index, &mut table, &mut reservation)?;
+            let at = {
+                // The keys and the copy that looks them up are gone once the group is had.
+                let mut keyed = Staged::new(ctx.governor, MemoryOwner::Query);
+                let keys = self.keys(frame, &mut keyed)?;
+                self.open(
+                    keys,
+                    Some(&mut keyed),
+                    &mut index,
+                    &mut table,
+                    &mut reservation,
+                )?
+            };
             for (i, (col, acc)) in self.aggs.iter().zip(&mut table[at].accs).enumerate() {
                 let cell = match (cells.get_mut(i), &col.arg) {
                     (Some(taken), _) => std::mem::replace(taken, EvalCell::Empty),
                     (None, Some(arg)) => arg(&*frame)?,
                     (None, None) => EvalCell::Empty,
                 };
-                acc.push_charged(cell, self.db, &mut reservation)?;
+                acc.push_charged(cell, self.db, Some(&mut held), &mut reservation)?;
             }
             cells.clear();
         }
@@ -544,13 +564,19 @@ impl<P: ProfileSink> Aggregate<'_, P> {
         }))
     }
 
-    /// The frame's key cells, an unbound one as `NULL`.
-    fn keys(&self, frame: &Frame) -> Result<Vec<EvalCell>, TraverseError> {
+    /// The frame's key cells, an unbound one as `NULL`. Their places are added to `held` first,
+    /// and what each holds before the next is evaluated.
+    fn keys(&self, frame: &Frame, held: &mut Staged<'_>) -> Result<Vec<EvalCell>, TraverseError> {
+        held.add(self.groups.len() * size_of::<EvalCell>())?;
         self.groups
             .iter()
-            .map(|g| match (g.key)(frame)? {
-                EvalCell::Empty => Ok(EvalCell::Value(Value::Null)),
-                cell => Ok(cell),
+            .map(|g| {
+                let cell = match (g.key)(frame)? {
+                    EvalCell::Empty => EvalCell::Value(Value::Null),
+                    cell => cell,
+                };
+                held.add(cell_size(&cell))?;
+                Ok(cell)
             })
             .collect()
     }
@@ -1560,19 +1586,19 @@ mod tests {
             vec![agg(Max, Some(0), 2)],
         );
         let (mut index, mut table) = (HashMap::new(), Vec::new());
-        let got = op.open(vec![s("a")], &mut index, &mut table, &mut refusing);
+        let got = op.open(vec![s("a")], None, &mut index, &mut table, &mut refusing);
         assert!(matches!(got, Err(TraverseError::Resource(_))), "{got:?}");
         assert!(table.is_empty() && index.is_empty(), "no group opened");
 
         let mut collect = Accumulator::new(Collect);
-        let got = collect.push_charged(s("a"), DB, &mut refusing);
+        let got = collect.push_charged(s("a"), DB, None, &mut refusing);
         assert!(matches!(got, Err(TraverseError::Resource(_))), "{got:?}");
         assert_eq!(kept(&collect), "[]");
         let mut max = Accumulator {
             kind: Max,
             state: State::Extreme(Some(s("a"))),
         };
-        let got = max.push_charged(s("zzzzz"), DB, &mut refusing);
+        let got = max.push_charged(s("zzzzz"), DB, None, &mut refusing);
         assert!(matches!(got, Err(TraverseError::Resource(_))), "{got:?}");
         assert_eq!(kept(&max), format!("{:?}", Some(s("a"))));
         assert_eq!(gov.in_use(), 0);
@@ -1580,9 +1606,9 @@ mod tests {
         let roomy = MemoryGovernor::new(1 << 20);
         let mut admitting = roomy.try_reserve(MemoryOwner::Query, 0).expect("reserve");
         collect
-            .push_charged(s("a"), DB, &mut admitting)
+            .push_charged(s("a"), DB, None, &mut admitting)
             .expect("stored");
-        max.push_charged(s("zzzzz"), DB, &mut admitting)
+        max.push_charged(s("zzzzz"), DB, None, &mut admitting)
             .expect("replaced");
         assert_eq!(kept(&collect), format!("{:?}", [s("a")]));
         assert_eq!(kept(&max), format!("{:?}", Some(s("zzzzz"))));
@@ -1716,5 +1742,124 @@ mod tests {
             "the collected row is not left in the frame uncharged"
         );
         assert!(matches!(frame.get(1), EvalCell::Value(Value::Int(1))));
+    }
+
+    /// Long enough to be charged before a group keeps it.
+    const LONG: usize = 70 << 10;
+
+    fn long(of: &str) -> EvalCell {
+        s(&of.repeat(LONG))
+    }
+
+    #[test]
+    fn each_key_is_charged_before_the_next_is_evaluated() {
+        let gov = MemoryGovernor::new(1 << 22);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let seen = std::cell::RefCell::new(Vec::new());
+        let sampled = |from: usize| GroupColumn {
+            key: Box::new({
+                let (seen, gov) = (&seen, &gov);
+                move |frame: &Frame| {
+                    seen.borrow_mut().push(gov.in_use());
+                    Ok(frame.get(from).clone())
+                }
+            }),
+            out_slot: 2 + from,
+        };
+        // The second row's group exists, so nothing keeps its keys.
+        let src = Scripted {
+            rows: vec![vec![long("k"), int(1)], vec![long("k"), int(1)]].into(),
+            pulls: Rc::new(Cell::new(0)),
+        };
+        let keys = vec![sampled(0), sampled(1)];
+        let aggs = vec![agg(CountStar, None, 4)];
+        let mut op = Aggregate::new(AGG, Box::new(src), keys, aggs, DB);
+        let mut frame = Frame::new(5, 0);
+        assert!(Operator::<CollectProfile>::next(&mut op, &mut frame, &ctx).expect("row"));
+        let seen = seen.borrow();
+        assert_eq!(seen.len(), 4);
+        for row in seen.chunks(2) {
+            // The places of both, and what the first holds.
+            assert_eq!(
+                row[1] - row[0],
+                2 * size_of::<EvalCell>() + LONG,
+                "{seen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn taking_a_part_in_releases_nothing_that_it_then_charges() {
+        for by_node in [false, true] {
+            // A group both have, and a group only the second part has.
+            for other in [1, 2] {
+                let gov = MemoryGovernor::new(1 << 22);
+                let profile = CollectProfile::new(2);
+                let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+                let (mut op, _) = aggregate::<CollectProfile>(
+                    Vec::new(),
+                    vec![key(0, 2)],
+                    vec![agg(Max, Some(1), 3)],
+                );
+                if by_node {
+                    op = op.grouping_by_node(0);
+                }
+                let part = |id: u64, value: EvalCell| {
+                    let key = if by_node {
+                        node(id)
+                    } else {
+                        long(&id.to_string())
+                    };
+                    let mut src = Scripted {
+                        rows: vec![vec![key, value]].into(),
+                        pulls: Rc::new(Cell::new(0)),
+                    };
+                    let slot = by_node.then_some(1 << 21);
+                    let folded = op.start_part(&gov, slot).expect("part");
+                    let mut frame = Frame::new(4, 0);
+                    op.fold(folded, &mut src, &mut frame, &ctx)
+                        .expect("fold")
+                        .expect("fitted")
+                };
+                let mut first = part(1, long("a"));
+                let second = part(other, long("b"));
+                assert_eq!(first.by_node(), by_node);
+                let before = gov.in_use();
+                super::parts::TAKING_IN.with_borrow_mut(Vec::clear);
+                assert!(op.absorb(&mut first, second, &ctx).expect("absorb"));
+                super::parts::TAKING_IN.with_borrow(|seen| {
+                    assert_eq!(seen, &[before], "{by_node} {other}");
+                });
+                drop(first);
+                assert_eq!(gov.in_use(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn the_keys_of_a_row_whose_group_exists_are_released_before_its_arguments_are_taken() {
+        let gov = MemoryGovernor::new(1 << 22);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let seen = std::cell::RefCell::new(Vec::new());
+        let collect = AggColumn {
+            kind: Collect,
+            arg: Some(Box::new(|frame: &Frame| {
+                seen.borrow_mut().push(gov.in_use());
+                Ok(frame.get(1).clone())
+            })),
+            out_slot: 3,
+        };
+        let src = Scripted {
+            rows: vec![vec![long("k"), s("x")], vec![long("k"), s("y")]].into(),
+            pulls: Rc::new(Cell::new(0)),
+        };
+        let mut op = Aggregate::new(AGG, Box::new(src), vec![key(0, 2)], vec![collect], DB);
+        let mut frame = Frame::new(4, 0);
+        assert!(Operator::<CollectProfile>::next(&mut op, &mut frame, &ctx).expect("row"));
+        // Between the two, the group took the first row's value and nothing else.
+        let seen = seen.borrow();
+        assert_eq!(seen[1] - seen[0], item("x"), "{seen:?}");
     }
 }

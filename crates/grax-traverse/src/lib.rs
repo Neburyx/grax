@@ -39,6 +39,7 @@ mod error;
 mod exec;
 mod frame;
 mod groupkey;
+mod held;
 mod into;
 mod materialize;
 mod ops;

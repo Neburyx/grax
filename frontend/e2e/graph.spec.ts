@@ -694,7 +694,7 @@ for (const [used, use] of [
       await expect(tab(page, 'Graph')).toHaveCount(0);
       await use(page);
       served.release();
-      await expect(newest(page).getByRole('heading')).toHaveText('Complete');
+      await expect(newest(page).getByRole('heading', { level: 2 })).toHaveText('Complete');
       await expect(tab(page, 'Graph')).toHaveCount(1);
       const chosen = used === 'untouched' ? 'Graph' : 'Table';
       await expect(tab(page, chosen)).toHaveAttribute('aria-selected', 'true');

@@ -55,7 +55,7 @@ async function write(page: Page, statement: string) {
 /** The newest card, once it has ended so. */
 async function ended(page: Page, mark: string, ...said: string[]) {
   const card = cards(page).first();
-  await expect(card.getByRole('heading')).toHaveText(mark);
+  await expect(card.getByRole('heading', { level: 2 })).toHaveText(mark);
   // Its own sentences, and none of what a view draws.
   await expect(card.locator('div[role="status"] p')).toHaveText(said);
 }
@@ -1919,7 +1919,7 @@ test('the empty page offers statements, which are put in the editor and run by n
     await write(page, statement);
     await run(page).click();
     await expect(cards(page)).toHaveCount(n + 1);
-    await expect(cards(page).first().getByRole('heading')).toHaveText('Complete');
+    await expect(cards(page).first().getByRole('heading', { level: 2 })).toHaveText('Complete');
   }
 });
 

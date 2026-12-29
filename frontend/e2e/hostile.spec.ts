@@ -106,7 +106,7 @@ async function run(page: Page, statement: string, mark: string) {
   await page.keyboard.press('ControlOrMeta+a');
   await paste(page, statement);
   await page.getByRole('button', { name: 'Run', exact: true }).click();
-  await expect(card(page).getByRole('heading')).toHaveText(mark);
+  await expect(card(page).getByRole('heading', { level: 2 })).toHaveText(mark);
 }
 const tab = (page: Page, name: string) => card(page).getByRole('tab', { name }).click();
 async function picture(page: Page, name: string, texts: [string, string][]) {

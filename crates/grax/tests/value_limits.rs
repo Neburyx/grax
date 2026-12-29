@@ -82,6 +82,12 @@ fn parameters() -> HashMap<String, Value> {
     .map(|(name, value)| (name.to_owned(), value))
     // As deep as a value may nest, so one level too deep among the items of a list.
     .chain([("deep".to_owned(), nested(64))])
+    .chain([(
+        "deep_map".to_owned(),
+        Value::Map([("k".to_owned(), nested(63))].into()),
+    )])
+    // Three texts, under the limit on one value, and five, over it.
+    .chain([("three".to_owned(), Value::List(vec![text(MIB); 3]))])
     .collect()
 }
 
@@ -167,6 +173,63 @@ fn a_joined_text_is_refused_past_the_limit_wherever_it_is_built() {
         over_the_limit(db, "WITH 1.234 + $nearly AS s RETURN 1");
         // A value that is read or copied is not one that is built, even above the limit.
         succeeds(db, "WITH $over AS a WITH coalesce(a) AS b RETURN 1");
+    });
+}
+
+#[test]
+fn a_joined_list_is_admitted_and_charged_before_it_is_built() {
+    with_free(12 * MIB, |db| {
+        succeeds(db, "CREATE (:Kept)");
+        succeeds(db, "WITH $three + 1 AS l RETURN 1");
+        for statement in [
+            "RETURN size($three + $three)",
+            "RETURN size($three + [$mib])",
+            "RETURN size([$mib] + $three)",
+            "RETURN size($three + $half)",
+            "MATCH (n:Kept) CREATE (:Made) SET n.l = $three + $three",
+        ] {
+            over_the_limit(db, statement);
+        }
+        assert_eq!(count(db, "Made"), Some(0));
+    });
+    // No room for a second copy of `$three`: reading it takes none, joining it is refused.
+    with_free(MIB, |db| {
+        for read in [
+            "RETURN size($three)",
+            "RETURN size(coalesce($three, []))",
+            "RETURN size(CASE WHEN true THEN $three END)",
+        ] {
+            assert_eq!(succeeds(db, read), Some(3), "{read}");
+        }
+        for joined in [
+            "RETURN size([] + $three)",
+            "RETURN size($three + 1)",
+            "RETURN size([] + coalesce($three, []))",
+            "RETURN size(CASE WHEN true THEN $three END + 1)",
+        ] {
+            over_budget(db, joined, MemoryOwner::Query);
+        }
+        // A `NULL` side builds nothing.
+        assert_eq!(succeeds(db, "RETURN size($three + null)"), None);
+    });
+}
+
+#[test]
+fn a_joined_list_nests_no_deeper_than_a_value_may() {
+    with_free(12 * MIB, |db| {
+        succeeds(db, "RETURN size($deep + [])");
+        succeeds(db, "RETURN size([] + $deep + 1)");
+        for statement in [
+            "RETURN size([] + $deep_map)",
+            "RETURN size($deep_map + [])",
+            "WITH [] + $deep AS l RETURN size(l + $deep_map)",
+        ] {
+            let error = refusal(db, statement);
+            assert!(
+                matches!(error, TraverseError::Cap("max_result_nesting_depth")),
+                "{statement}: {error:?}"
+            );
+        }
     });
 }
 

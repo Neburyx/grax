@@ -46,7 +46,15 @@ use crate::ParsedStatement;
 
 /// The six scalar functions the v1 expression grammar allows (`ast.rs`'s own doc, restated here
 /// as the binder's authoritative allow-list).
-const SCALAR_FUNCTIONS: &[&str] = &["id", "labels", "type", "keys", "properties", "coalesce"];
+const SCALAR_FUNCTIONS: &[&str] = &[
+    "id",
+    "labels",
+    "type",
+    "keys",
+    "properties",
+    "coalesce",
+    "size",
+];
 /// The six aggregate functions (ADR-035).
 const AGGREGATE_FUNCTIONS: &[&str] = &["count", "collect", "sum", "avg", "min", "max"];
 

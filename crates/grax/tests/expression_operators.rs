@@ -657,7 +657,6 @@ fn plus_on_other_operands_is_unchanged() {
         ("'a' + 'b'", Value::Str("ab".into())),
         ("'a' + null", NULL),
         ("null + 'a'", NULL),
-        ("'a' + [1.0]", NULL),
         ("1 + 1", int(2)),
         ("1 + 1.5", float(2.5)),
         ("1.0 + null", NULL),

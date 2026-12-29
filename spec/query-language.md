@@ -214,8 +214,8 @@ Consequences stated as rules (each follows from the table):
 - **Function call** `name(args)`; any identifier but `case` (below) is a syntactically valid name and the argument list may be
   empty; names are not resolved at parse time. A single argument `*` is accepted for **any** function name (only `count(*)` is meaningful; the name is checked later); `*` may not be mixed with other arguments and may not appear elsewhere in an expression. [Grax decision (§9.10)]
 - **Property access on a call result** `foo().bar` is a property access whose base is the call. [oC]
-- **Arithmetic and string concatenation** `+` is both numeric addition and string concatenation; the
-  grammar does not distinguish them. [oC]
+- **Arithmetic and concatenation** `+` is numeric addition and the concatenation of strings and of
+  lists; the grammar does not distinguish them. [oC]
 - **Predicates** `IS NULL`, `IS NOT NULL`, `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`. `IS` must be
   followed by `NULL` or `NOT NULL`; `STARTS` and `ENDS` must be followed by `WITH`. [oC]
 - **`CASE`** in the simple form `CASE x WHEN v THEN r ... END` and the searched form
@@ -478,16 +478,23 @@ All of this is [Grax decision (§9.14)] (openCypher defines no abstract syntax o
 
 ### 5.10 Functions and evaluation
 
-- The scalar functions are `id`, `labels`, `type`, `keys`, `properties` and `coalesce`; the aggregates
+- The scalar functions are `id`, `labels`, `type`, `keys`, `properties`, `coalesce` and `size`; the aggregates
   are `count`, `collect`, `sum`, `avg`, `min` and `max`. Names are case-sensitive; another name is an
   unknown-function error, and `*` as the argument of any name but `count` is an invalid query. A scalar function other than `coalesce` given the wrong number of arguments yields
   `NULL`, except where a writing statement fails instead (`value-semantics.md` §2).
-- `+` adds two numbers. With a string on one side and a string, number or boolean on the other it
+- `size(list)` is the number of elements in a list, and `NULL` for `NULL`. A value of any other
+  type, a string included, or the wrong number of arguments yields `NULL`, except where a writing
+  statement fails instead (`value-semantics.md` §2). [oC; Grax decision]
+- `+` with a list on a side joins two lists, and appends or prepends any other value to one list:
+  a string, map, node or relationship is one element (`'a' + [1]` is `['a', 1]`). A list is appended
+  as one element as `l + [[x]]`. `NULL` on either side gives `NULL`. The result may nest no deeper
+  than any built list (6.3), a map counting as a level. [oC]
+- Otherwise `+` adds two numbers. With a string on one side and a string, number or boolean on the other it
   joins their text. A joined integer is written in decimal and a boolean as `true` or `false`. A float
   is written as the command-line client writes a float value: the shortest decimal digits that read
   back as the same value, with no exponent and always a fraction part (`1.0`, `-0.0`,
   `1000000000000000000000.0`), or `NaN`, `Infinity`, `-Infinity`. [Grax decision]
-  Other operands, lists among them, and integer overflow yield `NULL`; in a write clause, a `WITH`
+  Other operands and integer overflow yield `NULL`; in a write clause, a `WITH`
   item or a sort key of a `WITH` of a writing statement the statement fails instead
   (`value-semantics.md` §2).
 - `CASE` takes the `THEN` of the first `WHEN` that matches, else the `ELSE`, else `NULL`. In the
@@ -598,8 +605,8 @@ runs. [Grax decision (§9.15)]
 A text or list that an expression builds may take at most a sixteenth of the database's memory
 budget, but a limit of no less than 4 MiB and no more than 64 MiB. This counts the bytes of its text
 and, for a list, a slot for each element besides what the element holds. It applies to a text joined
-with `+`, the numbers and booleans in it counting as their text, to a list literal and to the list of
-an `UNWIND` literal. A list written after `IN` is not a built value: the result is that of comparing
+with `+`, the numbers and booleans in it counting as their text, to a list joined or extended with `+`,
+to a list literal and to the list of an `UNWIND` literal. A list written after `IN` is not a built value: the result is that of comparing
 item by item, though its brackets still count as one level of nesting. A value that is read, copied
 or gathered by `collect` has no limit of its own, so a list built around one that is over the limit
 is refused. `labels()` and `keys()` read stored names and are not limited.

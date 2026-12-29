@@ -232,30 +232,7 @@ pub fn eval<R: QueryReadProduct>(
             Some(slot) => Ok(frame.get(slot.0).clone()),
             None => Ok(null()),
         },
-        ExprKind::PropertyAccess(base, key) => {
-            // Fast path for the `var.key` shape. Evaluating `base` the general way returns an
-            // *owned* cell, which for a bound variable means deep-cloning whatever it holds --
-            // and for an `UNWIND $rows AS r` row that is the entire row map -- only to read one
-            // key out of the copy and drop the rest. A statement touching P properties of the
-            // same row therefore cloned the whole row P times: O(P^2) per row. Borrowing the
-            // frame slot instead makes it O(P). Equivalent by construction rather than by
-            // argument: this hands `read_property` the very cell the general path would have
-            // handed it a clone of, and `read_property` only ever reads its base. An
-            // out-of-scope name resolves to the same `NULL` cell the `Variable` arm above
-            // yields, so it too reaches `read_property`'s catch-all arm exactly as before.
-            if let ExprKind::Variable(name) = &base.kind {
-                let cell = ctx.scope.get(name).map_or(&NULL_CELL, |s| frame.get(s.0));
-                return read_property(cell, key, ctx);
-            }
-            // A map made for this read gives up the member; it is not copied out of it.
-            match eval(base, frame, ctx)? {
-                EvalCell::Value(Value::Map(mut map)) => {
-                    Ok(EvalCell::Value(map.remove(key).unwrap_or(Value::Null)))
-                }
-                EvalCell::Map(mut map) => Ok(map.remove(key).unwrap_or_else(null)),
-                base => read_property(&base, key, ctx),
-            }
-        }
+        ExprKind::PropertyAccess(base, key) => Ok(property(base, key, frame, ctx)?.into_cell()),
         ExprKind::LabelTest(base, labels) => {
             let base = eval(base, frame, ctx)?;
             eval_label_test(&base, labels, ctx)
@@ -278,17 +255,9 @@ pub fn eval<R: QueryReadProduct>(
             };
             for it in items {
                 // What is already held is admitted before it is copied.
-                cells.push(match held_value(it, frame, ctx) {
-                    Some(source) => {
-                        admit(source.size())?;
-                        source.to_cell()
-                    }
-                    None => {
-                        let cell = eval(it, frame, ctx)?;
-                        admit(cell_size(&cell))?;
-                        cell
-                    }
-                });
+                let item = operand(it, frame, ctx)?;
+                admit(item.get().size())?;
+                cells.push(item.into_cell());
             }
             let list = EvalCell::List(cells);
             // Each statement part may wrap the last one's value again, and `clone`, comparison
@@ -317,7 +286,8 @@ pub fn eval<R: QueryReadProduct>(
             otherwise.as_deref(),
             frame,
             ctx,
-        ),
+        )
+        .map(Operand::into_cell),
     }
 }
 
@@ -358,6 +328,14 @@ impl<'v> Operand<'v> {
         }
     }
 
+    /// The value to keep: the one made, or a copy of the one held.
+    fn into_cell(self) -> EvalCell {
+        match self {
+            Operand::Held(held) => held.to_cell(),
+            Operand::Made(cell) => cell,
+        }
+    }
+
     /// Charges a value that was made, for as long as the result is kept. A held one is no copy.
     fn hold<'a>(&self, limits: ValueLimits<'a>) -> Result<Option<Working<'a>>, TraverseError> {
         match self {
@@ -367,15 +345,84 @@ impl<'v> Operand<'v> {
     }
 }
 
+/// The value of `expr`, borrowed where it is held: as [`held_value`] has it, and through the
+/// argument `coalesce` returns, the branch `CASE` takes and a property of either.
 pub(crate) fn operand<'v, R: QueryReadProduct>(
     expr: &'v Expr,
     frame: &'v Frame,
     ctx: &EvalCtx<'v, R>,
 ) -> Result<Operand<'v>, TraverseError> {
-    Ok(match held_value(expr, frame, ctx) {
-        Some(held) => Operand::Held(held),
-        None => Operand::Made(eval(expr, frame, ctx)?),
+    if let Some(held) = held_value(expr, frame, ctx) {
+        return Ok(Operand::Held(held));
+    }
+    match &expr.kind {
+        ExprKind::PropertyAccess(base, key) => property(base, key, frame, ctx),
+        ExprKind::FunctionCall { name, args } if name == "coalesce" => coalesce(args, frame, ctx),
+        ExprKind::Case {
+            operand,
+            branches,
+            otherwise,
+        } => eval_case(
+            operand.as_deref(),
+            branches,
+            otherwise.as_deref(),
+            frame,
+            ctx,
+        ),
+        _ => Ok(Operand::Made(eval(expr, frame, ctx)?)),
+    }
+}
+
+/// `base.key`. A member of a held map is borrowed; one of a map made for this read is moved out.
+fn property<'v, R: QueryReadProduct>(
+    base: &'v Expr,
+    key: &str,
+    frame: &'v Frame,
+    ctx: &EvalCtx<'v, R>,
+) -> Result<Operand<'v>, TraverseError> {
+    // Fast path for the `var.key` shape, on the frame's own cell. Evaluating `base` the general
+    // way could copy whatever it holds -- for an `UNWIND $rows AS r` row the entire row map --
+    // once per property read, O(P^2) for P properties of one row. An out-of-scope name reads
+    // the `NULL` cell, as the `Variable` arm of `eval` does.
+    if let ExprKind::Variable(name) = &base.kind {
+        let cell = ctx.scope.get(name).map_or(&NULL_CELL, |s| frame.get(s.0));
+        return read_property(cell, key, ctx).map(Operand::Made);
+    }
+    Ok(match operand(base, frame, ctx)? {
+        Operand::Held(held) => match held.view() {
+            View::Map(map) => match map.get(key) {
+                Some(member) => Operand::Held(member),
+                None => Operand::Made(null()),
+            },
+            _ => Operand::Made(match held {
+                CellRef::Cell(cell) => read_property(cell, key, ctx)?,
+                CellRef::Value(value) => no_property(matches!(value, Value::Null), ctx)?,
+            }),
+        },
+        Operand::Made(EvalCell::Value(Value::Map(mut map))) => {
+            Operand::Made(EvalCell::Value(map.remove(key).unwrap_or(Value::Null)))
+        }
+        Operand::Made(EvalCell::Map(mut map)) => {
+            Operand::Made(map.remove(key).unwrap_or_else(null))
+        }
+        Operand::Made(base) => Operand::Made(read_property(&base, key, ctx)?),
     })
+}
+
+/// The first argument that is not `NULL`; none after it is evaluated.
+fn coalesce<'v, R: QueryReadProduct>(
+    args: &'v [Expr],
+    frame: &'v Frame,
+    ctx: &EvalCtx<'v, R>,
+) -> Result<Operand<'v>, TraverseError> {
+    for arg in args {
+        ctx.limits.tick(1)?;
+        let value = operand(arg, frame, ctx)?;
+        if !is_null_ref(value.get()) {
+            return Ok(value);
+        }
+    }
+    Ok(Operand::Made(null()))
 }
 
 /// An inline pattern property test, `actual = value` as in `WHERE`. `actual` is a copy from the
@@ -391,7 +438,7 @@ pub(crate) fn prop_matches<R: QueryReadProduct>(
         Some(held) => (None, Operand::Held(held)),
         None => {
             let charge = ctx.limits.hold(&actual)?;
-            (Some(charge), Operand::Made(eval(value, frame, ctx)?))
+            (Some(charge), operand(value, frame, ctx)?)
         }
     };
     Ok(pred_eq(CellRef::Cell(&actual), value.get(), ctx.limits)? == Trilean::True)
@@ -400,13 +447,13 @@ pub(crate) fn prop_matches<R: QueryReadProduct>(
 /// `CASE`: the `WHEN`s in the order written until one matches, then its `THEN`; if none does, the
 /// `ELSE`, or null. Nothing else is evaluated. An operand is evaluated once, and a `WHEN` matches
 /// it as `=` does; with no operand each `WHEN` is a predicate.
-fn eval_case<R: QueryReadProduct>(
-    operand: Option<&Expr>,
-    branches: &[(Expr, Expr)],
-    otherwise: Option<&Expr>,
-    frame: &Frame,
-    ctx: &EvalCtx<'_, R>,
-) -> Result<EvalCell, TraverseError> {
+fn eval_case<'v, R: QueryReadProduct>(
+    operand: Option<&'v Expr>,
+    branches: &'v [(Expr, Expr)],
+    otherwise: Option<&'v Expr>,
+    frame: &'v Frame,
+    ctx: &EvalCtx<'v, R>,
+) -> Result<Operand<'v>, TraverseError> {
     let subject = operand.map(|e| self::operand(e, frame, ctx)).transpose()?;
     let _held = match &subject {
         Some(subject) => subject.hold(ctx.limits)?,
@@ -422,10 +469,13 @@ fn eval_case<R: QueryReadProduct>(
             None => boolean(&eval(when, frame, ctx)?, "CASE WHEN", ctx)?,
         };
         if matched == Trilean::True {
-            return eval(then, frame, ctx);
+            return self::operand(then, frame, ctx);
         }
     }
-    otherwise.map_or_else(|| Ok(null()), |e| eval(e, frame, ctx))
+    otherwise.map_or_else(
+        || Ok(Operand::Made(null())),
+        |e| self::operand(e, frame, ctx),
+    )
 }
 
 /// Evaluate `expr` in boolean (`WHERE`) context, collapsing to a [`Trilean`]: `Bool(true)`→`True`,
@@ -615,10 +665,19 @@ fn read_property<R: QueryReadProduct>(
             Ok(EvalCell::Value(m.get(key).cloned().unwrap_or(Value::Null)))
         }
         EvalCell::Map(m) => Ok(m.get(key).cloned().unwrap_or_else(null)),
-        other if ctx.strict_properties && !is_null_cell(other) => {
-            Err(TraverseError::OperandType("a property access"))
-        }
-        other => wrong_type(other, "a property access", ctx),
+        other => no_property(is_null_cell(other), ctx),
+    }
+}
+
+/// A property of something that has none: `NULL`, or an error where a property access is strict.
+fn no_property<R: QueryReadProduct>(
+    of_null: bool,
+    ctx: &EvalCtx<'_, R>,
+) -> Result<EvalCell, TraverseError> {
+    let error = (!of_null).then_some(TraverseError::OperandType("a property access"));
+    match error {
+        Some(error) if ctx.strict_properties => Err(error),
+        error => uncomputable(error, ctx),
     }
 }
 
@@ -812,17 +871,22 @@ fn eval_function<R: QueryReadProduct>(
             }
             Ok(EvalCell::Value(Value::Map(out)))
         }
-        "coalesce" => {
-            for a in args {
-                ctx.limits.tick(1)?;
-                let c = eval(a, frame, ctx)?;
-                if !is_null_cell(&c) {
-                    return Ok(c);
+        "coalesce" => Ok(coalesce(args, frame, ctx)?.into_cell()),
+        "size" => {
+            let [only] = args else {
+                return bad_argument(None, "size()", ctx);
+            };
+            let value = operand(only, frame, ctx)?;
+            match value.get().view() {
+                View::List(items) => Ok(EvalCell::Value(Value::Int(items.len() as i64))),
+                _ => {
+                    let error =
+                        (!is_null_ref(value.get())).then_some(TraverseError::OperandType("size()"));
+                    uncomputable(error, ctx)
                 }
             }
-            Ok(null())
         }
-        // The binder's allow-list only admits the six above; anything else is unreachable, but
+        // The binder's allow-list only admits the seven above; anything else is unreachable, but
         // staying total we return null rather than panicking.
         _ => Ok(null()),
     }
@@ -909,6 +973,9 @@ fn eval_binary<R: QueryReadProduct>(
     let a = operand(lhs, frame, ctx)?;
     let _held = a.hold(ctx.limits)?;
     let b = operand(rhs, frame, ctx)?;
+    if op == BinaryOp::Add && (is_list(a.get()) || is_list(b.get())) {
+        return concat(a, b, ctx.limits);
+    }
     let (a, b) = (a.get(), b.get());
     if matches!(
         op,
@@ -954,15 +1021,8 @@ fn eval_in_list<R: QueryReadProduct>(
     if let ExprKind::ListLiteral(items) = &list.kind {
         return in_written_list(needle, items, frame, ctx);
     }
-    let made;
-    let hay = match held_value(list, frame, ctx) {
-        Some(held) => held,
-        None => {
-            made = eval(list, frame, ctx)?;
-            CellRef::Cell(&made)
-        }
-    };
-    match hay.view() {
+    let hay = operand(list, frame, ctx)?;
+    match hay.get().view() {
         View::List(items) => in_items(needle, (0..items.len()).map(|i| items.get(i)), ctx.limits),
         View::Scalar(Value::Null) => Ok(null()), // `x IN null` → null
         _ => Ok(bool_cell(false)),               // non-list right side
@@ -1441,11 +1501,80 @@ fn is_null_ref(c: CellRef<'_>) -> bool {
 }
 
 // --------------------------------------------------------------------------------------------
+// List `+`.
+// --------------------------------------------------------------------------------------------
+
+fn is_list(c: CellRef<'_>) -> bool {
+    matches!(c.view(), View::List(_))
+}
+
+/// `+` with a list on a side: two lists join, and any other value is appended or prepended to the
+/// one there is. `NULL` on either side gives `NULL`. The result is admitted and charged before
+/// anything is copied into it.
+fn concat(
+    a: Operand<'_>,
+    b: Operand<'_>,
+    limits: ValueLimits<'_>,
+) -> Result<EvalCell, TraverseError> {
+    if is_null_ref(a.get()) || is_null_ref(b.get()) {
+        return Ok(null());
+    }
+    let (a_items, a_bytes) = items_of(a.get(), limits)?;
+    let (b_items, b_bytes) = items_of(b.get(), limits)?;
+    let items = a_items.saturating_add(b_items);
+    let slots = items.saturating_mul(size_of::<EvalCell>());
+    let bytes = a_bytes.saturating_add(b_bytes);
+    limits.admit(slots.saturating_add(bytes))?;
+    let mut working = limits.working();
+    // The caller has charged the elements of a left side that was made, which are moved.
+    let copied = match a {
+        Operand::Made(_) => b_bytes,
+        Operand::Held(_) => bytes,
+    };
+    working.add(slots.saturating_add(copied))?;
+    let mut cells = Vec::with_capacity(items);
+    append(&mut cells, a);
+    append(&mut cells, b);
+    let list = EvalCell::List(cells);
+    within_depth(&list, 0)?;
+    Ok(list)
+}
+
+/// The elements `value` gives a joined list, and the bytes they hold beyond their slots.
+fn items_of(value: CellRef<'_>, limits: ValueLimits<'_>) -> Result<(usize, usize), TraverseError> {
+    let View::List(items) = value.view() else {
+        limits.tick(1)?;
+        return Ok((1, value.size()));
+    };
+    let mut bytes = 0usize;
+    for index in 0..items.len() {
+        limits.tick(1)?;
+        bytes = bytes.saturating_add(items.get(index).size());
+    }
+    Ok((items.len(), bytes))
+}
+
+/// Moves what was made into `cells`, and copies what is held.
+fn append(cells: &mut Vec<EvalCell>, side: Operand<'_>) {
+    match side {
+        Operand::Made(EvalCell::List(items)) => cells.extend(items),
+        Operand::Made(EvalCell::Value(Value::List(items))) => {
+            cells.extend(items.into_iter().map(EvalCell::Value))
+        }
+        Operand::Held(held) => match held.view() {
+            View::List(items) => cells.extend((0..items.len()).map(|i| items.get(i).to_cell())),
+            _ => cells.push(held.to_cell()),
+        },
+        Operand::Made(value) => cells.push(value),
+    }
+}
+
+// --------------------------------------------------------------------------------------------
 // Arithmetic (numeric with exact Int/Float promotion; `+` also concatenates strings).
 // --------------------------------------------------------------------------------------------
 
 /// `+`: numeric addition (exact `Int` while both sides are `Int`, else `Float`), **or** string
-/// concatenation if either side is a string (Cypher's overloaded `+`). A `NULL` operand gives
+/// concatenation if either side is a string (Cypher's overloaded `+`); lists are [`concat`]'s. A `NULL` operand gives
 /// `NULL`; any other combination, or `Int` overflow, cannot be computed.
 fn arith_add<R: QueryReadProduct>(
     a: CellRef<'_>,
@@ -1959,6 +2088,7 @@ mod tests {
             binary(BinaryOp::Eq, named(list), named(list)),
             binary(BinaryOp::Contains, named(text), part.clone()),
             binary(BinaryOp::Add, named(text), part),
+            binary(BinaryOp::Add, named(list), named(list)),
             expr(ExprKind::Case {
                 operand: Some(absent()),
                 branches: vec![(one(), one()); len],
@@ -2046,6 +2176,39 @@ mod tests {
             for first in [one(), deep.clone()] {
                 let got = one_in(vec![first, refused.clone()]);
                 assert!(matches!(got, Err(TraverseError::OperandType(_))), "{got:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn what_coalesce_and_case_choose_is_read_where_it_is() {
+        let call = |name: &str, args| {
+            expr(ExprKind::FunctionCall {
+                name: name.to_string(),
+                args,
+            })
+        };
+        let coalesced = |name| {
+            let null = expr(ExprKind::Literal(Value::Null));
+            call("coalesce", vec![null, named(name)])
+        };
+        let chosen = |name| {
+            expr(ExprKind::Case {
+                operand: Some(Box::new(one())),
+                branches: vec![(one(), named(name))],
+                otherwise: None,
+            })
+        };
+        stopped(None, None, ValueLimits::NONE, |eval| {
+            for list in [
+                coalesced("many"),
+                chosen("many"),
+                call("coalesce", vec![chosen("many")]),
+            ] {
+                // Only the outer call makes a value.
+                EVALS.set(0);
+                eval(&call("size", vec![list])).unwrap();
+                assert_eq!(EVALS.get(), 1);
             }
         });
     }

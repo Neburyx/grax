@@ -162,6 +162,15 @@ async fn a_head_of_too_many_fields_or_bytes_is_answered_431() {
         );
     }
 
+    // The scheme of an absolute target is part of the request line: 16 KiB here, and a byte more.
+    for (length, status) in [(16_333, "200"), (16_334, "431")] {
+        let head = get("http://a/now", &lines(fields(1, length)));
+        let mut socket = open(addr, &head).await;
+        let answer = whole_answer(&mut socket).await;
+        let expected = format!("HTTP/1.1 {status}");
+        assert!(answer.starts_with(&expected), "{answer}");
+    }
+
     let sender = h2_client(addr).await;
     for (of, status) in [(fields(64, 1), 200), (fields(65, 1), 431)] {
         let answer = h2_status(&sender, "/now", &of).await.expect("answered");

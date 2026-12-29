@@ -23,7 +23,8 @@ use crate::write_limit::{ConnectionHandle, WriteLimited, WriteLimitedListener};
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 const MAX_HEADER_FIELDS: usize = 64;
 
-/// Whether a head of `line` bytes before these `headers` is more than is taken.
+/// Whether a head of `line` bytes before these `headers` is more than is taken. It is measured as
+/// parsed: a repeated `Content-Length` and the blanks around a value are gone by then.
 pub(crate) fn head_is_too_large(line: usize, headers: &HeaderMap) -> bool {
     // Each field with its colon, space and line end.
     let fields = headers.iter();
@@ -70,7 +71,8 @@ async fn connection(
     _open: watch::Receiver<()>,
 ) {
     let handle = io.connect_info();
-    let service = service_fn(move |request| answer(router.clone(), handle.clone(), request));
+    let routes = TowerToHyperService::new(router);
+    let service = service_fn(move |request| answer(&routes, &handle, request));
     let builder = Builder::new(TokioExecutor::new());
     let mut served = pin!(builder.serve_connection_with_upgrades(TokioIo::new(io), service));
     let mut stop = pin!(async move {
@@ -89,27 +91,38 @@ async fn connection(
     }
 }
 
-async fn answer(
-    router: Router,
-    connection: ConnectionHandle,
+fn answer(
+    routes: &TowerToHyperService<Router>,
+    connection: &ConnectionHandle,
     mut request: Request<Incoming>,
-) -> Result<Response<Body>, Infallible> {
+) -> impl Future<Output = Result<Response<Body>, Infallible>> {
     // The method, the target and the version, with their spaces and line end.
     let uri = request.uri();
-    let target = uri.authority().map_or(0, |a| a.as_str().len())
+    let target = uri
+        .scheme_str()
+        .map_or(0, |scheme| scheme.len() + "://".len())
+        + uri.authority().map_or(0, |a| a.as_str().len())
         + uri.path_and_query().map_or(0, |p| p.as_str().len());
     let line = request.method().as_str().len() + target + 12;
     // Refused before it is a call, so it does not keep its connection.
-    if head_is_too_large(line, request.headers()) {
+    let served = if head_is_too_large(line, request.headers()) {
         let mut refused = Response::new(Body::empty());
         *refused.status_mut() = StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE;
         if request.version() != Version::HTTP_2 {
             let close = HeaderValue::from_static("close");
             refused.headers_mut().insert(CONNECTION, close);
         }
-        return Ok(refused);
+        Err(refused)
+    } else {
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(connection.clone()));
+        Ok(routes.call(request.map(Body::new)))
+    };
+    async move {
+        match served {
+            Ok(served) => served.await,
+            Err(refused) => Ok(refused),
+        }
     }
-    request.extensions_mut().insert(ConnectInfo(connection));
-    let service = TowerToHyperService::new(router);
-    service.call(request.map(Body::new)).await
 }

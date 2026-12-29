@@ -27,6 +27,8 @@ use tower::ServiceExt as _;
 use super::*;
 use crate::connection_clock::Limits;
 
+#[path = "body_time_tests.rs"]
+mod body_time;
 #[path = "early_release_tests.rs"]
 mod early_release;
 use crate::grpc::{GrpcAdapter, GrpcConfig};
@@ -749,6 +751,7 @@ async fn a_listener_closes_a_connection_at_each_of_its_limits() {
             first_request,
             idle,
             head,
+            ..Limits::default()
         };
         let connections = Connections::with_limits(4, limits);
         let (http, grpc) = both(&service, &connections).await;

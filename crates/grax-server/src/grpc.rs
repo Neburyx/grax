@@ -73,6 +73,7 @@ use crate::http::{PARTIAL_PLAN_HEADER, PARTIAL_PLAN_OMITTED};
 use crate::lifecycle::ShutdownResult;
 use crate::query_registry::{QueryHandle, QueryRegistration, QueryTerminalOutcome};
 use crate::read_executor::ServerReadBatch;
+use crate::request_body::TimedBody;
 use crate::resolver::ResolvedStatementOutcome;
 use crate::service::{ExecutionControl, ResolvedQueryOutcome};
 use crate::stall_guard::{Abandoned, Ending, Guarded, Paced, Progress, StreamedRead};
@@ -1947,6 +1948,18 @@ fn correlate_response(
     response
 }
 
+/// The answer to a call whose request did not arrive in time, with its access line.
+fn body_timed_out(
+    request_id: &str,
+    rpc: &'static str,
+    start: Instant,
+) -> http::Response<tonic::body::Body> {
+    let status = status_for(ErrorCode::DeadlineExceeded, request_id, None);
+    let code = Some(ErrorCode::DeadlineExceeded);
+    emit_access_event(request_id, rpc, "none", status.code(), code, start);
+    status.into_http()
+}
+
 /// The access line of a call that is dropped before anything else has taken it on: the client gave
 /// it up while its first message was still arriving or while its handler waited, or it unwound.
 struct Unanswered {
@@ -2066,6 +2079,8 @@ where
                 }
                 None => None,
             };
+            let connection = parts.extensions.get::<ConnectionHandle>();
+            let limit = connection.and_then(ConnectionHandle::body_limit);
             let progress = Progress::grpc(call.as_deref().map(Call::turn));
             let body_progress = Arc::clone(&progress);
 
@@ -2078,6 +2093,8 @@ where
                 // (2) TRUE streaming 5-byte envelope preflight (D9): peek ONLY the leading bytes; reject an
                 // over-cap declared length IMMEDIATELY, before polling any further frame or materializing the
                 // body. `peek_envelope` leaves the peeked bytes to be replayed via `PrefixedBody`.
+                let body = TimedBody::new(Box::pin(body), limit);
+                let expired = body.expired();
                 let mut body = Box::pin(body);
                 let reconstructed = match peek_envelope(&mut body).await {
                     EnvelopePeek::Envelope {
@@ -2109,7 +2126,9 @@ where
                         inner: body,
                     },
                     // A transport failure before a full envelope was available (no declared length yet).
-                    EnvelopePeek::ReadError => {
+                    EnvelopePeek::ReadError
+                        if !expired.load(std::sync::atomic::Ordering::SeqCst) =>
+                    {
                         let status = status_for(ErrorCode::IoError, &request_id, None);
                         emit_access_event(
                             &request_id,
@@ -2120,6 +2139,9 @@ where
                             start,
                         );
                         return Ok(status.into_http());
+                    }
+                    EnvelopePeek::ReadError => {
+                        return Ok(body_timed_out(&request_id, rpc, start));
                     }
                 };
 
@@ -2133,6 +2155,11 @@ where
                     Ok(response) => response,
                     Err(never) => match never {},
                 };
+
+                // The generated server answers a body error with a status of its own.
+                if expired.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Ok(body_timed_out(&request_id, rpc, start));
+                }
 
                 // (3) A Run parameter past the request decode budget (H2): typed, correlated, logged once.
                 if is_request_depth_rejection(rpc, &response) {

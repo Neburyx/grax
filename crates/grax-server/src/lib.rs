@@ -38,6 +38,7 @@ mod param_bytes;
 mod query_registry;
 mod read_executor;
 pub mod readiness;
+mod request_body;
 mod request_checks;
 #[cfg(test)]
 mod request_memory_tests;

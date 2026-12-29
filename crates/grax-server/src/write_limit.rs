@@ -50,6 +50,7 @@ use crate::connections::{
 };
 use crate::http::{finalize_with_correlation, HttpAdapterError};
 use crate::listener_control::StopListeners;
+use crate::request_body::TimedBody;
 use crate::stall_guard::PIECE;
 
 /// How often within the limit a connection that is doing nothing is looked at.
@@ -70,6 +71,8 @@ struct Connection {
     gate: Arc<Gate>,
     /// Given back when the last holder of this record has gone.
     _slot: Option<Slot>,
+    /// How long a request body may take to arrive.
+    body_limit: Option<Duration>,
     /// Calls the server is working on, rather than waiting for the client to take.
     serving: AtomicUsize,
     /// Set for an HTTP/2 connection, where a connection whose every call waits for its client is
@@ -82,6 +85,10 @@ struct Connection {
 }
 
 impl ConnectionHandle {
+    pub(crate) fn body_limit(&self) -> Option<Duration> {
+        self.0.body_limit
+    }
+
     /// Start closing the connection, as is done to make room for another.
     #[cfg(test)]
     pub(crate) fn close_for_test(&self) -> bool {
@@ -230,6 +237,8 @@ pub(crate) async fn count_call(mut request: Request, next: Next) -> Response {
     if multiplexed {
         request.extensions_mut().insert(call.turn());
     }
+    let limit = connection.body_limit();
+    let request = request.map(|body| axum::body::Body::new(TimedBody::new(body, limit)));
     let mut response = next.run(request).await;
     // The head holds the call until the transport takes it: a body with nothing to send, or one the
     // router drops, may be gone before that.
@@ -534,6 +543,7 @@ impl WriteLimited {
         self.connection = ConnectionHandle(Arc::new(Connection {
             gate: usable.gate(),
             _slot: Some(slot),
+            body_limit: Some(connections.limits.body),
             ..Connection::default()
         }));
         self.usable = usable;

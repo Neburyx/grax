@@ -23,6 +23,8 @@ pub(crate) struct Limits {
     pub(crate) idle: Duration,
     /// From the first byte of a further HTTP/1 request head to the request.
     pub(crate) head: Duration,
+    /// From a request head to the end of its body: see [`crate::request_body`].
+    pub(crate) body: Duration,
 }
 
 impl Default for Limits {
@@ -31,6 +33,7 @@ impl Default for Limits {
             first_request: Duration::from_secs(10),
             idle: Duration::from_secs(300),
             head: Duration::from_secs(10),
+            body: Duration::from_secs(60),
         }
     }
 }

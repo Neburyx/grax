@@ -78,6 +78,7 @@ use crate::config::NormalizedQueryDeadline;
 use crate::lifecycle::ShutdownResult;
 use crate::query_registry::{QueryHandle, QueryTerminalOutcome};
 use crate::read_executor::ServerReadBatch;
+use crate::request_body::BodyTimedOut;
 use crate::service::{ExecutionControl, ResolvedQueryOutcome, ServerAdminError};
 use crate::stall_guard::{Abandoned, Guarded, Progress, StreamedRead};
 use crate::write_limit::{CallTurn, ConnectionHandle};
@@ -933,6 +934,8 @@ fn health_response(state: &AppState) -> Result<Response, HttpAdapterError> {
 pub(crate) enum HttpAdapterError {
     /// The raw request body could not be read/collected.
     BodyRead,
+    /// The request body did not arrive in time → `DeadlineExceeded`/408.
+    BodyTimeout,
     /// The request body exceeded `HttpConfig::max_request_bytes` before any decode began.
     RequestTooLarge,
     /// The memory ceiling had no room for the body, or for what decoding it could take.
@@ -980,6 +983,7 @@ impl HttpAdapterError {
     fn code(&self) -> ErrorCode {
         match self {
             HttpAdapterError::BodyRead => ErrorCode::CodecError,
+            HttpAdapterError::BodyTimeout => ErrorCode::DeadlineExceeded,
             HttpAdapterError::RequestTooLarge => ErrorCode::RequestTooLarge,
             HttpAdapterError::NoRoom => ErrorCode::ResourceLimit,
             HttpAdapterError::Decode(e) => e.code(),
@@ -1011,6 +1015,7 @@ impl HttpAdapterError {
         match self {
             HttpAdapterError::BodyRead | HttpAdapterError::Decode(_) => StatusCode::BAD_REQUEST,
             HttpAdapterError::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            HttpAdapterError::BodyTimeout => StatusCode::REQUEST_TIMEOUT,
             HttpAdapterError::RequestTooLarge
             | HttpAdapterError::NoRoom
             | HttpAdapterError::Query(_)
@@ -1688,6 +1693,14 @@ fn encode_ndjson_row(
     )
 }
 
+fn body_error(error: axum::Error) -> HttpAdapterError {
+    if error.into_inner().is::<BodyTimedOut>() {
+        HttpAdapterError::BodyTimeout
+    } else {
+        HttpAdapterError::BodyRead
+    }
+}
+
 /// What a request that the memory ceiling has no room for is told.
 const NO_ROOM_MESSAGE: &str = "The request needs more memory than is free now.";
 
@@ -1732,7 +1745,7 @@ pub(crate) async fn collect_request_body(
             let bytes = collected.freeze();
             return Ok(ReceivedBody { bytes, room });
         };
-        let frame = frame.map_err(|_| HttpAdapterError::BodyRead)?;
+        let frame = frame.map_err(body_error)?;
         let Ok(data) = frame.into_data() else {
             continue;
         };
